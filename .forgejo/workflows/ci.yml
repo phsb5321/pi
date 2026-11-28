@@ -50,6 +50,14 @@ jobs:
       - name: Check
         run: npm run check
 
+      # The act-22.04 runner image ships no Rust; install the daemon's own pinned channel.
+      - name: Install Rust toolchain
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' packages/env/daemon/rust-toolchain.toml)
+          test -n "$channel"
+          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$channel"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
       - name: Build the pi-env daemon
         run: npm run build:daemon --workspace packages/env
 
