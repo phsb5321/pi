@@ -41,6 +41,11 @@ jobs:
           curl -fsSL https://github.com/sharkdp/fd/releases/download/v10.5.0/fd-v10.5.0-x86_64-unknown-linux-musl.tar.gz | sudo tar -xz -C /usr/local/bin --strip-components=1 --wildcards '*/fd'
           fd --version
 
+      - name: Report runner limits
+        run: |
+          echo "memory.max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo unknown) cpus=$(nproc)"
+          free -m | sed -n '1,2p'
+
       - name: Install dependencies
         run: npm ci --ignore-scripts
 
@@ -51,7 +56,17 @@ jobs:
         run: npm run build:offline
 
       - name: Check
-        run: npm run check
+        env:
+          # tsc 7 runs four checkers and peaks near 3.7 GiB; the CI runner killed it (exit 137).
+          # One checker under a soft Go heap limit peaks at 2.2 GiB and checks the same program.
+          GOMEMLIMIT: 2400MiB
+        run: |
+          script=$(node -p "require('./package.json').scripts.check")
+          patched=${script//tsc --noEmit/tsc --noEmit --checkers 1}
+          test "$(grep -o 'tsc --noEmit --checkers 1' <<<"$patched" | wc -l)" -eq 2
+          npm pkg set "scripts.check=$patched"
+          npm run check
+          git checkout -- package.json
 
       # The act-22.04 runner image ships no Rust; install the daemon's own pinned channel.
       - name: Install Rust toolchain
