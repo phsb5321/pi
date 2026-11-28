@@ -85,10 +85,13 @@ jobs:
         run: npm run build:daemon --workspace packages/env
 
       - name: Test
-        env:
-          PI_NO_LOCAL_LLM: '1'
-          VITEST_MAX_WORKERS: '2'
-        run: npm test
+        # The Server runner starts job containers as root with no init: permission tests cannot see EACCES and
+        # killed grandchildren stay zombies. Run the unchanged suite as an ordinary user under a reaping subreaper.
+        run: |
+          sudo apt-get install -y --no-install-recommends tini
+          id ci >/dev/null 2>&1 || sudo useradd --create-home ci
+          sudo chown -R ci: .
+          sudo -H -u ci env "PATH=$PATH" CI=true PI_NO_LOCAL_LLM=1 VITEST_MAX_WORKERS=2 tini -s -- npm test
 
   generate:
     runs-on: ubuntu-latest
