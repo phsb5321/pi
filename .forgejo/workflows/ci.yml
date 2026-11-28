@@ -1,0 +1,100 @@
+# Exact 1.5.2 release lineage; do not inherit main's retired catalog entry point.
+name: ci
+
+on:
+  # Same trigger as main: every pushed branch head gets the required checks.
+  push:
+    branches-ignore: ['archive/**']
+    tags-ignore: ['*']
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-check-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash -eo pipefail {0}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev ripgrep
+          # Keep the existing runner's fd version; Pi relies on --no-require-git.
+          curl -fsSL https://github.com/sharkdp/fd/releases/download/v10.5.0/fd-v10.5.0-x86_64-unknown-linux-musl.tar.gz | sudo tar -xz -C /usr/local/bin --strip-components=1 --wildcards '*/fd'
+          fd --version
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Hydrate model data
+        run: npm run hydrate:model-data
+
+      - name: Build
+        run: npm run build:offline
+
+      - name: Check
+        run: npm run check
+
+      # The act-22.04 runner image ships no Rust; install the daemon's own pinned channel.
+      - name: Install Rust toolchain
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' packages/env/daemon/rust-toolchain.toml)
+          test -n "$channel"
+          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$channel"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build the pi-env daemon
+        run: npm run build:daemon --workspace packages/env
+
+      - name: Test
+        env:
+          PI_NO_LOCAL_LLM: '1'
+          VITEST_MAX_WORKERS: '2'
+        run: npm test
+
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash -eo pipefail {0}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Regenerate model catalog
+        run: npm run generate:models
+
+      - name: Verify catalog is clean
+        run: |
+          git diff --exit-code HEAD -- packages/ai/src/models.generated.ts ':(glob)packages/ai/src/providers/*.models.ts'
+          untracked=$(git ls-files --others --exclude-standard -- ':(glob)packages/ai/src/providers/*.models.ts')
+          test -z "$untracked"
