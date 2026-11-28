@@ -50,7 +50,12 @@ jobs:
         run: npm ci --ignore-scripts
 
       - name: Hydrate model data
-        run: npm run hydrate:model-data
+        # Check the catalog revision this line ships (nix/model-catalog.json), not today's upstream.
+        run: |
+          revision=$(node -p "require('./nix/model-catalog.json').revision")
+          curl -fsSL "https://pi.dev/api/models/revisions/${revision}?types=chat,image,classifier" -o /tmp/pi-model-catalog.json
+          echo "${revision#sha256-}  /tmp/pi-model-catalog.json" | sha256sum -c -
+          node packages/ai/scripts/hydrate-model-catalog.ts /tmp/pi-model-catalog.json
 
       - name: Build
         run: npm run build:offline
