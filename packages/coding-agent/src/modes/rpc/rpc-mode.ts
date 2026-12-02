@@ -13,6 +13,7 @@
 
 import * as crypto from "node:crypto";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
+import type { AgentSessionRuntimeDiagnostic } from "../../core/agent-session-services.ts";
 import type {
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
@@ -38,6 +39,7 @@ import type {
 	RpcSessionState,
 	RpcSlashCommand,
 } from "./rpc-types.ts";
+import type { SharedPromptCommand, SharedPromptEffect } from "./shared-prompt-effects.ts";
 
 // Re-export types for consumers
 export type {
@@ -48,18 +50,98 @@ export type {
 	RpcSessionState,
 } from "./rpc-types.ts";
 
-/**
- * Run in RPC mode.
- * Listens for JSON commands on stdin, outputs events and responses on stdout.
- */
+/** Transport and lifecycle authority belong to the owning process or shared host. */
+export interface RpcSessionTransport {
+	writeLine(line: string): void;
+	waitForOutput(): Promise<void>;
+	attachInput(onLine: (line: string) => void, onEnd: () => void): () => void;
+	reportDiagnostics(diagnostics: readonly AgentSessionRuntimeDiagnostic[]): void;
+	getTheme(): Theme;
+	authorizeCommand?(command: RpcCommand): undefined | (() => void) | Promise<undefined | (() => void)>;
+	/** Synchronously persist an execution intent after authorization and before prompt dispatch. */
+	beginPromptEffect?(command: SharedPromptCommand): SharedPromptEffect;
+	/** A resident host owns session replacement and extension-requested shutdown. */
+	residentOwner?: { requestShutdown(): void };
+	/** A connected shared presentation can answer startup UI requests. */
+	attachDuringStartup?: boolean;
+	registerShutdown?(
+		shutdown: (exitCode?: number, signal?: NodeJS.Signals) => Promise<void>,
+		isShuttingDown: () => boolean,
+	): void;
+	shutdown(exitCode: number, signal: NodeJS.Signals | undefined, detachInput: () => void): Promise<void>;
+}
+
+/** The existing CLI owns stdio, process signals and process-wide child cleanup. */
 export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<never> {
 	takeOverStdout();
+	let signalCount = 0;
+	await bindRpcSession(runtimeHost, {
+		writeLine: writeRawStdout,
+		waitForOutput: waitForRawStdoutBackpressure,
+		reportDiagnostics: writeDiagnosticsToStderr,
+		getTheme: () => theme,
+		attachInput(onLine, onEnd) {
+			process.stdin.on("end", onEnd);
+			const detach = attachJsonlLineReader(process.stdin, onLine);
+			return () => {
+				detach();
+				process.stdin.off("end", onEnd);
+			};
+		},
+		registerShutdown(shutdown, isShuttingDown) {
+			const signals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP"];
+			for (const signal of signals) {
+				const exitCode = signal === "SIGHUP" ? 129 : 143;
+				// A single signal after EOF must not interrupt runtime disposal.
+				process.on(signal, () => {
+					signalCount++;
+					killTrackedDetachedChildren();
+					if (!isShuttingDown()) {
+						void shutdown(exitCode, signal);
+					} else if (signalCount > 1) {
+						process.exit(exitCode);
+					}
+				});
+			}
+		},
+		async shutdown(exitCode, signal, detachInput) {
+			await runtimeHost.dispose();
+			detachInput();
+			process.stdin.pause();
+			if (signal !== "SIGTERM") await flushRawStdout();
+			// Only the standalone owner may perform process-wide child cleanup.
+			killTrackedDetachedChildren();
+			process.exit(exitCode);
+		},
+	});
+	return new Promise(() => {});
+}
+
+type RpcRuntimeHost = Pick<
+	AgentSessionRuntime,
+	"session" | "setRebindSession" | "takeUnreportedDiagnostics" | "newSession" | "switchSession" | "fork"
+>;
+
+/**
+ * Bind the unchanged RPC command/event protocol to one host-owned runtime.
+ * A shared host must supply its own admission, connection and shutdown policy;
+ * this function never takes over stdio or installs process-wide handlers.
+ */
+export interface RpcSessionBinding {
+	isQuiescent(): boolean;
+	close(): Promise<void>;
+}
+
+export async function bindRpcSession(
+	runtimeHost: RpcRuntimeHost,
+	transport: RpcSessionTransport,
+): Promise<RpcSessionBinding> {
 	let session = runtimeHost.session;
 	let unsubscribe: (() => void) | undefined;
 	let unsubscribeBackpressure: (() => void) | undefined;
 
 	const output = (obj: RpcResponse | RpcExtensionUIRequest | object) => {
-		writeRawStdout(serializeJsonLine(obj));
+		transport.writeLine(serializeJsonLine(obj));
 	};
 
 	const success = <T extends RpcCommand["type"]>(
@@ -89,8 +171,6 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	let shuttingDown = false;
 	let inputReady = false;
 	let activeCommands = 0;
-	// SIGTERM/SIGHUP received so far. Only a repeated signal forces exit during shutdown.
-	let signalCount = 0;
 
 	/** Helper for dialog methods with signal/timeout support */
 	function createDialogPromise<T>(
@@ -289,7 +369,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 		},
 
 		get theme() {
-			return theme;
+			return transport.getTheme();
 		},
 
 		getAllThemes() {
@@ -318,7 +398,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	runtimeHost.setRebindSession(async () => {
 		await rebindSession();
 		// stderr, never stdout: stdout carries the RPC protocol.
-		writeDiagnosticsToStderr(runtimeHost.takeUnreportedDiagnostics());
+		transport.reportDiagnostics(runtimeHost.takeUnreportedDiagnostics());
 	});
 
 	const rebindSession = async (): Promise<void> => {
@@ -333,7 +413,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			}
 		});
 		unsubscribeBackpressure = session.agent.subscribe(async () => {
-			await waitForRawStdoutBackpressure();
+			await transport.waitForOutput();
 		});
 		await session.bindExtensions({
 			uiContext: createExtensionUIContext(),
@@ -346,6 +426,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					return { cancelled: result.cancelled };
 				},
 				navigateTree: async (targetId, options) => {
+					if (transport.residentOwner) throw new Error("Resident session requires host-owned tree transition");
 					const result = await session.navigateTree(targetId, {
 						summarize: options?.summarize,
 						customInstructions: options?.customInstructions,
@@ -358,10 +439,15 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					return runtimeHost.switchSession(sessionPath, options);
 				},
 				reload: async () => {
+					if (transport.residentOwner) throw new Error("Resident session requires host-owned reload");
 					await session.reload();
 				},
 			},
 			shutdownHandler: () => {
+				if (transport.residentOwner) {
+					transport.residentOwner.requestShutdown();
+					return;
+				}
 				shutdownRequested = true;
 				// An idle session has no command response or agent_settled left to check the flag.
 				// Check on the next tick so the requesting handler finishes first.
@@ -372,30 +458,6 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			},
 		});
 	};
-
-	const registerSignalHandlers = (): void => {
-		const signals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP"];
-
-		for (const signal of signals) {
-			const exitCode = signal === "SIGHUP" ? 129 : 143;
-			// Handlers stay registered until exit: without one, a signal during shutdown would kill
-			// the process before dispose() finishes (for example a pending MCP token refresh).
-			process.on(signal, () => {
-				signalCount++;
-				killTrackedDetachedChildren();
-				if (!shuttingDown) {
-					void shutdown(exitCode, signal);
-				} else if (signalCount > 1) {
-					// Process managers often close stdin and send SIGTERM together, so one signal
-					// during shutdown is not a request to skip cleanup; a repeated one is.
-					process.exit(exitCode);
-				}
-			});
-		}
-	};
-
-	await rebindSession();
-	registerSignalHandlers();
 
 	// Handle a single command
 	const handleCommand = async (command: RpcCommand): Promise<RpcResponse | undefined> => {
@@ -410,6 +472,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				// Start prompt handling immediately, but emit the authoritative response only after
 				// prompt preflight succeeds. Queued and immediately handled prompts also count as success.
 				let preflightSucceeded = false;
+				const effect = transport.beginPromptEffect?.(command);
 				// Extension commands run inside prompt(); defer shutdown requests until it settles.
 				activeCommands++;
 				void session
@@ -418,11 +481,30 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 						streamingBehavior: command.streamingBehavior,
 						source: "rpc",
 						preflightResult: (disposition) => {
+							effect?.acknowledge();
 							preflightSucceeded = true;
 							output(success(id, "prompt", { disposition }));
 						},
 					})
+					.then(async () => {
+						if (!effect) return;
+						await session.waitForIdle();
+						if (preflightSucceeded && session.isIdle && session.pendingMessageCount === 0) {
+							effect.settle(session.sessionManager.getLeafId());
+						} else {
+							effect.uncertain();
+						}
+					})
 					.catch((e) => {
+						if (effect) {
+							try {
+								effect.uncertain();
+							} catch {
+								transport.reportDiagnostics([
+									{ type: "error", message: "Shared prompt effect requires owner reconciliation" },
+								]);
+							}
+						}
 						if (!preflightSucceeded) {
 							output(error(id, "prompt", e.message));
 						}
@@ -642,6 +724,26 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 				return success(id, "get_fork_messages", { messages });
 			}
 
+			case "get_history_page": {
+				// JSONL commands are untrusted wire input, including optional snapshot identity.
+				const snapshot = command.snapshot;
+				if (
+					!Number.isSafeInteger(command.offset) ||
+					command.offset < 0 ||
+					(snapshot !== undefined &&
+						(typeof snapshot !== "object" ||
+							snapshot === null ||
+							typeof snapshot.revision !== "string" ||
+							snapshot.revision.length > 128 ||
+							(snapshot.leafId !== null && typeof snapshot.leafId !== "string")))
+				)
+					return error(id, "get_history_page", "Invalid history page request");
+				return success(
+					id,
+					"get_history_page",
+					session.sessionManager.readOwnedHistoryPage(command.offset, snapshot),
+				);
+			}
 			case "get_entries": {
 				const sessionManager = session.sessionManager;
 				let entries = sessionManager.getEntries();
@@ -728,22 +830,13 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 
 	let detachInput = () => {};
 
-	/** Dispose the runtime and exit. Runs once; later calls (stdin EOF after a signal) do nothing. */
+	/** Release protocol subscriptions once; the owner decides runtime lifetime. */
 	async function shutdown(exitCode = 0, signal?: NodeJS.Signals): Promise<void> {
 		if (shuttingDown) return;
 		shuttingDown = true;
 		unsubscribe?.();
 		unsubscribeBackpressure?.();
-		await runtimeHost.dispose();
-		detachInput();
-		process.stdin.pause();
-		if (signal !== "SIGTERM") {
-			await flushRawStdout();
-		}
-		// dispose() only starts killing a running `bash` command, which on Windows loses the race with
-		// exit. After the last await, so it also catches a shell spawned after the abort.
-		killTrackedDetachedChildren();
-		process.exit(exitCode);
+		await transport.shutdown(exitCode, signal, detachInput);
 	}
 
 	/**
@@ -757,6 +850,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 	}
 
 	const handleInputLine = async (line: string) => {
+		if (shuttingDown) return;
 		let parsed: unknown;
 		try {
 			parsed = JSON.parse(line);
@@ -768,7 +862,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 					`Failed to parse command: ${parseError instanceof Error ? parseError.message : String(parseError)}`,
 				),
 			);
-			await waitForRawStdoutBackpressure();
+			await transport.waitForOutput();
 			return;
 		}
 
@@ -788,50 +882,81 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime): Promise<neve
 			return;
 		}
 
+		if (typeof parsed !== "object" || parsed === null || !("type" in parsed) || typeof parsed.type !== "string") {
+			output(error(undefined, "parse", "Expected an RPC command object"));
+			await transport.waitForOutput();
+			return;
+		}
 		const command = parsed as RpcCommand;
+		if (!inputReady) {
+			output(error(command.id, command.type, "RPC session is initializing"));
+			await transport.waitForOutput();
+			return;
+		}
 		activeCommands++;
 		try {
-			let response: RpcResponse | undefined;
-			try {
-				response = await handleCommand(command);
-			} finally {
-				activeCommands--;
-			}
+			const assertAdmission = transport.authorizeCommand ? await transport.authorizeCommand(command) : undefined;
+			if (shuttingDown) return;
+			assertAdmission?.();
+			const response = await handleCommand(command);
 			if (response) {
 				output(response);
-				await waitForRawStdoutBackpressure();
+				await transport.waitForOutput();
 			}
-			checkShutdownRequested();
 		} catch (commandError: unknown) {
-			output(
-				error(
-					command.id,
-					command.type,
-					commandError instanceof Error ? commandError.message : String(commandError),
-				),
-			);
-			await waitForRawStdoutBackpressure();
+			if (!shuttingDown) {
+				output(
+					error(
+						command.id,
+						command.type,
+						commandError instanceof Error ? commandError.message : String(commandError),
+					),
+				);
+				await transport.waitForOutput();
+			}
+		} finally {
+			// The response drain is part of the old connection's custody.
+			// Reconnect must not race a command or an error response.
+			activeCommands--;
+			checkShutdownRequested();
 		}
 	};
 
-	const onInputEnd = () => {
-		void shutdown();
+	const attachInput = () =>
+		transport.attachInput(
+			(line) => {
+				void handleInputLine(line);
+			},
+			() => {
+				void shutdown();
+			},
+		);
+	try {
+		if (transport.attachDuringStartup) detachInput = attachInput();
+		await rebindSession();
+		transport.registerShutdown?.(shutdown, () => shuttingDown);
+		if (!transport.attachDuringStartup) detachInput = attachInput();
+		inputReady = true;
+		checkShutdownRequested();
+	} catch (error) {
+		shuttingDown = true;
+		unsubscribe?.();
+		unsubscribeBackpressure?.();
+		detachInput();
+		throw error;
+	}
+	const isQuiescent = () =>
+		inputReady &&
+		!shuttingDown &&
+		activeCommands === 0 &&
+		pendingExtensionRequests.size === 0 &&
+		session.isIdle &&
+		session.pendingMessageCount === 0;
+	return {
+		isQuiescent,
+		async close() {
+			if (!isQuiescent()) throw new Error("RPC session is not quiescent");
+			await shutdown();
+		},
 	};
-	process.stdin.on("end", onInputEnd);
-
-	detachInput = (() => {
-		const detachJsonl = attachJsonlLineReader(process.stdin, (line) => {
-			void handleInputLine(line);
-		});
-		return () => {
-			detachJsonl();
-			process.stdin.off("end", onInputEnd);
-		};
-	})();
-	inputReady = true;
-	// Handle a shutdown requested during startup (e.g. from session_start).
-	checkShutdownRequested();
-
-	// Keep process alive forever
-	return new Promise(() => {});
 }

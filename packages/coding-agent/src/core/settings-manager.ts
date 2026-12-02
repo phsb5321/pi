@@ -932,12 +932,19 @@ export class SettingsManager {
 		this.save();
 	}
 
-	getRetrySettings(): { enabled: boolean; maxRetries: number; baseDelayMs: number; maxAgentDelayMs: number } {
+	getRetrySettings(): {
+		enabled: boolean;
+		maxRetries: number;
+		baseDelayMs: number;
+		maxAgentDelayMs: number;
+		maxQueueWaitMs: number;
+	} {
 		return {
 			enabled: this.getRetryEnabled(),
 			maxRetries: this.settings.retry?.maxRetries ?? SETTINGS_DEFAULTS.retry.maxRetries,
 			baseDelayMs: this.settings.retry?.baseDelayMs ?? SETTINGS_DEFAULTS.retry.baseDelayMs,
 			maxAgentDelayMs: this.settings.retry?.maxAgentDelayMs ?? SETTINGS_DEFAULTS.retry.maxAgentDelayMs,
+			maxQueueWaitMs: this.settings.retry?.maxQueueWaitMs ?? SETTINGS_DEFAULTS.retry.maxQueueWaitMs,
 		};
 	}
 
@@ -1238,6 +1245,12 @@ export class SettingsManager {
 		}
 		if (process.env.PI_CLEAR_ON_SHRINK === "1") return true;
 		return SETTINGS_DEFAULTS.terminal.clearOnShrink;
+	}
+
+	/** Frame interval while the terminal reports focus loss. Undefined leaves PI_TUI_UNFOCUSED_RENDER_MS (default off) in charge. */
+	getUnfocusedRenderIntervalMs(): number | undefined {
+		const ms = this.settings.terminal?.unfocusedRenderIntervalMs;
+		return typeof ms === "number" && Number.isFinite(ms) && ms >= 0 ? ms : undefined;
 	}
 
 	setClearOnShrink(enabled: boolean): void {

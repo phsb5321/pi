@@ -501,10 +501,9 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 			stream.push({ type: "done", reason: output.stopReason, message: output });
 			stream.end();
 		} catch (error) {
-			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
+			const reason = options?.signal?.aborted ? "aborted" : "error";
 			output.errorMessage = formatProviderError(normalizeProviderError(error));
-			stream.push({ type: "error", reason: output.stopReason, error: output });
-			stream.end();
+			stream.fail(output, reason);
 		}
 	})();
 

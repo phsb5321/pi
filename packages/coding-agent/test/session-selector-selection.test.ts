@@ -1,8 +1,9 @@
 import { setKeybindings } from "@earendil-works/pi-tui";
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
-import type { SessionInfo } from "../src/core/session-manager.ts";
+import type { SessionInfo, SessionListProgress } from "../src/core/session-manager.ts";
 import { SessionSelectorComponent } from "../src/modes/interactive/components/session-selector.ts";
+import { filterAndSortSessions } from "../src/modes/interactive/components/session-selector-search.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 
 async function flushPromises(): Promise<void> {
@@ -87,5 +88,99 @@ describe("session selector search selection", () => {
 		list.setSessions([makeSession("newer", "fix newer", 7000), ...sessions], false);
 
 		expect(list.getSelectedSessionPath()).toBe("/tmp/newer.jsonl");
+	});
+});
+
+describe("selector-owned optional search text", () => {
+	beforeAll(() => {
+		initTheme("dark");
+	});
+	beforeEach(() => {
+		setKeybindings(new KeybindingsManager());
+	});
+
+	it("releases only the departing selector's cached text on cancel", async () => {
+		const source = "ALPHÉ BETA ".repeat(1000);
+		const otherSource = "GAMMÁ DELTA ".repeat(1000);
+		const owned = makeSession("000", source, 0);
+		const other = makeSession("111", otherSource, 0);
+		const list = await createSelector([owned], []);
+		const original = String.prototype.toLowerCase;
+		let copies = 0;
+		let otherCopies = 0;
+		String.prototype.toLowerCase = function (): string {
+			if (String(this) === source) copies++;
+			if (String(this) === otherSource) otherCopies++;
+			return original.call(this);
+		};
+		try {
+			expect(filterAndSortSessions([owned], "alphé", "recent")).toEqual([owned]);
+			expect(filterAndSortSessions([other], "gammá", "recent")).toEqual([other]);
+			expect(filterAndSortSessions([owned], "alphé", "recent")).toEqual([owned]);
+			expect(copies).toBe(1);
+			list.onCancel?.();
+			expect(filterAndSortSessions([owned], "alphé", "recent")).toEqual([owned]);
+			expect(copies).toBe(2);
+			expect(filterAndSortSessions([other], "gammá", "recent")).toEqual([other]);
+			expect(otherCopies).toBe(1);
+			expect(owned.allMessagesText).toBe(source);
+		} finally {
+			String.prototype.toLowerCase = original;
+		}
+	});
+});
+
+describe("progressive selector cache ownership", () => {
+	beforeAll(() => {
+		initTheme("dark");
+	});
+	beforeEach(() => {
+		setKeybindings(new KeybindingsManager());
+	});
+
+	it("releases superseded progressive entries while preserving retained identities", async () => {
+		const removed = makeSession("removed", "ALPHÉ BETA ".repeat(1000), 0);
+		const kept = makeSession("kept", "GAMMÁ DELTA ".repeat(1000), 1);
+		let progress: SessionListProgress | undefined;
+		let finish: ((sessions: SessionInfo[]) => void) | undefined;
+		const selector = new SessionSelectorComponent(
+			(onProgress) => {
+				progress = onProgress;
+				return new Promise<SessionInfo[]>((resolve) => {
+					finish = resolve;
+				});
+			},
+			async () => [],
+			() => {},
+			() => {},
+			() => {},
+			() => {},
+			{ keybindings: new KeybindingsManager() },
+		);
+		const original = String.prototype.toLowerCase;
+		let removedCopies = 0;
+		let keptCopies = 0;
+		String.prototype.toLowerCase = function (): string {
+			if (String(this) === removed.allMessagesText) removedCopies++;
+			if (String(this) === kept.allMessagesText) keptCopies++;
+			return original.call(this);
+		};
+		try {
+			progress?.(2, 3, [removed, kept]);
+			filterAndSortSessions([removed], "alphé", "recent");
+			filterAndSortSessions([kept], "gammá", "recent");
+			expect([removedCopies, keptCopies]).toEqual([1, 1]);
+			progress?.(3, 3, [kept]);
+			filterAndSortSessions([removed], "alphé", "recent");
+			filterAndSortSessions([kept], "gammá", "recent");
+			expect([removedCopies, keptCopies]).toEqual([2, 1]);
+			finish?.([kept]);
+			await flushPromises();
+			expect(selector.getSessionList().getSelectedSessionPath()).toBe(kept.path);
+		} finally {
+			String.prototype.toLowerCase = original;
+			finish?.([kept]);
+			await flushPromises();
+		}
 	});
 });

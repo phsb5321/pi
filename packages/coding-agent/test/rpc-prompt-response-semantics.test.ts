@@ -15,7 +15,8 @@ import { AuthStorage } from "../src/core/auth-storage.ts";
 import type { LoadExtensionsResult } from "../src/core/extensions/index.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
-import { runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
+import { theme } from "../src/modes/interactive/theme/theme.ts";
+import { bindRpcSession, type RpcSessionTransport, runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
 import type * as Shell from "../src/utils/shell.ts";
 import { killTrackedDetachedChildren } from "../src/utils/shell.ts";
 import { createInMemoryModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
@@ -664,6 +665,151 @@ describe("RPC shutdown triggers", () => {
 			expect(exitSpy).toHaveBeenCalledWith(143);
 		} finally {
 			await cleanup();
+		}
+	});
+});
+
+describe("host-owned RPC transport", () => {
+	function channel() {
+		const lines: string[] = [];
+		let receive: ((line: string) => void) | undefined;
+		let end: (() => void) | undefined;
+		let detachCount = 0;
+		const shutdown = vi.fn(async (_code, _signal, detach: () => void) => detach());
+		const authorizeCommand = vi.fn<NonNullable<RpcSessionTransport["authorizeCommand"]>>();
+		const transport: RpcSessionTransport = {
+			writeLine: (line) => lines.push(line),
+			waitForOutput: async () => {},
+			reportDiagnostics: () => {},
+			getTheme: () => theme,
+			attachInput(onLine, onEnd) {
+				receive = onLine;
+				end = onEnd;
+				return () => {
+					detachCount++;
+				};
+			},
+			shutdown,
+			authorizeCommand,
+		};
+		return {
+			lines,
+			transport,
+			shutdown,
+			authorizeCommand,
+			get detachCount() {
+				return detachCount;
+			},
+			send(command: object) {
+				receive!(JSON.stringify(command));
+			},
+			end() {
+				end!();
+			},
+		};
+	}
+
+	it("runs two resident SDK sessions without process ownership or cross-channel output", async () => {
+		const a = await createRuntimeHost({ withAuth: true, responseDelayMs: 20 });
+		const b = await createRuntimeHost({ withAuth: true, responseDelayMs: 20 });
+		const x = channel();
+		const y = channel();
+		const initialSignals = process.listenerCount("SIGTERM");
+		const initialEnd = process.stdin.listenerCount("end");
+		const exits = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+		vi.mocked(killTrackedDetachedChildren).mockClear();
+		try {
+			await Promise.all([bindRpcSession(a.runtimeHost, x.transport), bindRpcSession(b.runtimeHost, y.transport)]);
+			expect(process.listenerCount("SIGTERM")).toBe(initialSignals);
+			expect(process.stdin.listenerCount("end")).toBe(initialEnd);
+			x.send({ id: "a-state", type: "get_state" });
+			y.send({ id: "b-state", type: "get_state" });
+			await vi.waitFor(() => {
+				expect(parseOutputLines(x.lines).some((r) => r.id === "a-state")).toBe(true);
+				expect(parseOutputLines(y.lines).some((r) => r.id === "b-state")).toBe(true);
+			});
+			const ax = parseOutputLines(x.lines);
+			const by = parseOutputLines(y.lines);
+			expect(ax.some((r) => r.id === "b-state")).toBe(false);
+			expect(by.some((r) => r.id === "a-state")).toBe(false);
+			expect(ax.find((r) => r.id === "a-state")?.data).toMatchObject({ sessionId: a.runtimeHost.session.sessionId });
+			expect(by.find((r) => r.id === "b-state")?.data).toMatchObject({ sessionId: b.runtimeHost.session.sessionId });
+			x.send({ id: "first", type: "prompt", message: "only first session" });
+			y.send({ id: "second", type: "prompt", message: "only second session" });
+			await vi.waitFor(() => {
+				expect(a.runtimeHost.session.getLastAssistantText()).toBe("done");
+				expect(b.runtimeHost.session.getLastAssistantText()).toBe("done");
+			});
+			expect(a.runtimeHost.session.messages).not.toEqual(b.runtimeHost.session.messages);
+			x.end();
+			await vi.waitFor(() => expect(x.detachCount).toBe(1));
+			x.end();
+			x.send({ id: "stale", type: "prompt", message: "must not run" });
+			y.send({ id: "still-alive", type: "get_state" });
+			await vi.waitFor(() => expect(parseOutputLines(y.lines).some((r) => r.id === "still-alive")).toBe(true));
+			expect(x.shutdown).toHaveBeenCalledTimes(1);
+			expect(y.shutdown).not.toHaveBeenCalled();
+			expect(a.runtimeHost.dispose).not.toHaveBeenCalled();
+			expect(b.runtimeHost.dispose).not.toHaveBeenCalled();
+			expect(exits).not.toHaveBeenCalled();
+			expect(killTrackedDetachedChildren).not.toHaveBeenCalled();
+			expect(parseOutputLines(x.lines).some((r) => r.id === "stale")).toBe(false);
+		} finally {
+			y.end();
+			exits.mockRestore();
+			await Promise.all([a.cleanup(), b.cleanup()]);
+		}
+	});
+
+	it("lets the host refuse a command without affecting another seat", async () => {
+		const a = await createRuntimeHost({ withAuth: true, responseDelayMs: 0 });
+		const x = channel();
+		x.authorizeCommand.mockImplementation(() => {
+			throw new Error("host admission refused");
+		});
+		try {
+			await bindRpcSession(a.runtimeHost, x.transport);
+			x.send({ id: "held", type: "prompt", message: "not admitted" });
+			await vi.waitFor(() =>
+				expect(parseOutputLines(x.lines)).toContainEqual(
+					expect.objectContaining({
+						id: "held",
+						success: false,
+						error: "host admission refused",
+					}),
+				),
+			);
+			expect(
+				a.runtimeHost.session.messages.filter((message) => message.role === "user" || message.role === "assistant"),
+			).toHaveLength(0);
+		} finally {
+			x.end();
+			await a.cleanup();
+		}
+	});
+
+	it("does not run an admitted command after its endpoint closes while authorization is pending", async () => {
+		const a = await createRuntimeHost({ withAuth: true, responseDelayMs: 0 });
+		const x = channel();
+		let allow!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			allow = resolve;
+		});
+		x.authorizeCommand.mockImplementation(() => gate.then(() => undefined));
+		try {
+			await bindRpcSession(a.runtimeHost, x.transport);
+			x.send({ id: "raced", type: "prompt", message: "not delivered after closure" });
+			await vi.waitFor(() => expect(x.authorizeCommand).toHaveBeenCalledTimes(1));
+			x.end();
+			allow();
+			await sleep(30);
+			expect(
+				a.runtimeHost.session.messages.filter((message) => message.role === "user" || message.role === "assistant"),
+			).toHaveLength(0);
+		} finally {
+			allow();
+			x.end();
+			await a.cleanup();
 		}
 	});
 });

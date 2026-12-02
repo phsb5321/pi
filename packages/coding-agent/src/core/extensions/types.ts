@@ -1644,6 +1644,9 @@ export type ExtensionHandler<E, R = undefined> = (event: E, ctx: ExtensionContex
  * ExtensionAPI passed to extension factory functions.
  */
 export interface ExtensionAPI {
+	/** The session working directory captured at extension load, available before session_start. */
+	getCwd(): string;
+
 	// =========================================================================
 	// Event Subscription
 	// =========================================================================

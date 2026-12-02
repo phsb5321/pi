@@ -786,7 +786,8 @@ function startThemeWatcher(): void {
 					onThemeChangeCallback();
 				}
 			} catch (_error) {
-				// Ignore errors (file might be in invalid state while being edited)
+				// The file can be half-written while it is being edited: keep the current theme until the next change.
+				return;
 			}
 		}, 100);
 	};
@@ -983,7 +984,8 @@ export class CodeHighlighter {
 			return last.lines;
 		}
 		const lines = highlightCode(code, lang);
-		this.last = { code, lang, theme: currentTheme, languageCount, lines };
+		// Highlighting registers the grammars it needs, so record the count it leaves behind.
+		this.last = { code, lang, theme: currentTheme, languageCount: getHighlightLanguageCount(), lines };
 		return lines;
 	}
 }

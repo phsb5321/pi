@@ -35,6 +35,7 @@ import {
 	type OAuthChallenge,
 } from "@earendil-works/pi-mcp/oauth";
 import { VERSION } from "../../config.ts";
+import { getMcpIdleTimeoutSeconds } from "../../core/mcp-servers.ts";
 import { resolveConfigValueOrThrow, resolveHeadersOrThrow } from "../../core/resolve-config-value.ts";
 import { sliceTail } from "../../core/tools/truncate.ts";
 import type { McpServerEntry } from "./config.ts";
@@ -54,9 +55,17 @@ const CONNECT_RETRY_DELAYS_MS = [250, 1_000];
 
 /**
  * `disconnected`: the connection dropped (for example the stdio server exited); the next call
- * reconnects.
+ * reconnects. `idle`: no connection on purpose (the idle timeout closed it, or a `lazy` server was not
+ * started); its tools are still offered and the next call connects.
  */
-type ServerState = "connecting" | "connected" | "disconnected" | "needs-auth" | "failed" | "closed";
+export type ServerState = "connecting" | "connected" | "idle" | "disconnected" | "needs-auth" | "failed" | "closed";
+
+/** What a connection offered, kept to register a `lazy` server's tools without starting it. */
+export interface ServerSnapshot {
+	tools: McpTool[];
+	hasResources: boolean;
+	instructions?: string;
+}
 
 export type McpTransportFactory = (
 	entry: McpServerEntry,
@@ -154,6 +163,14 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 	challenge: OAuthChallenge | undefined;
 	private client: McpClient | undefined;
 	private opening: Promise<McpClient> | undefined;
+	private readonly memoryOwners = new Set<object>();
+	private readonly releasedOwners = new WeakSet<object>();
+	private ownershipKnown = false;
+	private uncertainEffects = false;
+	private memoryRelease?: Promise<{ disposition: string; reason: string }>;
+	private terminalClose?: Promise<boolean>;
+	private readonly clientClosures = new WeakMap<McpClient, Promise<void>>();
+	private readonly pendingClosures = new Set<Promise<void>>();
 	/** Aborted by `close()`; cancels a connect in progress, including the wait between retries. */
 	private readonly shutdown = new AbortController();
 	/** Stderr of the last stdio server that failed to connect. */
@@ -164,9 +181,19 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 	private readonly onTools: (connection: McpServerConnection) => void;
 	private readonly onChange: ((connection: McpServerConnection) => void) | undefined;
 	private readonly log: McpServerLog | undefined;
+	/** Requests in flight; a connection with any is never idle. */
+	private inflight = 0;
+	private idleTimer: NodeJS.Timeout | undefined;
+	/** Set while the idle timeout closes the client, so the close is not reported as a dropped connection. */
+	private closingIdle = false;
+	private readonly idleMs: number | undefined;
 
 	constructor(options: {
 		entry: McpServerEntry;
+		/** Explicit session ownership, independent of idle connection policy. */
+		lifecycleOwner?: object;
+		/** Fleet operation: retain idle transports rather than stopping existing helpers. */
+		retainIdleConnections?: boolean;
 		cwd: string;
 		createTransport: McpTransportFactory;
 		credentials: McpOAuthCredentialStore;
@@ -179,11 +206,18 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		log?: McpServerLog;
 	}) {
 		this.entry = options.entry;
+		if (options.lifecycleOwner) {
+			this.memoryOwners.add(options.lifecycleOwner);
+			this.ownershipKnown = true;
+		}
 		this.cwd = options.cwd;
 		this.createTransport = options.createTransport;
 		this.onTools = options.onTools;
 		this.onChange = options.onChange;
 		this.log = options.log;
+		// Preserve standalone policy; no automatic transport teardown for owned fleet sessions.
+		const idleSeconds = options.retainIdleConnections ? undefined : getMcpIdleTimeoutSeconds(this.entry.config);
+		this.idleMs = idleSeconds === undefined ? undefined : idleSeconds * 1000;
 		const url = this.oauthUrl;
 		const provider = "url" in this.entry.config ? this.entry.config.auth?.provider : undefined;
 		this.authProvider = url
@@ -236,12 +270,134 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		};
 	}
 
+	/**
+	 * Start without a connection, offering the tools of an earlier one (`lazy` servers). The state is
+	 * `idle`; the first request connects, and the connection's own tool list replaces this one.
+	 */
+	seed(snapshot: ServerSnapshot): void {
+		this.tools = snapshot.tools;
+		this.hasResources = snapshot.hasResources;
+		this.instructions = snapshot.instructions;
+		this.state = "idle";
+		this.error = undefined;
+		this.onTools(this);
+		this.changed();
+	}
+
+	snapshot(): ServerSnapshot {
+		return { tools: this.tools, hasResources: this.hasResources, instructions: this.instructions };
+	}
+
+	/** Restart the idle clock; it fires only when no request is in flight. */
+	private touchIdle(): void {
+		if (this.idleMs === undefined || this.closed) return;
+		clearTimeout(this.idleTimer);
+		this.idleTimer = setTimeout(() => void this.closeIfIdle(), this.idleMs);
+		// The timer must never keep the process alive.
+		this.idleTimer.unref();
+	}
+
+	private async closeIfIdle(): Promise<void> {
+		const client = this.client;
+		if (!client || this.closed || this.opening) return;
+		if (this.inflight > 0) {
+			this.touchIdle();
+			return;
+		}
+		this.closingIdle = true;
+		this.client = undefined;
+		this.state = "idle";
+		this.error = undefined;
+		this.changed();
+		try {
+			await this.closeClientOnce(client).catch(() => undefined);
+		} finally {
+			this.closingIdle = false;
+		}
+	}
+
+	/** Raw client compatibility cannot prove exclusive lifecycle ownership. */
 	getClient(): Promise<McpClient> {
-		if (this.closed) return Promise.reject(new Error(`MCP server "${this.entry.name}" is shut down`));
-		if (this.client?.connectionState === "connected") return Promise.resolve(this.client);
-		this.opening ??= this.open().finally(() => {
-			this.opening = undefined;
+		if (this.ownershipKnown && this.memoryOwners.size === 0)
+			return Promise.reject(new Error("MCP lifecycle has no active owner"));
+		this.ownershipKnown = false;
+		return this.acquireClient();
+	}
+
+	/** Startup discovery does not expose a raw client. */
+	async ensureConnected(): Promise<void> {
+		const end = this.beginOperation();
+		try {
+			await this.acquireClient();
+		} finally {
+			end();
+		}
+	}
+
+	/** Retain an additional exact owner, never resurrect a released identity. */
+	retainMemoryOwner(owner: object): boolean {
+		if (!this.ownershipKnown || this.closed || this.memoryRelease || this.releasedOwners.has(owner)) return false;
+		this.memoryOwners.add(owner);
+		return true;
+	}
+
+	/** Read ownership evidence without initiating any teardown. */
+	memoryOwnership() {
+		return {
+			known: this.ownershipKnown,
+			clients: this.memoryOwners.size,
+			inFlight: this.inflight,
+			opening: this.opening !== undefined,
+			uncertainEffects: this.uncertainEffects,
+			releasing: this.memoryRelease !== undefined,
+		};
+	}
+
+	/** Only an explicit owner release can reach this path; no timer or startup caller invokes it. */
+	releaseForMemory(owner: object): Promise<{ disposition: string; reason: string }> {
+		const hold = (reason: string) => Promise.resolve({ disposition: "held", reason });
+		if (!this.ownershipKnown) return hold("unknown-ownership");
+		if (!this.memoryOwners.has(owner) && !this.releasedOwners.has(owner)) return hold("unknown-owner");
+		if (this.memoryRelease) return this.memoryRelease;
+		this.memoryOwners.delete(owner);
+		this.releasedOwners.add(owner);
+		if (this.memoryOwners.size) return hold("active-owners");
+		if (this.inflight || this.opening || this.pendingClosures.size) return hold("in-flight");
+		if (this.uncertainEffects) return hold("uncertain-effects");
+		if (this.closed) return hold("external-shutdown-unverified");
+		this.memoryRelease = Promise.resolve().then(async () => {
+			try {
+				if (!(await this.closeTerminal())) throw new Error("unverified terminal close");
+				return { disposition: "released", reason: "zero-owners-zero-inflight" };
+			} catch {
+				this.ownershipKnown = false;
+				this.uncertainEffects = true;
+				return { disposition: "held", reason: "close-failed-effect-unknown" };
+			}
 		});
+		return this.memoryRelease;
+	}
+
+	private beginOperation(): () => void {
+		if (this.closed || this.memoryRelease) throw new Error("MCP server is shut down");
+		if (this.ownershipKnown && this.memoryOwners.size === 0) throw new Error("MCP lifecycle has no active owner");
+		this.inflight++;
+		return () => {
+			this.inflight--;
+			this.touchIdle();
+		};
+	}
+
+	private acquireClient(): Promise<McpClient> {
+		if (this.closed || this.memoryRelease)
+			return Promise.reject(new Error(`MCP server "${this.entry.name}" is shut down`));
+		if (this.client?.connectionState === "connected") return Promise.resolve(this.client);
+		// Publish before the first synchronous change callback can reenter discovery.
+		this.opening ??= Promise.resolve()
+			.then(() => this.open())
+			.finally(() => {
+				this.opening = undefined;
+			});
 		return this.opening;
 	}
 
@@ -278,8 +434,17 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 	 * HTTP error; tool calls are not, since they may have run.
 	 */
 	private async withClient<T>(run: (client: McpClient) => Promise<T>, readOnly = false): Promise<T> {
+		const end = this.beginOperation();
+		try {
+			return await this.runWithClient(run, readOnly);
+		} finally {
+			end();
+		}
+	}
+
+	private async runWithClient<T>(run: (client: McpClient) => Promise<T>, readOnly: boolean): Promise<T> {
 		for (let attempt = 1; ; attempt++) {
-			const client = await this.getClient();
+			const client = await this.acquireClient();
 			try {
 				return await run(client);
 			} catch (error) {
@@ -291,9 +456,13 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 					// The server no longer knows the session (restart, deploy), so it did not run the request.
 					// Retry once on a new session. The old client is detached but not closed: closing would
 					// fail its other in-flight calls, which instead get the same 404 and retry the same way.
-					if (this.client === client) this.client = undefined;
+					if (this.client === client) {
+						this.ownershipKnown = false;
+						this.client = undefined;
+					}
 					continue;
 				}
+				if (!readOnly) this.uncertainEffects = true;
 				if (!this.needsSignIn(error)) throw error;
 				await this.dropClient(client);
 				this.markNeedsAuth();
@@ -304,16 +473,26 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 
 	/** Connect again with fresh credentials, for example after signing in. */
 	async reconnect(): Promise<void> {
-		await this.opening?.catch(() => undefined);
-		if (this.client) await this.dropClient(this.client);
-		await this.getClient();
+		const end = this.beginOperation();
+		try {
+			await this.opening?.catch(() => undefined);
+			if (this.client) await this.dropClient(this.client);
+			await this.acquireClient();
+		} finally {
+			end();
+		}
 	}
 
 	/** Disconnect after the stored credentials were removed. */
 	async signOut(): Promise<void> {
-		await this.opening?.catch(() => undefined);
-		if (this.client) await this.dropClient(this.client);
-		if (!this.closed) this.markNeedsAuth();
+		const end = this.beginOperation();
+		try {
+			await this.opening?.catch(() => undefined);
+			if (this.client) await this.dropClient(this.client);
+			if (!this.closed) this.markNeedsAuth();
+		} finally {
+			end();
+		}
 	}
 
 	/** OAuth servers that still reject the request after a refresh need the user to sign in again. */
@@ -335,11 +514,36 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 	}
 
 	private async dropClient(client: McpClient): Promise<void> {
-		if (this.client === client) this.client = undefined;
-		await client.close().catch(() => undefined);
+		if (this.client === client) {
+			this.ownershipKnown = false;
+			this.client = undefined;
+		}
+		await this.closeClientOnce(client).catch(() => undefined);
+	}
+
+	/** All close callers observe the first transport-close outcome. */
+	private closeClientOnce(client: McpClient): Promise<void> {
+		let closing = this.clientClosures.get(client);
+		if (!closing) {
+			closing = Promise.resolve()
+				.then(() => client.close())
+				.catch((error) => {
+					this.ownershipKnown = false;
+					this.uncertainEffects = true;
+					throw error;
+				});
+			this.clientClosures.set(client, closing);
+			this.pendingClosures.add(closing);
+			const done = () => {
+				this.pendingClosures.delete(closing!);
+			};
+			void closing.then(done, done);
+		}
+		return closing;
 	}
 
 	private async open(): Promise<McpClient> {
+		if (this.closed) throw new Error("MCP server is shut down");
 		this.state = "connecting";
 		this.changed();
 		const retries = "url" in this.entry.config ? CONNECT_RETRY_DELAYS_MS : [];
@@ -369,11 +573,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		if (log) client.onNotification("notifications/message", (params) => log.write(this.entry.name, params));
 		// Closing the client fails its pending initialize or discovery requests and closes the transport.
 		// Memoized: a second `client.close()` returns before the first finished closing the transport.
-		let closing: Promise<void> | undefined;
-		const closeClient = () => {
-			closing ??= client.close().catch(() => undefined);
-			return closing;
-		};
+		const closeClient = () => this.closeClientOnce(client).catch(() => undefined);
 		this.shutdown.signal.addEventListener("abort", closeClient, { once: true });
 		let transport: McpTransport | undefined;
 		try {
@@ -394,6 +594,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 			this.instructions = client.instructions?.trim() || undefined;
 			this.state = "connected";
 			this.error = undefined;
+			this.touchIdle();
 			this.onTools(this);
 			this.changed();
 			return client;
@@ -421,7 +622,8 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 
 	/** The transport dropped. The next call reconnects; until then the status shows why. */
 	private handleClientClose(client: McpClient, stdio: StdioTransport | undefined): void {
-		if (this.client !== client || this.closed) return;
+		if (this.closingIdle || this.client !== client || this.closed) return;
+		this.ownershipKnown = false;
 		this.client = undefined;
 		this.state = "disconnected";
 		const stderr = stdio ? sliceTail(stdio.stderr.trim(), STDERR_TAIL_CHARS) : undefined;
@@ -430,27 +632,45 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 	}
 
 	private async refreshTools(client: McpClient): Promise<void> {
+		if (this.closed || this.memoryRelease || (this.ownershipKnown && this.memoryOwners.size === 0)) return;
+		const end = this.beginOperation();
 		try {
 			const tools = await client.listTools();
 			if (this.client !== client || this.closed) return;
 			this.tools = tools;
 			this.onTools(this);
 		} catch (error) {
-			this.error = `Failed to refresh tools: ${errorMessage(error)}`;
+			if (!this.closed) this.error = `Failed to refresh tools: ${errorMessage(error)}`;
+		} finally {
+			end();
 		}
-		this.changed();
+		if (!this.closed) this.changed();
 	}
 
-	/** Resolves once no transport of this server is open, including one that was still connecting. */
-	async close(): Promise<void> {
+	/** Publish the terminal close latch before callbacks; join detached and initializing transports. */
+	private closeTerminal(): Promise<boolean> {
+		if (this.terminalClose) return this.terminalClose;
+		const client = this.client;
+		const opening = this.opening;
+		this.terminalClose = Promise.resolve().then(async () => {
+			const outcomes = await Promise.allSettled([
+				...this.pendingClosures,
+				client ? this.closeClientOnce(client) : undefined,
+				opening?.catch(() => undefined),
+			]);
+			await this.authProvider?.settled();
+			return outcomes.every((outcome) => outcome.status === "fulfilled") && !this.uncertainEffects;
+		});
+		clearTimeout(this.idleTimer);
 		this.shutdown.abort();
+		this.client = undefined;
 		this.state = "closed";
 		this.changed();
-		const client = this.client;
-		this.client = undefined;
-		await Promise.all([client?.close().catch(() => undefined), this.opening?.catch(() => undefined)]);
-		// A refresh the server already answered may have rotated the refresh token; exiting before the
-		// new tokens are saved would lose the grant.
-		await this.authProvider?.settled();
+		return this.terminalClose;
+	}
+
+	/** Application shutdown joins the first close and any outstanding credential persistence. */
+	async close(): Promise<void> {
+		await this.closeTerminal();
 	}
 }
