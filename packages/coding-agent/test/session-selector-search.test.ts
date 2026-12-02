@@ -306,3 +306,168 @@ describe("session selector search", () => {
 		});
 	});
 });
+
+describe("bounded message search copies", () => {
+	function countLowering(texts: string[], run: (counts: Map<string, number>) => void): void {
+		const original = String.prototype.toLowerCase;
+		const counts = new Map(texts.map((text) => [text, 0]));
+		String.prototype.toLowerCase = function (): string {
+			const text = String(this);
+			if (counts.has(text)) counts.set(text, counts.get(text)! + 1);
+			return original.call(this);
+		};
+		try {
+			run(counts);
+		} finally {
+			String.prototype.toLowerCase = original;
+		}
+	}
+
+	it("does not retain oversized copies across queries but reuses them within a multi-token query", () => {
+		const text = "CACHE ALPHÉ BETA\n".repeat(65536) + "é";
+		const session = makeSession({ id: "big", modified: new Date(0), allMessagesText: text });
+		countLowering([text], (counts) => {
+			expect(filterAndSortSessions([session], 'alphé "beta cache"', "recent")).toEqual([session]);
+			expect(counts.get(text)).toBe(1);
+			expect(filterAndSortSessions([session], 'alphé "beta cache"', "recent")).toEqual([session]);
+			expect(counts.get(text)).toBe(2);
+		});
+	});
+
+	it("evicts older copies across live sessions while retaining the recent entry", () => {
+		const texts = Array.from({ length: 12 }, (_, i) => ("CACHE ALPHÉ BETA " + i + "\n").repeat(10000) + "é");
+		const sessions = texts.map((text, i) =>
+			makeSession({ id: "bounded-" + i, modified: new Date(0), allMessagesText: text }),
+		);
+		countLowering(texts, (counts) => {
+			for (const session of sessions) {
+				expect(filterAndSortSessions([session], '"alphé beta"', "recent")).toEqual([session]);
+			}
+			expect(filterAndSortSessions([sessions[11]!], "alphé", "recent")).toEqual([sessions[11]]);
+			expect(counts.get(texts[11]!)).toBe(1);
+			expect(filterAndSortSessions([sessions[0]!], "alphé", "recent")).toEqual([sessions[0]]);
+			expect(counts.get(texts[0]!)).toBe(2);
+		});
+	});
+
+	it("preserves exact Unicode case, whitespace, source replacement and regex behavior", () => {
+		const text = "ΟΣ İ  CACHE\nBETA ".repeat(65000);
+		const session = makeSession({ id: "unicode", modified: new Date(0), allMessagesText: text });
+		expect(filterAndSortSessions([session], '"ος i̇ cache beta"', "relevance")).toEqual([session]);
+		expect(filterAndSortSessions([session], "re:CACHE\\s+BETA", "recent")).toEqual([session]);
+		session.allMessagesText = "OTHER TOKEN";
+		expect(filterAndSortSessions([session], '"cache beta"', "recent")).toEqual([]);
+		expect(filterAndSortSessions([session], "other", "recent")).toEqual([session]);
+	});
+});
+
+describe("allocation-free ASCII and normalized phrase matching", () => {
+	it("uses no lowercase history copy for large ASCII literals and phrases", () => {
+		const text = "CACHE  ALPHA\nBETA [LITERAL]+ ".repeat(40000);
+		const session = makeSession({ id: "ascii", modified: new Date(0), allMessagesText: text });
+		const original = String.prototype.toLowerCase;
+		let calls = 0;
+		String.prototype.toLowerCase = function (): string {
+			if (String(this) === text) calls++;
+			return original.call(this);
+		};
+		try {
+			for (let i = 0; i < 2; i++) {
+				expect(filterAndSortSessions([session], 'alpha "beta [literal]+"', "recent")).toEqual([session]);
+				expect(filterAndSortSessions([session], '"beta literal"', "recent")).toEqual([]);
+			}
+			expect(calls).toBe(0);
+		} finally {
+			String.prototype.toLowerCase = original;
+		}
+	});
+
+	it("agrees with full Unicode normalization for literal punctuation, whitespace and long phrases", () => {
+		const texts = [
+			"  CACHE\tALPHA\nBETA [LITERAL]+  ",
+			"  OS\tΟΣ İ\u00a0[ALPHA]+ \u2028BETA  ",
+			"CACHE ALPHA\nBETA " + "A ".repeat(400),
+			"CACHE  ALPHA\nBETA [LITERAL]+ ".repeat(4000),
+			"ΟΣ İ  CACHE\nBETA ".repeat(5000),
+		];
+		const phrases = [
+			"cache alpha",
+			"alpha beta",
+			"[literal]+",
+			"beta [literal]+",
+			"ος i̇",
+			"i̇ [alpha]+ beta",
+			"not found",
+			"a ".repeat(300).trim(),
+			"a beta",
+		];
+		for (const text of texts) {
+			const session = makeSession({ id: "case", modified: new Date(0), allMessagesText: text });
+			for (const phrase of phrases) {
+				const expected = text
+					.toLowerCase()
+					.replace(/\s+/g, " ")
+					.trim()
+					.includes(phrase.toLowerCase().replace(/\s+/g, " ").trim());
+				expect(filterAndSortSessions([session], '"' + phrase + '"', "recent").length).toBe(expected ? 1 : 0);
+			}
+		}
+	});
+});
+
+describe("mixed Unicode ASCII search", () => {
+	it("does not lowercase large mixed histories for bounded ASCII tokens and phrases", () => {
+		const text = "Ω CACHE ALPHA\nBETA K İ ſ ".repeat(7000);
+		const session = makeSession({ id: "000", cwd: "/000", modified: new Date(0), allMessagesText: text });
+		const original = String.prototype.toLowerCase;
+		let copies = 0;
+		String.prototype.toLowerCase = function (): string {
+			if (String(this) === text) copies++;
+			return original.call(this);
+		};
+		try {
+			for (let i = 0; i < 2; i++) {
+				expect(filterAndSortSessions([session], 'alpha "beta k" i', "recent")).toEqual([session]);
+				expect(filterAndSortSessions([session], '"i s"', "recent")).toEqual([]);
+			}
+			if (process.versions.unicode === "17.0") expect(copies).toBe(0);
+		} finally {
+			String.prototype.toLowerCase = original;
+		}
+	});
+	it("matches the full lowercase oracle for special folds, expansion, whitespace and punctuation", () => {
+		const parts = ["AİB", "Aİ", "AKB", "ſ", "İ", "Iİ", "İI", "İ k", "K\tİ", "A I", "Σς", "[+]", "A\nB", "é"];
+		const queries = [
+			"i",
+			"k",
+			"s",
+			"a",
+			"ia",
+			"ai",
+			"ik",
+			"ki",
+			"ii",
+			"kk",
+			"is",
+			"si",
+			"i k",
+			"k i",
+			"a i",
+			"i a",
+			"s i",
+			"[+]",
+			"a b",
+			"a.b",
+		];
+		for (const part of parts) {
+			const text = ("Ω " + part + " Ω ").repeat(16000);
+			const session = makeSession({ id: "000", cwd: "/000", modified: new Date(0), allMessagesText: text });
+			const normalized = text.toLowerCase().replace(/\s+/g, " ").trim();
+			for (const q of queries) {
+				expect(filterAndSortSessions([session], `"${q}"`, "recent").length, JSON.stringify({ part, q })).toBe(
+					normalized.includes(q) ? 1 : 0,
+				);
+			}
+		}
+	});
+});

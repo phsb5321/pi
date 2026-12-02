@@ -44,6 +44,20 @@ function response(content: AssistantMessage["content"]): AssistantMessage {
 }
 
 describe("branch summarization", () => {
+	it("keeps selected entries chronological after a token budget stop", () => {
+		const row = (content: string, timestamp: number) => ({
+			type: "message" as const,
+			id: String(timestamp),
+			parentId: timestamp === 1 ? null : String(timestamp - 1),
+			timestamp: new Date(timestamp).toISOString(),
+			message: { role: "user" as const, content, timestamp },
+		});
+		const branch = [row("omit me!", 1), row("aaaa", 2), row("bbbb", 3)];
+		const prepared = prepareBranchEntries(branch, 2);
+		expect(prepared.messages).toEqual([branch[1].message, branch[2].message]);
+		expect(prepared.totalTokens).toBe(2);
+	});
+
 	it("passes the thinking level only for reasoning-capable models", async () => {
 		const seen: Array<SimpleStreamOptions["reasoning"]> = [];
 		const streamFn: StreamFn = (_model, _context, options) => {

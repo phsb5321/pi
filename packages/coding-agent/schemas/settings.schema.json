@@ -183,6 +183,11 @@
           "type": "number",
           "default": 60000
         },
+        "maxQueueWaitMs": {
+          "type": "number",
+          "description": "Total gateway queue wait per turn in milliseconds; queue bounces do not spend retries.",
+          "default": 1800000
+        },
         "provider": {
           "type": "object",
           "properties": {
@@ -409,6 +414,10 @@
           "type": "boolean",
           "description": "Clear empty rows when content shrinks.",
           "default": false
+        },
+        "unfocusedRenderIntervalMs": {
+          "type": "number",
+          "description": "Frame interval in milliseconds while the terminal reports focus loss. Unset or 0 leaves the interval off."
         },
         "showTerminalProgress": {
           "type": "boolean",

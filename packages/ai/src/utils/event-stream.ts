@@ -118,6 +118,13 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEve
 		super.push(event);
 	}
 
+	/** Publish the terminal failure and release any other waiting consumers. */
+	fail(message: AssistantMessage, reason: "error" | "aborted"): void {
+		message.stopReason = reason;
+		this.push({ type: "error", reason, error: message });
+		this.end();
+	}
+
 	override end(result?: AssistantMessage): void {
 		if (result !== undefined) this.#time(result);
 		super.end(result);

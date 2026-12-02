@@ -1,0 +1,123 @@
+# Exact 1.5.2 release lineage; do not inherit main's retired catalog entry point.
+name: ci
+
+on:
+  # Same trigger as main: every pushed branch head gets the required checks.
+  push:
+    branches-ignore: ['archive/**']
+    tags-ignore: ['*']
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-check-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash -eo pipefail {0}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev ripgrep
+          # Keep the existing runner's fd version; Pi relies on --no-require-git.
+          curl -fsSL https://github.com/sharkdp/fd/releases/download/v10.5.0/fd-v10.5.0-x86_64-unknown-linux-musl.tar.gz | sudo tar -xz -C /usr/local/bin --strip-components=1 --wildcards '*/fd'
+          fd --version
+
+      - name: Report runner limits
+        run: |
+          echo "memory.max=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo unknown) cpus=$(nproc)"
+          free -m | sed -n '1,2p'
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Hydrate model data
+        # Check the catalog revision this line ships (nix/model-catalog.json), not today's upstream.
+        run: |
+          revision=$(node -p "require('./nix/model-catalog.json').revision")
+          curl -fsSL "https://pi.dev/api/models/revisions/${revision}?types=chat,image,classifier" -o /tmp/pi-model-catalog.json
+          echo "${revision#sha256-}  /tmp/pi-model-catalog.json" | sha256sum -c -
+          node packages/ai/scripts/hydrate-model-catalog.ts /tmp/pi-model-catalog.json
+
+      - name: Build
+        run: npm run build:offline
+
+      - name: Check
+        env:
+          # tsc 7 runs four checkers and peaks near 3.7 GiB; the CI runner killed it (exit 137).
+          # One checker under a soft Go heap limit peaks at 2.2 GiB and checks the same program.
+          GOMEMLIMIT: 2400MiB
+        run: |
+          script=$(node -p "require('./package.json').scripts.check")
+          patched=${script//tsc --noEmit/tsc --noEmit --checkers 1}
+          test "$(grep -o 'tsc --noEmit --checkers 1' <<<"$patched" | wc -l)" -eq 2
+          npm pkg set "scripts.check=$patched"
+          npm run check
+          git checkout -- package.json
+
+      # The act-22.04 runner image ships no Rust; install the daemon's own pinned channel.
+      - name: Install Rust toolchain
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' packages/env/daemon/rust-toolchain.toml)
+          test -n "$channel"
+          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$channel"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build the pi-env daemon
+        run: npm run build:daemon --workspace packages/env
+
+      - name: Test
+        # The Server runner starts job containers as root with no init: permission tests cannot see EACCES and
+        # killed grandchildren stay zombies. Run the unchanged suite as an ordinary user under a reaping subreaper.
+        run: |
+          sudo apt-get install -y --no-install-recommends tini
+          id ci >/dev/null 2>&1 || sudo useradd --create-home ci
+          sudo chown -R ci: .
+          sudo -H -u ci env "PATH=$PATH" CI=true PI_NO_LOCAL_LLM=1 VITEST_MAX_WORKERS=2 tini -s -- npm test
+
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash -eo pipefail {0}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Regenerate model catalog
+        run: npm run generate:models
+
+      - name: Verify catalog is clean
+        run: |
+          git diff --exit-code HEAD -- packages/ai/src/models.generated.ts ':(glob)packages/ai/src/providers/*.models.ts'
+          untracked=$(git ls-files --others --exclude-standard -- ':(glob)packages/ai/src/providers/*.models.ts')
+          test -z "$untracked"

@@ -12,7 +12,13 @@ import { getAgentDir } from "../config.ts";
 import { raceWithAbortSignal } from "../utils/abort.ts";
 import { getFileRevision, normalizePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
-import { clearConfigValueCacheEntry, isCommandConfigValue, resolveConfigValue } from "./resolve-config-value.ts";
+import {
+	clearConfigValueCacheEntry,
+	createScopedConfigValueResolver,
+	isCommandConfigValue,
+	resolveConfigValue,
+	type ScopedConfigValueOptions,
+} from "./resolve-config-value.ts";
 
 type AuthStorageData = Record<string, Credential>;
 
@@ -330,13 +336,30 @@ export class AuthStorage implements CredentialStore {
 	private storage: AuthStorageBackend;
 	private authPath: string | undefined;
 	private readState: AuthFileReadState;
+	private readonly scope: ScopedConfigValueOptions | undefined;
+	private readonly scopedResolvers = new Map<
+		string,
+		{
+			key: string;
+			env: Record<string, string>;
+			resolver: ReturnType<typeof createScopedConfigValueResolver>;
+		}
+	>();
 
-	private constructor(storage: AuthStorageBackend, authPath?: string) {
+	private constructor(storage: AuthStorageBackend, authPath?: string, scope?: ScopedConfigValueOptions) {
 		this.storage = storage;
 		this.authPath = authPath;
+		this.scope = scope && {
+			cwd: scope.cwd,
+			env: Object.assign(Object.create(null), scope.env),
+			shell: { ...scope.shell, args: [...scope.shell.args] },
+		};
+		// Scoped stores never share mutable credential read state across seats.
 		this.readState =
-			authPath && sharedAuthFileReadState?.authPath === authPath ? sharedAuthFileReadState.readState : { data: {} };
-		if (authPath && !sharedAuthFileReadState) {
+			!scope && authPath && sharedAuthFileReadState?.authPath === authPath
+				? sharedAuthFileReadState.readState
+				: { data: {} };
+		if (!scope && authPath && !sharedAuthFileReadState) {
 			sharedAuthFileReadState = { authPath, readState: this.readState };
 		}
 		if (authPath) {
@@ -349,6 +372,19 @@ export class AuthStorage implements CredentialStore {
 	static create(authPath: string = join(getAgentDir(), "auth.json")): AuthStorage {
 		const normalizedAuthPath = normalizePath(authPath);
 		return new AuthStorage(new FileAuthStorageBackend(normalizedAuthPath), normalizedAuthPath);
+	}
+
+	/** Create a seat-local credential store with explicit cwd, environment and command cache. */
+	static createScoped(authPath: string, scope: ScopedConfigValueOptions): AuthStorage {
+		const normalizedAuthPath = normalizePath(authPath);
+		return new AuthStorage(new FileAuthStorageBackend(normalizedAuthPath), normalizedAuthPath, scope);
+	}
+
+	/** In-memory equivalent, for callers supplying credentials under the same explicit scope. */
+	static inMemoryScoped(data: AuthStorageData, scope: ScopedConfigValueOptions): AuthStorage {
+		const storage = new InMemoryAuthStorageBackend();
+		storage.withLock(() => ({ result: undefined, next: JSON.stringify(data, null, 2) }));
+		return new AuthStorage(storage, undefined, scope);
 	}
 
 	static fromStorage(storage: AuthStorageBackend): AuthStorage {
@@ -369,6 +405,13 @@ export class AuthStorage implements CredentialStore {
 	}
 
 	private updateReadState(data: AuthStorageData, revision?: string): void {
+		// An observed revocation must invalidate cached command results even when another store wrote it.
+		for (const provider of this.scopedResolvers.keys()) {
+			const credential = data[provider];
+			if (credential?.type !== "api_key" || credential.key === undefined) {
+				this.scopedResolvers.delete(provider);
+			}
+		}
 		this.readState.data = data;
 		this.readState.revision = revision;
 	}
@@ -440,12 +483,30 @@ export class AuthStorage implements CredentialStore {
 		}
 	}
 
+	private resolveScopedKey(provider: string, key: string, credentialEnv?: Record<string, string>): string | undefined {
+		const scope = this.scope;
+		if (!scope) return resolveConfigValue(key, credentialEnv);
+		// Credential-specific overrides are part of this provider's seat-local identity.
+		const env: Record<string, string> = Object.assign(Object.create(null), scope.env, credentialEnv);
+		const cached = this.scopedResolvers.get(provider);
+		if (
+			cached?.key === key &&
+			Object.keys(cached.env).length === Object.keys(env).length &&
+			Object.entries(env).every(([name, value]) => cached.env[name] === value)
+		) {
+			return cached.resolver.resolve(key);
+		}
+		const resolver = createScopedConfigValueResolver({ ...scope, env });
+		this.scopedResolvers.set(provider, { key, env, resolver });
+		return resolver.resolve(key);
+	}
+
 	async read(provider: string, options?: AuthOperationOptions): Promise<Credential | undefined> {
 		const credential = (await this.readLatestData(options))[provider];
 		options?.signal?.throwIfAborted();
 		if (credential?.type !== "api_key") return credential;
 		if (credential.key === undefined) return credential;
-		return { ...credential, key: resolveConfigValue(credential.key, credential.env) };
+		return { ...credential, key: this.resolveScopedKey(provider, credential.key, credential.env) };
 	}
 
 	async modify(
@@ -473,7 +534,10 @@ export class AuthStorage implements CredentialStore {
 		this.updateReadState(latestData, revision);
 		// Command results are cached for the process. Saving a `!command` key, even the same one, runs it
 		// again, so signing in to a secrets manager and saving the key again recovers from a failure.
-		if (written?.type === "api_key" && written.key) clearConfigValueCacheEntry(written.key);
+		if (written) {
+			if (this.scope) this.scopedResolvers.delete(provider);
+			else if (written.type === "api_key" && written.key) clearConfigValueCacheEntry(written.key);
+		}
 		return result;
 	}
 
@@ -486,6 +550,7 @@ export class AuthStorage implements CredentialStore {
 			return { result: undefined, next: JSON.stringify(currentData, null, 2) };
 		}, options);
 		this.updateReadState(latestData);
+		this.scopedResolvers.delete(provider);
 	}
 
 	/** List credential metadata without resolving configured key values. */

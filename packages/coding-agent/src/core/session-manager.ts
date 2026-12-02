@@ -38,7 +38,17 @@ import {
 	createCompactionSummaryMessage,
 	createCustomMessage,
 } from "./messages.ts";
+import type { OwnedTranscriptPage, SessionWriterCustody } from "./session-writer-custody.ts";
 export const CURRENT_SESSION_VERSION = 3;
+
+export interface OwnedHistorySnapshot {
+	revision: string;
+	leafId: string | null;
+}
+export interface OwnedHistoryPage extends OwnedTranscriptPage {
+	sessionId: string;
+	leafId: string | null;
+}
 
 export interface SessionHeader {
 	type: "session";
@@ -626,42 +636,62 @@ function parseSessionEntryLine(line: string): FileEntry | null {
 	}
 }
 
+/** Read using the same bounded streaming decoder for legacy and owned sessions. */
+function readSessionEntries(
+	readChunk: (buffer: Buffer) => number,
+	validateFirstEntry?: (entry: FileEntry) => void,
+): {
+	entries: FileEntry[];
+	pending: string;
+	malformed: boolean;
+} {
+	const entries: FileEntry[] = [];
+	let pending = "";
+	let malformed = false;
+	const accept = (line: string): void => {
+		const entry = parseSessionEntryLine(line);
+		if (entry) {
+			if (entries.length === 0) validateFirstEntry?.(entry);
+			entries.push(entry);
+		} else if (line.trim()) malformed = true;
+	};
+	const decoder = new StringDecoder("utf8");
+	const buffer = Buffer.allocUnsafe(SESSION_READ_BUFFER_SIZE);
+
+	while (true) {
+		const bytesRead = readChunk(buffer);
+		if (bytesRead === 0) break;
+		const text = decoder.write(buffer.subarray(0, bytesRead));
+		// Only the new text is scanned, so a line longer than the read buffer is not rescanned per read.
+		let lineStart = 0;
+		let newlineIndex = text.indexOf("\n", lineStart);
+		while (newlineIndex !== -1) {
+			accept(pending + text.slice(lineStart, newlineIndex));
+			pending = "";
+			lineStart = newlineIndex + 1;
+			newlineIndex = text.indexOf("\n", lineStart);
+		}
+		pending += text.slice(lineStart);
+	}
+
+	pending += decoder.end();
+	accept(pending);
+	return { entries, pending, malformed };
+}
+
 /** Exported for testing */
 export function loadEntriesFromFile(filePath: string): FileEntry[] {
 	const resolvedFilePath = normalizePath(filePath);
 	if (!existsSync(resolvedFilePath)) return [];
 
-	const entries: FileEntry[] = [];
-	let pending = "";
 	const fd = openSync(resolvedFilePath, "r");
+	let result: ReturnType<typeof readSessionEntries>;
 	try {
-		const decoder = new StringDecoder("utf8");
-		const buffer = Buffer.allocUnsafe(SESSION_READ_BUFFER_SIZE);
-
-		while (true) {
-			const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
-			if (bytesRead === 0) break;
-
-			const text = decoder.write(buffer.subarray(0, bytesRead));
-			// Only the new text is scanned, so a line longer than the read buffer is not rescanned per read.
-			let lineStart = 0;
-			let newlineIndex = text.indexOf("\n", lineStart);
-			while (newlineIndex !== -1) {
-				const entry = parseSessionEntryLine(pending + text.slice(lineStart, newlineIndex));
-				if (entry) entries.push(entry);
-				pending = "";
-				lineStart = newlineIndex + 1;
-				newlineIndex = text.indexOf("\n", lineStart);
-			}
-			pending += text.slice(lineStart);
-		}
-
-		pending += decoder.end();
-		const finalEntry = parseSessionEntryLine(pending);
-		if (finalEntry) entries.push(finalEntry);
+		result = readSessionEntries((buffer) => readSync(fd, buffer, 0, buffer.length, null));
 	} finally {
 		closeSync(fd);
 	}
+	const { entries, pending } = result;
 
 	// Validate session header before repairing the file.
 	if (entries.length === 0) return entries;
@@ -1003,6 +1033,7 @@ export class SessionManager {
 	private customSessionDir: string | undefined;
 	private cwd: string;
 	private persist: boolean;
+	private writerCustody?: SessionWriterCustody;
 	private flushed: boolean = false;
 	private fileEntries: FileEntry[] = [];
 	private byId: Map<string, SessionEntry> = new Map();
@@ -1043,6 +1074,7 @@ export class SessionManager {
 
 	/** Switch to a different session file (used for resume and branching) */
 	setSessionFile(sessionFile: string): void {
+		if (this.writerCustody) throw new Error("Session replacement requires an explicit writer-custody handoff");
 		this._setSessionFile(sessionFile);
 	}
 
@@ -1075,6 +1107,7 @@ export class SessionManager {
 	}
 
 	newSession(options?: NewSessionOptions): string | undefined {
+		if (this.writerCustody) throw new Error("Session replacement requires an explicit writer-custody handoff");
 		if (options?.id !== undefined) {
 			assertValidSessionId(options.id);
 		}
@@ -1142,6 +1175,7 @@ export class SessionManager {
 	}
 
 	private _rewriteFile(): void {
+		if (this.writerCustody) throw new Error("Transcript rewrite requires explicit writer-custody handoff");
 		if (!this.persist || !this.sessionFile) return;
 		mkdirSync(dirname(this.sessionFile), { recursive: true });
 		const fd = openSync(this.sessionFile, "w");
@@ -1185,6 +1219,15 @@ export class SessionManager {
 		return this.sessionFile;
 	}
 
+	/** Page original JSONL bytes using the held descriptor and the selected branch identity. */
+	readOwnedHistoryPage(offset: number, snapshot?: OwnedHistorySnapshot): OwnedHistoryPage {
+		if (!this.writerCustody) throw new Error("History paging requires an owned persistent session");
+		const leafId = this.leafId;
+		if (snapshot && snapshot.leafId !== leafId) throw new Error("Owned history branch changed");
+		const page = this.writerCustody.readPage(offset, snapshot?.revision);
+		return { ...page, sessionId: this.sessionId, leafId };
+	}
+
 	/**
 	 * A new session file is created only once the session contains a user or assistant message.
 	 * Setup entries alone (model, thinking level, system prompt) stay in memory so opening and
@@ -1198,6 +1241,10 @@ export class SessionManager {
 	}
 
 	_persist(entry: SessionEntry): void {
+		if (this.writerCustody) {
+			this.writerCustody.append(`${JSON.stringify(entry)}\n`);
+			return;
+		}
 		if (!this.persist || !this.sessionFile) return;
 
 		if (!this.flushed) {
@@ -1669,6 +1716,7 @@ export class SessionManager {
 	 * Returns the new session file path, or undefined if not persisting.
 	 */
 	createBranchedSession(leafId: string): string | undefined {
+		if (this.writerCustody) throw new Error("Session replacement requires an explicit writer-custody handoff");
 		const previousSessionFile = this.sessionFile;
 		const path = this.getBranch(leafId);
 		if (path.length === 0) {
@@ -1820,6 +1868,39 @@ export class SessionManager {
 		}
 		const cwd = cwdOverride ?? (header ? getSessionHeaderCwd(header) : undefined) ?? process.cwd();
 		return new SessionManager(cwd, sessionDir, resolvedPath, true, undefined, preloadedFileEntries);
+	}
+
+	/** Open a current-version transcript only after the host acquired its writer custody. */
+	static openWithWriterCustody(custody: SessionWriterCustody, expectedSessionId: string): SessionManager {
+		custody.bindManager();
+		// Reject a mismatched header before decoding or retaining the rest of the transcript.
+		const { entries, pending, malformed } = custody.readSnapshot((readChunk) =>
+			readSessionEntries(readChunk, (header) => {
+				if (
+					header.type !== "session" ||
+					header.version !== CURRENT_SESSION_VERSION ||
+					header.id !== expectedSessionId
+				) {
+					throw new Error("Transcript header/version does not match writer-custody intent");
+				}
+				if (!getSessionHeaderCwd(header)) throw new Error("Transcript cwd does not match writer-custody intent");
+			}),
+		);
+		if (pending || malformed) throw new Error("Transcript requires repair before owned open");
+		const header = entries[0];
+		if (header?.type !== "session" || header.version !== CURRENT_SESSION_VERSION || header.id !== expectedSessionId) {
+			throw new Error("Transcript header/version does not match writer-custody intent");
+		}
+		const cwd = getSessionHeaderCwd(header);
+		if (!cwd) throw new Error("Transcript cwd does not match writer-custody intent");
+		// Construct from the already-loaded current-version entries. No path repair or file creation is allowed.
+		const manager = new SessionManager(cwd, resolve(custody.path, ".."), undefined, false, undefined, entries);
+		custody.assertHeld();
+		manager.sessionFile = custody.path;
+		manager.persist = true;
+		manager.flushed = true;
+		manager.writerCustody = custody;
+		return manager;
 	}
 
 	/**

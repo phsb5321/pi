@@ -62,6 +62,12 @@ const RetrySettingsSchema = Type.Object({
 		}),
 	),
 	maxAgentDelayMs: Type.Optional(Type.Number({ default: SETTINGS_DEFAULTS.retry.maxAgentDelayMs })),
+	maxQueueWaitMs: Type.Optional(
+		Type.Number({
+			description: "Total gateway queue wait per turn in milliseconds; queue bounces do not spend retries.",
+			default: SETTINGS_DEFAULTS.retry.maxQueueWaitMs,
+		}),
+	),
 	provider: Type.Optional(ProviderRetrySettingsSchema),
 	maxDelayMs: Type.Optional(
 		Type.Number({
@@ -88,6 +94,12 @@ const TerminalSettingsSchema = Type.Object({
 		Type.Boolean({
 			description: "Clear empty rows when content shrinks.",
 			default: SETTINGS_DEFAULTS.terminal.clearOnShrink,
+		}),
+	),
+	unfocusedRenderIntervalMs: Type.Optional(
+		Type.Number({
+			description:
+				"Frame interval in milliseconds while the terminal reports focus loss. Unset or 0 leaves the interval off.",
 		}),
 	),
 	showTerminalProgress: Type.Optional(

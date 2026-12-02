@@ -36,6 +36,7 @@ import {
 	isConfigValueConfigured,
 	resolveConfigValueOrThrow,
 	resolveHeadersOrThrow,
+	type ScopedConfigValueOptions,
 } from "./resolve-config-value.ts";
 
 export interface ExtensionOAuthConfig {
@@ -426,6 +427,7 @@ function composeApiKeyAuth(
 	base: Provider | undefined,
 	config: ModelsJsonProvider | undefined,
 	extension: ProviderConfigInput | undefined,
+	scope?: ScopedConfigValueOptions,
 ): ApiKeyAuth | undefined {
 	const inherited = base?.auth.apiKey;
 	const rawKey = configuredApiKey(config, extension);
@@ -471,7 +473,7 @@ function composeApiKeyAuth(
 						: undefined;
 			} else if (rawKey !== undefined) {
 				const env = await configContextEnv([rawKey], input.ctx);
-				const key = resolveConfigValueOrThrow(rawKey, `API key for provider "${providerId}"`, env);
+				const key = resolveConfigValueOrThrow(rawKey, `API key for provider "${providerId}"`, env, scope);
 				result = inherited
 					? await inherited.resolve({ ...input, credential: { type: "api_key", key } })
 					: { auth: { apiKey: key }, source: "configured API key" };
@@ -481,7 +483,7 @@ function composeApiKeyAuth(
 			if (!result) return undefined;
 			const explicitEnv = { ...(input.credential?.env ?? {}), ...(result.env ?? {}) };
 			const headerEnv = await configContextEnv(Object.values(rawHeaders ?? {}), input.ctx, explicitEnv);
-			const headers = resolveHeadersOrThrow(rawHeaders, `provider "${providerId}"`, headerEnv);
+			const headers = resolveHeadersOrThrow(rawHeaders, `provider "${providerId}"`, headerEnv, scope);
 			return { ...result, auth: withConfiguredAuth(result.auth, headers, authHeader) };
 		},
 	};
@@ -492,6 +494,7 @@ function composeOAuthAuth(
 	base: Provider | undefined,
 	config: ModelsJsonProvider | undefined,
 	extension: ProviderConfigInput | undefined,
+	scope?: ScopedConfigValueOptions,
 ): OAuthAuth | undefined {
 	const oauth = extension?.oauth ? adaptOAuth(extension.oauth) : base?.auth.oauth;
 	if (!oauth) return undefined;
@@ -506,6 +509,7 @@ function composeOAuthAuth(
 				rawHeaders,
 				`provider "${providerId}"`,
 				typeof env === "object" && env !== null ? (env as Record<string, string>) : undefined,
+				scope,
 			);
 			return withConfiguredAuth(auth, headers, authHeader);
 		},
@@ -551,6 +555,7 @@ export function composeModelProvider(
 	base: Provider | undefined,
 	modelConfig: ModelConfig,
 	extension: ProviderConfigInput | undefined,
+	scope?: ScopedConfigValueOptions,
 ): Provider {
 	const config = modelConfig.getProvider(providerId);
 	let extensionOAuthCredential: OAuthCredentials | undefined;
@@ -582,8 +587,8 @@ export function composeModelProvider(
 	};
 	// Validate eagerly so registration/reload reports structural errors immediately.
 	getAllModels();
-	const apiKey = composeApiKeyAuth(providerId, base, config, extension);
-	const oauth = composeOAuthAuth(providerId, base, config, extension);
+	const apiKey = composeApiKeyAuth(providerId, base, config, extension, scope);
+	const oauth = composeOAuthAuth(providerId, base, config, extension, scope);
 	if (!apiKey && !oauth) throw new Error(`Provider ${providerId}: no authentication method configured.`);
 
 	const supportsBaseApi = (model: Model<Api>) => base?.getModels().some((entry) => entry.api === model.api) ?? false;
@@ -702,11 +707,13 @@ export function resolveConfiguredModelHeaders(
 	config: ModelsJsonProvider | undefined,
 	extension: ProviderConfigInput | undefined,
 	env?: Record<string, string>,
+	scope?: ScopedConfigValueOptions,
 ): Record<string, string> | undefined {
 	return resolveHeadersOrThrow(
 		rawModelHeaders(model, config, extension),
 		`model "${model.provider}/${model.id}"`,
 		env,
+		scope,
 	);
 }
 
@@ -719,10 +726,13 @@ export function resolveCompatibilityRequestConfig(
 	model: AnyModel,
 	config: ModelsJsonProvider | undefined,
 	extension: ProviderConfigInput | undefined,
+	scope?: ScopedConfigValueOptions,
 ): CompatibilityRequestConfig {
 	const configured = resolveHeadersOrThrow(
 		{ ...configuredHeaders(config, extension), ...rawModelHeaders(model, config, extension) },
 		`model "${model.provider}/${model.id}"`,
+		undefined,
+		scope,
 	);
 	return {
 		headers: model.headers || configured ? { ...model.headers, ...configured } : undefined,
@@ -733,13 +743,18 @@ export function resolveCompatibilityRequestConfig(
 export function configuredRequestAuthStatus(
 	config: ModelsJsonProvider | undefined,
 	extension: ProviderConfigInput | undefined,
+	scope?: ScopedConfigValueOptions,
 ): AuthStatus | undefined {
 	const value = configuredApiKey(config, extension);
 	if (value === undefined) return undefined;
 	if (isCommandConfigValue(value)) return { configured: true, source: "models_json_command" };
 	const names = getConfigValueEnvVarNames(value);
 	if (names.length > 0) {
-		return isConfigValueConfigured(value)
+		return (
+			scope
+				? names.every((name) => Object.hasOwn(scope.env, name) && !!scope.env[name])
+				: isConfigValueConfigured(value)
+		)
 			? { configured: true, source: "environment", label: names.join(", ") }
 			: { configured: false };
 	}

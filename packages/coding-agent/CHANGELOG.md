@@ -256,6 +256,12 @@
 
 - Removed the retired `deepseek-v3.2` and `deepseek-v4-flash` from the Qwen Token Plan Team providers; use `deepseek-v4-flash-0731` or `deepseek-v4.1-flash` ([#11773](https://github.com/earendil-works/pi/issues/11773))
 
+- Added `lazy` and `idleTimeout` to MCP server entries: a `lazy` server starts on its first call from a cached tool list, and a server with `idleTimeout` closes (stdio child included) after that many idle seconds and reconnects on the next call.
+- Added opt-in idle-seat sleep, default OFF: with `PI_SEAT_SLEEP_MIN` set and a resident launcher present
+  (`PI_SEAT_SLEEP_LAUNCHER=1`), an idle seat writes a checkpoint and exits instead of holding ~150 MiB; the
+  launcher's stub (`assets/seat-sleep-stub.sh`) holds the pane and wakes pi on the first input line, resuming the
+  checkpoint's session file (falling back to `--continue` only when that file is gone). Without the launcher the
+  feature registers no listener and no timer.
 ## [1.5.2] - 2026-11-10
 
 ### New Features
@@ -852,8 +858,14 @@
 - MCP OAuth credentials are now stored per server name and URL, so MCP servers with the same URL can sign in with different accounts. Credentials stored by URL alone move to the first server that uses them ([#10252](https://github.com/earendil-works/pi/issues/10252)).
 - Codemode costs far fewer prompt tokens: with the default tools and codemode active, a GPT-5.6 request shrinks from about 5,300 to 3,300 tokens. The `codemode` description lists the script globals in one line each and points to the new [Codemode](docs/codemode.md) reference for the `models` API, which the model reads when it needs it. Declared tools say in one line how scripts call them and what the call resolves to, instead of repeating their full declaration, and the system prompt's codemode guidance and MCP server section are shorter.
 - Codemode errors now say how to recover: reading a tool or `models` member that does not exist names the close matches (`tools.Bash` suggests `tools.bash`), `models.classify()` and `models.generateImages()` reject malformed arguments with the expected shape, an unknown model points to `models.getAvailableOfType()`, an oversized `store()` value explains what the store is for, and a script that generates images without showing them gets a note. Scripts that probed for a tool with `typeof tools.name` must use `"name" in tools`.
+- Tool result render caches (renderer reuse chains, converted images, image children) are dropped once the session settles and rebuilt on the next render.
+- The main screen's previous-frame diff lines are dropped at the same settled point; the next paint does a full repaint of identical output.
 - `/login` and `/logout` now label providers without credentials as "not configured" instead of "unconfigured".
 - OAuth browser pages now show the color Pi logo.
+
+### Changed
+
+- Syntax highlighting grammars now load per language on first use: each language loads its exact grammar when it is first rendered, from code blocks or file renderers alike, and the full language catalog is no longer loaded at startup.
 
 ### Fixed
 
@@ -870,6 +882,18 @@
 - Fixed slash command autocompletion not triggering when the input starts with whitespace ([#10218](https://github.com/earendil-works/pi/pull/10218) by [@haoqixu](https://github.com/haoqixu)).
 - Fixed color bleeding past mouse selections and search highlights in fullscreen mode when a styled token ends at the highlight boundary ([#10169](https://github.com/earendil-works/pi/issues/10169)).
 - Fixed memory retained per rendered message in the transcript; a long assistant message keeps about a fifth of the heap it kept before.
+
+### Changed
+
+- Skills and prompt templates are now discovered and parsed when they are first read instead of at session creation, and their YAML and ignore-match dependencies load with them.
+
+### Changed
+
+- The llama.cpp extension's Hugging Face and UI modules now load on the first `/llama` command instead of at extension initialization (first-command latency shifts accordingly; the client module stays extension-loadable because the provider value-imports it).
+
+### Changed
+
+- Mermaid diagrams now load their renderer on the first mermaid code block instead of at CLI startup.
 
 ## [0.99.2] - 2026-09-30
 
@@ -1263,6 +1287,8 @@
 - Added `ui_prompt_start` and `ui_prompt_end` extension events so host integrations can distinguish active agent work from waiting on user-facing `ctx.ui` prompts ([#8355](https://github.com/earendil-works/pi/pull/8355) by [@cristinaponcela](https://github.com/cristinaponcela)).
 - Added `detectSupportedImageMimeTypeFromFile()` to the public library exports ([#8600](https://github.com/earendil-works/pi/pull/8600) by [@xl0](https://github.com/xl0)).
 - Added inherited experimental vision-capable `deepseek-v4-flash-vision-exp` model support.
+- Added opt-in `PI_PANE_TTL_MIN` idle time-to-live for interactive panes: after N minutes of quiet time Pi writes an expiry receipt for the Herdr roster and exits 0. Active work never counts as idle.
+- Added `ui_prompt_start` and `ui_prompt_end` extension events so host integrations can distinguish active agent work from waiting on user-facing `ctx.ui` prompts ([#5329](https://github.com/earendil-works/pi/issues/5329)).
 - Added transcript usage notices for compaction and branch summaries when cache miss notices are enabled.
 - Added RPC `clear_queue` to retrieve and remove queued steering and follow-up messages ([#8432](https://github.com/earendil-works/pi/issues/8432)).
 - Added environment variables and advanced settings for overriding auto-detected terminal hyperlink, image, and truecolor capabilities ([#8665](https://github.com/earendil-works/pi/issues/8665)).

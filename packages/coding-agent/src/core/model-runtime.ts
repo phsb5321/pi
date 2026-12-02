@@ -1,4 +1,5 @@
-import { dirname, join } from "node:path";
+import { access } from "node:fs/promises";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
 	type AnyModel,
 	type Api,
@@ -7,6 +8,7 @@ import {
 	type AssistantMessage,
 	type AssistantMessageEventStream,
 	type AuthCheck,
+	type AuthContext,
 	type AuthInteraction,
 	type AuthOperationOptions,
 	type AuthResult,
@@ -83,6 +85,7 @@ import {
 	validateExtensionProvider,
 } from "./provider-composer.ts";
 import { withPersonalizedCatalog, withRemoteCatalog } from "./remote-catalog-provider.ts";
+import { createScopedConfigValueResolver, type ScopedConfigValueOptions } from "./resolve-config-value.ts";
 import { RuntimeCredentials } from "./runtime-credentials.ts";
 import {
 	createVirtualModel,
@@ -108,6 +111,8 @@ interface ModelRuntimeSnapshot {
 }
 
 export interface CreateModelRuntimeOptions {
+	/** Explicit seat scope for configured auth and header resolution. No process.env fallback. */
+	configScope?: ScopedConfigValueOptions;
 	/** Credential storage. Defaults to the file at authPath. */
 	credentials?: CredentialStore;
 	authPath?: string;
@@ -183,6 +188,7 @@ export class ModelRuntime implements Models {
 	private readonly compositionErrors = new Map<string, string>();
 	private readonly modelsPath: string | undefined;
 	private readonly modelNetworkEnabled: boolean;
+	private readonly configScope?: ScopedConfigValueOptions;
 	private config: ModelConfig;
 	private snapshot: ModelRuntimeSnapshot = {
 		all: [],
@@ -204,19 +210,61 @@ export class ModelRuntime implements Models {
 		modelsStore: ModelsStore,
 		providers: readonly Provider[],
 		modelNetworkEnabled: boolean,
+		configScope?: ScopedConfigValueOptions,
 	) {
 		this.credentials = credentials;
 		this.config = config;
 		this.modelsPath = modelsPath;
 		this.modelNetworkEnabled = modelNetworkEnabled;
+		this.configScope = configScope;
 		this.defaultBuiltins = new Map(providers.map((provider) => [provider.id, provider]));
 		for (const [providerId, provider] of this.defaultBuiltins) this.builtins.set(providerId, provider);
-		this.models = createModels({ credentials, modelsStore });
+		const scope = this.configScope;
+		const authContext: AuthContext | undefined = scope && {
+			async env(name) {
+				return Object.hasOwn(scope.env, name) ? scope.env[name] || undefined : undefined;
+			},
+			async fileExists(path) {
+				// Only the supplied seat HOME can expand ~; relative paths are seat-relative.
+				if (path.startsWith("~/")) {
+					if (!scope.env.HOME || !isAbsolute(scope.env.HOME)) return false;
+					path = join(scope.env.HOME, path.slice(2));
+				}
+				try {
+					await access(resolve(scope.cwd, path));
+					return true;
+				} catch {
+					return false;
+				}
+			},
+		};
+		this.models = createModels({ credentials, modelsStore, authContext });
 		this.rebuildProviders();
 	}
 
 	static async create(options: CreateModelRuntimeOptions = {}): Promise<ModelRuntime> {
-		const credentials = new RuntimeCredentials(options.credentials ?? DefaultAuthStorage.create(options.authPath));
+		const inputScope = options.configScope;
+		const scope = inputScope && {
+			cwd: inputScope.cwd,
+			env: Object.freeze(Object.assign(Object.create(null), inputScope.env)),
+			shell: Object.freeze({ ...inputScope.shell, args: Object.freeze([...inputScope.shell.args]) }),
+		};
+		if (scope) {
+			createScopedConfigValueResolver(scope); // validates explicit absolute paths
+			if (
+				(!options.credentials && (!options.authPath || !isAbsolute(options.authPath))) ||
+				(options.modelsPath !== null && (!options.modelsPath || !isAbsolute(options.modelsPath))) ||
+				(options.modelsStorePath && !isAbsolute(options.modelsStorePath))
+			) {
+				throw new Error("Scoped runtime requires explicit credential and model storage paths");
+			}
+		}
+		const credentials = new RuntimeCredentials(
+			options.credentials ??
+				(scope
+					? DefaultAuthStorage.createScoped(options.authPath!, scope)
+					: DefaultAuthStorage.create(options.authPath)),
+		);
 		const modelsPath =
 			options.modelsPath === null ? undefined : (options.modelsPath ?? join(getAgentDir(), "models.json"));
 		const config = await ModelConfig.load(modelsPath);
@@ -246,6 +294,7 @@ export class ModelRuntime implements Models {
 			modelsStore,
 			providers,
 			process.env.PI_OFFLINE === undefined,
+			scope,
 		);
 		runtime.configureRadiusProviders();
 		runtime.rebuildProviders();
@@ -315,7 +364,7 @@ export class ModelRuntime implements Models {
 			return base;
 		}
 		try {
-			const provider = composeModelProvider(providerId, base, this.config, extension);
+			const provider = composeModelProvider(providerId, base, this.config, extension, this.configScope);
 			this.compositionErrors.delete(providerId);
 			return provider;
 		} catch (error) {
@@ -538,6 +587,7 @@ export class ModelRuntime implements Models {
 			model,
 			this.config.getProvider(model.provider),
 			this.extensionProviders.get(model.provider),
+			this.configScope,
 		);
 	}
 
@@ -567,6 +617,7 @@ export class ModelRuntime implements Models {
 			this.config.getProvider(providerOrModel.provider),
 			this.extensionProviders.get(providerOrModel.provider),
 			{ ...(resolution.env ?? {}), ...(overrides.env ?? {}) },
+			this.configScope,
 		);
 		return {
 			...resolution,
@@ -663,6 +714,7 @@ export class ModelRuntime implements Models {
 		const configured = configuredRequestAuthStatus(
 			this.config.getProvider(providerId),
 			this.extensionProviders.get(providerId),
+			this.configScope,
 		);
 		if (configured) return configured;
 		const check = this.snapshot.auth.get(providerId);
@@ -938,7 +990,7 @@ export class ModelRuntime implements Models {
 		this.updateModelSnapshot();
 		this.markProvisionallyConfigured(
 			provider.id,
-			configuredRequestAuthStatus(this.config.getProvider(provider.id), undefined),
+			configuredRequestAuthStatus(this.config.getProvider(provider.id), undefined, this.configScope),
 			provider.auth.oauth && !provider.auth.apiKey ? "oauth" : "api_key",
 		);
 		void this.refresh({ allowNetwork: false });
@@ -984,7 +1036,7 @@ export class ModelRuntime implements Models {
 		this.updateModelSnapshot();
 		this.markProvisionallyConfigured(
 			providerId,
-			configuredRequestAuthStatus(this.config.getProvider(providerId), effective),
+			configuredRequestAuthStatus(this.config.getProvider(providerId), effective, this.configScope),
 			effective.oauth && !effective.apiKey ? "oauth" : "api_key",
 		);
 		void this.refresh({ allowNetwork: false });

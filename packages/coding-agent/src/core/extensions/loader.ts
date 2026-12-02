@@ -281,6 +281,10 @@ function createExtensionAPI(
 	};
 
 	const api = {
+		getCwd(): string {
+			assertActive();
+			return cwd;
+		},
 		// Registration methods - write to extension
 		on(event: string, handler: HandlerFn): () => void {
 			assertActive();

@@ -3,113 +3,20 @@
  * Used by auth-storage.ts and model-registry.ts.
  */
 
+import { isAbsolute } from "node:path";
+import {
+	getTemplateEnvVarNames,
+	parseConfigValueReference,
+	renderConfigTemplate,
+	resolveHeaderValues,
+} from "@earendil-works/pi-ai/utils/config-template";
 import { execSync, spawnSync } from "child_process";
 import { getShellConfig, SHELL_COMMAND_ENV_VAR } from "../utils/shell.ts";
 
 // Cache for shell command results (persists for process lifetime)
 const commandResultCache = new Map<string, string | undefined>();
-const ENV_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const ENV_VAR_NAME_PREFIX_RE = /^[A-Za-z_][A-Za-z0-9_]*/;
-
-type TemplatePart = { type: "literal"; value: string } | { type: "env"; name: string };
-
-type ConfigValueReference = { type: "command"; config: string } | { type: "template"; parts: TemplatePart[] };
-
-function appendLiteral(parts: TemplatePart[], value: string): void {
-	if (!value) return;
-	const previousPart = parts[parts.length - 1];
-	if (previousPart?.type === "literal") {
-		previousPart.value += value;
-		return;
-	}
-	parts.push({ type: "literal", value });
-}
-
-function parseConfigValueTemplate(config: string): TemplatePart[] {
-	const parts: TemplatePart[] = [];
-	let index = 0;
-
-	while (index < config.length) {
-		const dollarIndex = config.indexOf("$", index);
-		if (dollarIndex < 0) {
-			appendLiteral(parts, config.slice(index));
-			break;
-		}
-
-		appendLiteral(parts, config.slice(index, dollarIndex));
-		const nextChar = config[dollarIndex + 1];
-
-		if (nextChar === "$" || nextChar === "!") {
-			appendLiteral(parts, nextChar);
-			index = dollarIndex + 2;
-			continue;
-		}
-
-		if (nextChar === "{") {
-			const endIndex = config.indexOf("}", dollarIndex + 2);
-			if (endIndex < 0) {
-				appendLiteral(parts, "$");
-				index = dollarIndex + 1;
-				continue;
-			}
-
-			const name = config.slice(dollarIndex + 2, endIndex);
-			if (ENV_VAR_NAME_RE.test(name)) {
-				parts.push({ type: "env", name });
-			} else {
-				appendLiteral(parts, config.slice(dollarIndex, endIndex + 1));
-			}
-			index = endIndex + 1;
-			continue;
-		}
-
-		const match = config.slice(dollarIndex + 1).match(ENV_VAR_NAME_PREFIX_RE);
-		if (match) {
-			parts.push({ type: "env", name: match[0] });
-			index = dollarIndex + 1 + match[0].length;
-			continue;
-		}
-
-		appendLiteral(parts, "$");
-		index = dollarIndex + 1;
-	}
-
-	return parts;
-}
-
-function parseConfigValueReference(config: string): ConfigValueReference {
-	if (config.startsWith("!")) {
-		return { type: "command", config };
-	}
-
-	return { type: "template", parts: parseConfigValueTemplate(config) };
-}
-
 function resolveEnvConfigValue(name: string, env?: Record<string, string>): string | undefined {
 	return env?.[name] || process.env[name] || undefined;
-}
-
-function getTemplateEnvVarNames(parts: TemplatePart[]): string[] {
-	const names: string[] = [];
-	for (const part of parts) {
-		if (part.type !== "env" || names.includes(part.name)) continue;
-		names.push(part.name);
-	}
-	return names;
-}
-
-function resolveTemplate(parts: TemplatePart[], env?: Record<string, string>): string | undefined {
-	let resolved = "";
-	for (const part of parts) {
-		if (part.type === "literal") {
-			resolved += part.value;
-			continue;
-		}
-		const envValue = resolveEnvConfigValue(part.name, env);
-		if (envValue === undefined) return undefined;
-		resolved += envValue;
-	}
-	return resolved;
 }
 
 export function getConfigValueEnvVarName(config: string): string | undefined {
@@ -147,7 +54,7 @@ export function resolveConfigValue(config: string, env?: Record<string, string>)
 	if (reference.type === "command") {
 		return executeCommand(reference.config);
 	}
-	return resolveTemplate(reference.parts, env);
+	return renderConfigTemplate(reference.parts, (name) => resolveEnvConfigValue(name, env));
 }
 
 function executeWithConfiguredShell(command: string): { executed: boolean; value: string | undefined } {
@@ -225,15 +132,27 @@ export function resolveConfigValueUncached(config: string, env?: Record<string, 
 	if (reference.type === "command") {
 		return executeCommandUncached(reference.config);
 	}
-	return resolveTemplate(reference.parts, env);
+	return renderConfigTemplate(reference.parts, (name) => resolveEnvConfigValue(name, env));
 }
 
-export function resolveConfigValueOrThrow(config: string, description: string, env?: Record<string, string>): string {
-	const resolvedValue = resolveConfigValueUncached(config, env);
+export function resolveConfigValueOrThrow(
+	config: string,
+	description: string,
+	env?: Record<string, string>,
+	scope?: ScopedConfigValueOptions,
+): string {
+	const resolvedValue = scope
+		? createScopedConfigValueResolver({
+				...scope,
+				env: Object.assign(Object.create(null), scope.env, env),
+			}).resolveUncached(config)
+		: resolveConfigValueUncached(config, env);
 	if (resolvedValue !== undefined) {
 		return resolvedValue;
 	}
 
+	// Never consult ambient variables or include command text in scoped diagnostics.
+	if (scope) throw new Error(`Failed to resolve ${description} in scoped configuration`);
 	const reference = parseConfigValueReference(config);
 	if (reference.type === "command") {
 		throw new Error(`Failed to resolve ${description} from shell command: ${reference.config.slice(1)}`);
@@ -274,13 +193,11 @@ export function resolveHeadersOrThrow(
 	headers: Record<string, string> | undefined,
 	description: string,
 	env?: Record<string, string>,
+	scope?: ScopedConfigValueOptions,
 ): Record<string, string> | undefined {
-	if (!headers) return undefined;
-	const resolved: Record<string, string> = {};
-	for (const [key, value] of Object.entries(headers)) {
-		resolved[key] = resolveConfigValueOrThrow(value, `${description} header "${key}"`, env);
-	}
-	return Object.keys(resolved).length > 0 ? resolved : undefined;
+	return resolveHeaderValues(headers, (key, value) =>
+		resolveConfigValueOrThrow(value, `${description} header "${key}"`, env, scope),
+	);
 }
 
 /** Forget the cached result of one config value, so its next resolution runs the command again. */
@@ -291,4 +208,71 @@ export function clearConfigValueCacheEntry(config: string): void {
 /** Clear the config value command cache. Exported for testing. */
 export function clearConfigValueCache(): void {
 	commandResultCache.clear();
+}
+
+/** Explicit command and environment scope for a seat in a shared runtime. */
+export interface ScopedConfigValueOptions {
+	readonly cwd: string;
+	readonly env: Readonly<Record<string, string>>;
+	readonly shell: {
+		readonly shell: string;
+		readonly args: readonly string[];
+		readonly commandTransport?: "argv" | "stdin";
+	};
+}
+
+/**
+ * Resolve configuration within one seat's explicit environment and cwd. Command results
+ * belong to the resolver, not the process; discard the resolver when its identity changes.
+ * The caller must supply a trusted absolute shell path and a complete allowed environment.
+ */
+export function createScopedConfigValueResolver(options: ScopedConfigValueOptions) {
+	const cwd = options.cwd;
+	const { shell, commandTransport } = options.shell;
+	const args = [...options.shell.args];
+	if (!isAbsolute(cwd) || !isAbsolute(shell)) {
+		throw new Error("Scoped configuration requires absolute cwd and shell paths");
+	}
+	const env: Record<string, string> = Object.assign(Object.create(null), options.env);
+	const cache = new Map<string, string | undefined>();
+
+	function resolveUncached(config: string): string | undefined {
+		const reference = parseConfigValueReference(config);
+		if (reference.type === "template") {
+			return renderConfigTemplate(reference.parts, (name) => env[name] || undefined);
+		}
+		const command = reference.config.slice(1);
+		const fromStdin = commandTransport === "stdin";
+		try {
+			const result = spawnSync(shell, fromStdin ? args : [...args, command], {
+				cwd,
+				env,
+				encoding: "utf-8",
+				input: fromStdin ? command : undefined,
+				timeout: 10000,
+				stdio: [fromStdin ? "pipe" : "ignore", "pipe", "ignore"],
+				shell: false,
+				windowsHide: true,
+			});
+			if (result.error || result.status !== 0) return undefined;
+			return result.stdout.trim() || undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
+	return {
+		resolve(config: string): string | undefined {
+			if (!isCommandConfigValue(config)) return resolveUncached(config);
+			if (cache.has(config)) return cache.get(config);
+			const value = resolveUncached(config);
+			cache.set(config, value);
+			return value;
+		},
+		resolveUncached,
+		clear(config?: string): void {
+			if (config === undefined) cache.clear();
+			else cache.delete(config);
+		},
+	};
 }

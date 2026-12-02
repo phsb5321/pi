@@ -111,6 +111,8 @@ import {
 } from "../../core/model-resolver.ts";
 import { CredentialSynchronizationError } from "../../core/model-runtime.ts";
 import { DefaultPackageManager } from "../../core/package-manager.ts";
+import { isPaneBusy, PaneTtl, parsePaneTtl } from "../../core/pane-ttl.ts";
+import { writeExpiryReceipt } from "../../core/pane-ttl-receipt.ts";
 import { compareProviders } from "../../core/preferred-providers.ts";
 import { findMatchingProviders } from "../../core/provider-matching.ts";
 import { RADIUS_PROVIDER_ID } from "../../core/radius.ts";
@@ -141,10 +143,10 @@ import { copyToClipboard, readClipboardFilePaths, readClipboardText } from "../.
 import { extensionForImageMimeType, readClipboardImage } from "../../utils/clipboard-image.ts";
 import { flushStdout } from "../../utils/flush-stdout.ts";
 import { parseGitUrl } from "../../utils/git.ts";
+import { seedTerminalFocusFromHerdr } from "../../utils/herdr-focus.ts";
 import { ensurePngTranscoder } from "../../utils/image-convert.ts";
 import { getCwdRelativePath, pathsEqual, resolvePath, shortenHomePath } from "../../utils/paths.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
-import { loadAllHighlightLanguages } from "../../utils/syntax-highlight.ts";
 import { stripBom } from "../../utils/text.ts";
 import { ensureTool, type ToolStatus } from "../../utils/tools-manager.ts";
 import { checkForNewPiVersion, type LatestPiRelease } from "../../utils/version-check.ts";
@@ -188,7 +190,7 @@ import {
 	CompactionStatusIndicator,
 	IdleStatus,
 	RetryStatusIndicator,
-	type StatusIndicator,
+	StatusIndicator,
 	WorkingStatusIndicator,
 } from "./components/status-indicator.ts";
 import { ThemedText } from "./components/themed-text.ts";
@@ -315,6 +317,8 @@ function isUsageSessionEntry(item: RenderSessionItem): item is Extract<SessionEn
 // EPIPE: writes after the reader closed. On Windows this is how a dead console host (conhost,
 // OpenConsole) shows up: no signal is sent, every later write fails and input stops.
 const DEAD_TERMINAL_ERROR_CODES = new Set(["EIO", "EPIPE", "ENOTCONN", "ENOTTY"]);
+/** Quiet period after the working state settles before rebuildable render caches are evicted. */
+const RENDER_CACHE_EVICTION_SETTLE_MS = 5_000;
 
 function isDeadTerminalError(error: unknown): boolean {
 	if (!error || typeof error !== "object" || !("code" in error)) {
@@ -578,6 +582,7 @@ function getDroppedReasoning(message: AssistantMessage): DroppedReasoning | unde
 export class InteractiveMode {
 	private runtimeHost: AgentSessionRuntime;
 	private renderer: TuiMainScreen | TuiAltScreen;
+	private renderCacheEvictionTimer: ReturnType<typeof setTimeout> | undefined;
 	private ui: TUI;
 	private mainScreenRenderState: TuiMainScreenRenderState | undefined;
 	private loadedResourcesContainer: Container;
@@ -701,6 +706,9 @@ export class InteractiveMode {
 	 * order. Reset removes only these, not pi's own overlays.
 	 */
 	private readonly extensionOverlays = new Map<OverlayHandle, () => void>();
+	private paneTtl: PaneTtl | undefined = undefined;
+	private paneTtlMin = 0;
+	private paneTtlInputUnsubscribe: (() => void) | undefined = undefined;
 	private extensionTerminalInputSubscriptions = new Set<{
 		handler: (data: string) => { consume?: boolean; data?: string } | undefined;
 		unsubscribe: () => void;
@@ -778,6 +786,9 @@ export class InteractiveMode {
 		});
 		this.ui = createInteractiveTuiReference(() => this.renderer);
 		this.ui.setClearOnShrink(this.settingsManager.getClearOnShrink());
+		const unfocusedRenderIntervalMs = this.settingsManager.getUnfocusedRenderIntervalMs();
+		if (unfocusedRenderIntervalMs !== undefined) this.ui.setUnfocusedRenderInterval(unfocusedRenderIntervalMs);
+		seedTerminalFocusFromHerdr(this.ui);
 		this.headerContainer = new Container();
 		this.loadedResourcesContainer = new Container();
 		this.chatContainer = new Container();
@@ -1064,6 +1075,7 @@ export class InteractiveMode {
 		const terminal = previousUi.terminal;
 		const showHardwareCursor = previousUi.getShowHardwareCursor();
 		const clearOnShrink = previousUi.getClearOnShrink();
+		const unfocusedRenderInterval = previousUi.getUnfocusedRenderInterval();
 		const onDebug = previousUi.onDebug;
 		if (previousUi instanceof TuiMainScreen) {
 			this.mainScreenRenderState = previousUi.captureRenderState();
@@ -1084,6 +1096,7 @@ export class InteractiveMode {
 			fullscreenWheelScrollLines: this.settingsManager.getFullscreenWheelScrollLines(),
 		});
 		nextUi.setClearOnShrink(clearOnShrink);
+		nextUi.setUnfocusedRenderInterval(unfocusedRenderInterval);
 		nextUi.onDebug = onDebug;
 		nextUi.setSuspendSignalHandler(() => this.handleCtrlZ());
 		if (nextUi instanceof TuiMainScreen && this.mainScreenRenderState) {
@@ -1098,6 +1111,7 @@ export class InteractiveMode {
 		nextUi.start();
 		this.themeController.rebindTui();
 		this.rebindExtensionTerminalInputListeners();
+		this.rebindPaneTtlInput();
 		if (
 			restoreProgress &&
 			this.settingsManager.getShowTerminalProgress() &&
@@ -1281,14 +1295,6 @@ export class InteractiveMode {
 
 		// Initialize available provider count for footer display
 		await this.updateAvailableProviderCount();
-
-		// Flush the completed startup state before loading the remaining syntax grammars.
-		this.ui.renderNow();
-		void loadAllHighlightLanguages().then(() => {
-			if (!this.isInitialized) return;
-			this.ui.invalidate();
-			this.ui.requestRender();
-		});
 	}
 
 	/**
@@ -1310,6 +1316,7 @@ export class InteractiveMode {
 	 */
 	async run(): Promise<void> {
 		await this.init();
+		this.startPaneTtl();
 
 		if (!process.env.PI_OFFLINE) {
 			const controller = new AbortController();
@@ -2610,12 +2617,52 @@ export class InteractiveMode {
 		if (!visible) {
 			this.clearStatusIndicator("working");
 			this.ui.requestRender();
+			this.scheduleRenderCacheEviction();
 			return;
+		}
+		if (this.renderCacheEvictionTimer) {
+			clearTimeout(this.renderCacheEvictionTimer);
+			this.renderCacheEvictionTimer = undefined;
 		}
 		if (this.session.isStreaming && this.activeStatusIndicator?.kind !== "working") {
 			this.showWorkingStatusIndicator();
 		}
 		this.ui.requestRender();
+	}
+
+	/**
+	 * Settled-point eviction (never mid-turn): after the working state quiets, drop rebuildable
+	 * render caches so idle seats do not hold them; the next render rebuilds them byte-identically
+	 * from the tool call, result, and messages.
+	 */
+	private scheduleRenderCacheEviction(): void {
+		if (this.renderCacheEvictionTimer) clearTimeout(this.renderCacheEvictionTimer);
+		this.renderCacheEvictionTimer = setTimeout(() => {
+			this.renderCacheEvictionTimer = undefined;
+			if (!this.session.isIdle || this.session.isStreaming) {
+				this.scheduleRenderCacheEviction();
+				return;
+			}
+			this.evictRenderCaches();
+		}, RENDER_CACHE_EVICTION_SETTLE_MS);
+		this.renderCacheEvictionTimer.unref?.();
+	}
+
+	private evictRenderCaches(): void {
+		const visit = (component: Component): void => {
+			if (component instanceof ToolExecutionComponent) component.evictRenderCaches();
+			if (component instanceof Container) {
+				for (const child of component.children) visit(child);
+			}
+		};
+		visit(this.chatContainer);
+		// Frame-diff cache: drop the painted-frame lines through the existing state API so the
+		// next paint does a full repaint of identical output. State captured before this restores
+		// identical identity and content.
+		if (this.renderer instanceof TuiMainScreen) {
+			const state = this.renderer.captureRenderState();
+			this.renderer.restoreRenderState({ ...state, previousLines: [] });
+		}
 	}
 
 	private setWorkingIndicator(options?: WorkingIndicatorOptions): void {
@@ -3643,6 +3690,7 @@ export class InteractiveMode {
 	}
 
 	private async handleEvent(event: AgentSessionEvent): Promise<void> {
+		this.paneTtl?.touch();
 		if (!this.isInitialized) {
 			await this.init();
 		}
@@ -3996,6 +4044,36 @@ export class InteractiveMode {
 				this.showStatusIndicator(
 					new RetryStatusIndicator(this.ui, event.attempt, event.maxAttempts, event.delayMs),
 				);
+				this.ui.requestRender();
+				break;
+			}
+
+			case "queue_wait_start": {
+				// Gateway queue bounce: one status line that updates in place, Esc cancels the wait.
+				this.retryEscapeHandler ??= this.defaultEditor.onEscape;
+				this.defaultEditor.onEscape = () => {
+					this.session.abortRetry();
+				};
+				const seconds = Math.ceil(event.waitMs / 1000);
+				this.showStatusIndicator(
+					new StatusIndicator(
+						"retry",
+						this.ui,
+						(spinner) => theme.fg("warning", spinner),
+						(text) => theme.fg("muted", text),
+						`⏳ queued at Throttler — retrying in ${seconds}s (wait #${event.waitCount}, ${keyText("app.interrupt")} to cancel)`,
+					),
+				);
+				this.ui.requestRender();
+				break;
+			}
+
+			case "queue_wait_end": {
+				if (this.retryEscapeHandler) {
+					this.defaultEditor.onEscape = this.retryEscapeHandler;
+					this.retryEscapeHandler = undefined;
+				}
+				this.clearStatusIndicator("retry");
 				this.ui.requestRender();
 				break;
 			}
@@ -4579,7 +4657,7 @@ export class InteractiveMode {
 	private isShuttingDown = false;
 	private terminalLost = false;
 
-	private async shutdown(options?: { fromSignal?: boolean }): Promise<void> {
+	private async shutdown(options?: { fromSignal?: boolean; idleTtlMin?: number }): Promise<void> {
 		if (this.isShuttingDown) return;
 		this.isShuttingDown = true;
 		// Keep signal handlers registered until terminal cleanup has completed.
@@ -4617,7 +4695,10 @@ export class InteractiveMode {
 		await this.runtimeHost.dispose();
 
 		const resumeCommand = formatResumeCommand(this.sessionManager);
-		if (resumeCommand) {
+		if (options?.idleTtlMin !== undefined) {
+			const resume = resumeCommand ? `, resume: ${resumeCommand}` : "";
+			process.stdout.write(`${chalk.dim(`pi exited (idle TTL ${options.idleTtlMin} min${resume})`)}\n`);
+		} else if (resumeCommand) {
 			// Own line so the command can be selected with a triple-click (#12237).
 			process.stdout.write(`${chalk.dim("To resume this session:")}\n${resumeCommand}\n`);
 		}
@@ -4627,6 +4708,57 @@ export class InteractiveMode {
 		// exit. After the last await, so it also catches a shell spawned after the abort.
 		killTrackedDetachedChildren();
 		process.exit(0);
+	}
+
+	/**
+	 * Opt-in idle TTL for worker panes (PI_PANE_TTL_MIN, see core/pane-ttl.ts). Unset means no timer.
+	 */
+	private startPaneTtl(): void {
+		const parsed = parsePaneTtl(process.env);
+		if (parsed.warning) this.showWarning(parsed.warning);
+		if (!parsed.config || this.paneTtl) return;
+		const { ttlMs, ttlMin } = parsed.config;
+		this.paneTtlMin = ttlMin;
+		this.paneTtl = new PaneTtl({
+			ttlMs,
+			isBusy: () =>
+				isPaneBusy(this.session, {
+					hasOpenDialog: () => this.extensionDialogs.length > 0,
+					hasDraft: () => this.editor.getText().trim().length > 0,
+				}),
+			onExpire: (idleMs) => void this.expirePane(idleMs),
+		});
+		this.paneTtl.start();
+		this.rebindPaneTtlInput();
+	}
+
+	private rebindPaneTtlInput(): void {
+		if (!this.paneTtl) return;
+		this.paneTtlInputUnsubscribe?.();
+		this.paneTtlInputUnsubscribe = this.ui.addInputListener(() => {
+			this.paneTtl?.touch();
+			return undefined;
+		});
+	}
+
+	private stopPaneTtl(): void {
+		this.paneTtl?.stop();
+		this.paneTtlInputUnsubscribe?.();
+		this.paneTtlInputUnsubscribe = undefined;
+	}
+
+	/** Quiet time ran out: record the expiry for the roster, then exit 0 through the normal shutdown. */
+	private async expirePane(idleMs: number): Promise<void> {
+		if (this.isShuttingDown) return;
+		writeExpiryReceipt({
+			env: process.env,
+			sessionFile: this.sessionManager.getSessionFile(),
+			ttlMin: this.paneTtlMin,
+			idleMs,
+			now: new Date(),
+			pid: process.pid,
+		});
+		await this.shutdown({ idleTtlMin: this.paneTtlMin });
 	}
 
 	/**
@@ -7432,6 +7564,7 @@ export class InteractiveMode {
 	}
 
 	stop(fullscreenExitOutput = this.settingsManager.getFullscreenExitOutput()): void {
+		this.stopPaneTtl();
 		this.disposeActiveSelector();
 		if (this.settingsManager.getShowTerminalProgress()) {
 			this.ui.terminal.setProgress(false);

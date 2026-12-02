@@ -206,11 +206,12 @@ export function prepareBranchEntries(entries: SessionEntry[], tokenBudget: numbe
 	const fileOps = createFileOps();
 	let totalTokens = 0;
 
-	// First pass: collect file ops from ALL entries (even if they don't fit in token budget)
-	// This ensures we capture cumulative file tracking from nested branch summaries
-	// Only extract from pi-generated summaries (fromHook !== true), not extension-generated ones
+	// Collect file ops and latest context edits in one pass over ALL entries, even beyond the token budget.
+	const edits = new Map<string, ContextEditEntry>();
 	for (const entry of entries) {
-		if (entry.type === "branch_summary" && !entry.fromHook && entry.details) {
+		if (entry.type === "context_edit") {
+			edits.set(entry.targetId, entry);
+		} else if (entry.type === "branch_summary" && !entry.fromHook && entry.details) {
 			const details = entry.details as BranchSummaryDetails;
 			if (Array.isArray(details.readFiles)) {
 				for (const f of details.readFiles) fileOps.read.add(f);
@@ -222,12 +223,6 @@ export function prepareBranchEntries(entries: SessionEntry[], tokenBudget: numbe
 				}
 			}
 		}
-	}
-
-	// Context edits hide or replace earlier entries in model context; honor the latest edit per target.
-	const edits = new Map<string, ContextEditEntry>();
-	for (const entry of entries) {
-		if (entry.type === "context_edit") edits.set(entry.targetId, entry);
 	}
 
 	// Second pass: walk from newest to oldest, adding messages until token budget
@@ -246,7 +241,7 @@ export function prepareBranchEntries(entries: SessionEntry[], tokenBudget: numbe
 			// If this is a summary entry, try to fit it anyway as it's important context
 			if (entry.type === "compaction" || entry.type === "branch_summary") {
 				if (totalTokens < tokenBudget * 0.9) {
-					messages.unshift(message);
+					messages.push(message);
 					totalTokens += tokens;
 				}
 			}
@@ -254,10 +249,12 @@ export function prepareBranchEntries(entries: SessionEntry[], tokenBudget: numbe
 			break;
 		}
 
-		messages.unshift(message);
+		messages.push(message);
 		totalTokens += tokens;
 	}
 
+	// Restore chronological order once, without shifting the accumulated array per entry.
+	messages.reverse();
 	return { messages, fileOps, totalTokens };
 }
 

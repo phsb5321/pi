@@ -3,7 +3,7 @@
  */
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { contentText, type Message } from "@earendil-works/pi-ai";
+import { contentText, type Message, type ToolResultMessage } from "@earendil-works/pi-ai";
 import { sliceHead } from "../tools/truncate.ts";
 
 // ============================================================================
@@ -94,14 +94,27 @@ export function formatFileOperations(readFiles: string[], modifiedFiles: string[
 /** Maximum characters for a tool result in serialized summaries. */
 const TOOL_RESULT_MAX_CHARS = 2000;
 
-/**
- * Truncate text to a maximum character length for summarization.
- * Keeps the beginning and appends a truncation marker.
- */
-function truncateForSummary(text: string, maxChars: number): string {
-	if (text.length <= maxChars) return text;
-	const truncatedChars = text.length - maxChars;
-	return `${sliceHead(text, maxChars)}\n\n[... ${truncatedChars} more characters truncated]`;
+/** Join only the prefix needed for the summary, but count the entire result. */
+function summarizeToolResult(content: ToolResultMessage["content"]): string {
+	let prefix = "";
+	let length = 0;
+	if (content.length === 1) {
+		const block = content[0];
+		if (block?.type !== "text") return "";
+		prefix = block.text;
+		length = prefix.length;
+	} else {
+		for (const block of content) {
+			if (block.type !== "text") continue;
+			// Keep one extra code unit so sliceHead can recognize a split surrogate pair.
+			const remaining = TOOL_RESULT_MAX_CHARS + 1 - prefix.length;
+			if (remaining > 0) prefix += block.text.slice(0, remaining);
+			length += block.text.length;
+		}
+	}
+	if (length <= TOOL_RESULT_MAX_CHARS) return prefix;
+	const truncatedChars = length - TOOL_RESULT_MAX_CHARS;
+	return `${sliceHead(prefix, TOOL_RESULT_MAX_CHARS)}\n\n[... ${truncatedChars} more characters truncated]`;
 }
 
 /**
@@ -145,10 +158,8 @@ export function serializeConversation(messages: Message[]): string {
 				parts.push(`[Assistant tool calls]: ${toolCalls.join("; ")}`);
 			}
 		} else if (msg.role === "toolResult") {
-			const content = contentText(msg.content, "");
-			if (content) {
-				parts.push(`[Tool result]: ${truncateForSummary(content, TOOL_RESULT_MAX_CHARS)}`);
-			}
+			const content = summarizeToolResult(msg.content);
+			if (content) parts.push(`[Tool result]: ${content}`);
 		}
 	}
 

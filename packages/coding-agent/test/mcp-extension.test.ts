@@ -808,6 +808,112 @@ for await (const line of createInterface({ input: process.stdin })) {
 		expect(failing.opened()).toBe(1);
 	});
 
+	it("joins every concurrent application close to the first transport cleanup", async () => {
+		const transport = createTransport();
+		const originalClose = transport.close.bind(transport);
+		let finish!: () => void;
+		let started!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			finish = resolve;
+		});
+		const closing = new Promise<void>((resolve) => {
+			started = resolve;
+		});
+		let calls = 0;
+		transport.close = async () => {
+			calls++;
+			started();
+			await gate;
+			await originalClose();
+		};
+		const { connection } = connect({ name: "fake", config: { command: "unused" }, source: "test" }, [
+			() => transport,
+		]);
+		await connection.getClient();
+		const a = connection.close();
+		await closing;
+		let completed = false;
+		const b = connection.close().then(() => {
+			completed = true;
+		});
+		try {
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			expect(completed).toBe(false);
+			expect(calls).toBe(1);
+		} finally {
+			finish();
+			await Promise.all([a, b]);
+		}
+	});
+
+	it("keeps an owned lazy connection resident and retains exact ownership during discovery", async () => {
+		const owner = {};
+		const transport = createTransport();
+		const connection = new McpServerConnection({
+			entry: { name: "fake", config: { command: "unused", lazy: true, idleTimeout: 0.01 }, source: "test" },
+			cwd: process.cwd(),
+			createTransport: () => transport,
+			credentials: new McpOAuthCredentialStore(new InMemoryAuthStorageBackend()),
+			lifecycleOwner: owner,
+			retainIdleConnections: true,
+			onTools: () => {},
+		});
+		try {
+			await connection.ensureConnected();
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			expect(connection.state).toBe("connected");
+			expect(connection.memoryOwnership()).toMatchObject({ known: true, clients: 1, inFlight: 0 });
+			expect(await connection.releaseForMemory({})).toMatchObject({ disposition: "held", reason: "unknown-owner" });
+			const second = {};
+			expect(connection.retainMemoryOwner(second)).toBe(true);
+			expect(await connection.releaseForMemory(owner)).toMatchObject({
+				disposition: "held",
+				reason: "active-owners",
+			});
+			expect(connection.state).toBe("connected");
+			expect(await connection.releaseForMemory(second)).toMatchObject({ disposition: "released" });
+			expect(connection.state).toBe("closed");
+		} finally {
+			await connection.close();
+		}
+	});
+
+	it("fails closed for raw-client and uncertain tool-effect custody", async () => {
+		const owner = {};
+		const make = (transport: ReturnType<typeof createTransport>) =>
+			new McpServerConnection({
+				entry: { name: "fake", config: { command: "unused" }, source: "test" },
+				cwd: process.cwd(),
+				createTransport: () => transport,
+				credentials: new McpOAuthCredentialStore(new InMemoryAuthStorageBackend()),
+				lifecycleOwner: owner,
+				onTools: () => {},
+			});
+		const raw = make(createTransport());
+		try {
+			await raw.getClient();
+			expect(await raw.releaseForMemory(owner)).toMatchObject({ disposition: "held", reason: "unknown-ownership" });
+		} finally {
+			await raw.close();
+		}
+		const transport = createTransport();
+		const send = transport.send.bind(transport);
+		transport.send = async (message) => {
+			if ("method" in message && message.method === "tools/call") throw new Error("fixture unknown effect");
+			return send(message);
+		};
+		const uncertain = make(transport);
+		try {
+			await expect(uncertain.callTool("echo", {}, {})).rejects.toThrow("fixture unknown effect");
+			expect(await uncertain.releaseForMemory(owner)).toMatchObject({
+				disposition: "held",
+				reason: "uncertain-effects",
+			});
+		} finally {
+			await uncertain.close();
+		}
+	});
+
 	// #10249
 	it("closes a connection that is still initializing before close returns", async () => {
 		const pair = createInMemoryTransportPair();

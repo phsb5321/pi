@@ -18,7 +18,13 @@ import { canonicalizePath, getPathComparisonKey, shortenHomePath } from "../../.
 import { theme } from "../theme/theme.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { keyHint, keyText } from "./keybinding-hints.ts";
-import { filterAndSortSessions, hasSessionName, type NameFilter, type SortMode } from "./session-selector-search.ts";
+import {
+	filterAndSortSessions,
+	hasSessionName,
+	type NameFilter,
+	releaseSessionSearchCache,
+	type SortMode,
+} from "./session-selector-search.ts";
 
 type SessionScope = "current" | "all";
 
@@ -894,6 +900,9 @@ export class SessionSelectorComponent extends Container implements Focusable {
 	}
 
 	private cancelLoads(): void {
+		// Release only optional search text; leave the session data and selection untouched.
+		if (this.currentSessions) releaseSessionSearchCache(this.currentSessions);
+		if (this.allSessions) releaseSessionSearchCache(this.allSessions);
 		if (this.currentLoad) {
 			this.currentLoad.abort();
 			this.currentLoad = null;
@@ -962,6 +971,21 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		}
 	}
 
+	private replaceScopeSessions(scope: SessionScope, sessions: SessionInfo[] | null): void {
+		const previous = scope === "current" ? this.currentSessions : this.allSessions;
+		const other = scope === "current" ? this.allSessions : this.currentSessions;
+		if (previous?.length) {
+			const retained = new Set(sessions ?? []);
+			for (const session of other ?? []) retained.add(session);
+			releaseSessionSearchCache(previous.filter((session) => !retained.has(session)));
+		}
+		if (scope === "current") {
+			this.currentSessions = sessions;
+		} else {
+			this.allSessions = sessions;
+		}
+	}
+
 	private async loadScope(scope: SessionScope): Promise<void> {
 		if (scope === "current" ? this.currentLoad : this.allLoad) return;
 
@@ -981,11 +1005,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
 			if (!isActive()) return;
 			if (partialSessions) {
 				const sessions = [...partialSessions];
-				if (scope === "current") {
-					this.currentSessions = sessions;
-				} else {
-					this.allSessions = sessions;
-				}
+				this.replaceScopeSessions(scope, sessions);
 				if (scope === this.scope) this.sessionList.setSessions(sessions, showCwd, true);
 			}
 			if (scope !== this.scope) return;
@@ -999,11 +1019,10 @@ export class SessionSelectorComponent extends Container implements Focusable {
 				: this.allSessionsLoader(onProgress, controller.signal));
 			if (!isActive()) return;
 
+			this.replaceScopeSessions(scope, sessions);
 			if (scope === "current") {
-				this.currentSessions = sessions;
 				this.currentLoad = null;
 			} else {
-				this.allSessions = sessions;
 				this.allLoad = null;
 			}
 
@@ -1013,12 +1032,11 @@ export class SessionSelectorComponent extends Container implements Focusable {
 			this.requestRender();
 		} catch (err) {
 			if (!isActive()) return;
+			this.replaceScopeSessions(scope, null);
 			if (scope === "current") {
 				this.currentLoad = null;
-				this.currentSessions = null;
 			} else {
 				this.allLoad = null;
-				this.allSessions = null;
 			}
 			if (scope !== this.scope) return;
 
