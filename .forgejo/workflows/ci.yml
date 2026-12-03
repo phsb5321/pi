@@ -73,25 +73,27 @@ jobs:
           npm run check
           git checkout -- package.json
 
-      # The act-22.04 runner image ships no Rust; install the daemon's own pinned channel.
-      - name: Install Rust toolchain
-        run: |
-          channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' packages/env/daemon/rust-toolchain.toml)
-          test -n "$channel"
-          curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$channel"
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-
-      - name: Build the pi-env daemon
-        run: npm run build:daemon --workspace packages/env
-
-      - name: Test
-        # The Server runner starts job containers as root with no init: permission tests cannot see EACCES and
-        # killed grandchildren stay zombies. Run the unchanged suite as an ordinary user under a reaping subreaper.
+      # Use the same ordinary account for the pinned daemon build and all tests.
+      # Root-only PATH entries cause missing-command tests to receive EACCES
+      # instead of ENOENT, and make cargo unavailable during Vitest global setup.
+      - name: Prepare ordinary test account
         run: |
           sudo apt-get install -y --no-install-recommends tini
           id ci >/dev/null 2>&1 || sudo useradd --create-home ci
           sudo chown -R ci: .
-          sudo -H -u ci env "PATH=$PATH" CI=true PI_NO_LOCAL_LLM=1 VITEST_MAX_WORKERS=2 tini -s -- npm test
+
+      - name: Install Rust and build daemon as test user
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' packages/env/daemon/rust-toolchain.toml)
+          test -n "$channel"
+          sudo -H -u ci env "PATH=$PATH" bash scripts/forgejo-ci-test-user.sh install "$channel"
+
+      - name: Test
+        # The previous 3 GiB runner suffered broad contention-related deadlines.
+        # Serial workers reduce overlap without changing assertions or test deadlines.
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' packages/env/daemon/rust-toolchain.toml)
+          sudo -H -u ci env "PATH=$PATH" CI=true PI_NO_LOCAL_LLM=1 VITEST_MAX_WORKERS=1 bash scripts/forgejo-ci-test-user.sh test "$channel"
 
   generate:
     runs-on: ubuntu-latest
