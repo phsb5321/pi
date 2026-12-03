@@ -130,6 +130,26 @@ export interface CreateModelRuntimeOptions {
 	refreshOnCreate?: boolean;
 }
 
+export type SharedInvocationOperation =
+	| "stream"
+	| "streamSimple"
+	| "fetchDeferred"
+	| "cancelDeferred"
+	| "generateImages"
+	| "classify";
+
+export interface SharedProviderInvocation {
+	readonly provider: string;
+	readonly model: string;
+	readonly api: string;
+	readonly baseUrl: string;
+	readonly operation: SharedInvocationOperation;
+	readonly stage: "prepare" | "invoke";
+}
+
+/** A synchronous, non-consuming current-owner check. No credential or prompt is exposed. */
+export type SharedProviderAuthority = (invocation: SharedProviderInvocation) => boolean;
+
 export interface ModelRuntimeAuthOverrides extends AuthOperationOptions {
 	apiKey?: string;
 	env?: Record<string, string>;
@@ -189,6 +209,10 @@ export class ModelRuntime implements Models {
 	private readonly modelsPath: string | undefined;
 	private readonly modelNetworkEnabled: boolean;
 	private readonly configScope?: ScopedConfigValueOptions;
+	private sharedInvocationFence?: {
+		readonly expected: Readonly<Pick<AnyModel, "provider" | "id" | "api">>;
+		readonly authorize: SharedProviderAuthority;
+	};
 	private config: ModelConfig;
 	private snapshot: ModelRuntimeSnapshot = {
 		all: [],
@@ -721,17 +745,61 @@ export class ModelRuntime implements Models {
 		return check ? { configured: true, source: "environment", label: check.source } : { configured: false };
 	}
 
+	/** Bind exactly once before handing this runtime to a resident shared session. */
+	bindSharedInvocationFence(
+		expected: Pick<AnyModel, "provider" | "id" | "api">,
+		authorize: SharedProviderAuthority,
+	): void {
+		if (this.sharedInvocationFence) throw new Error("Shared provider invocation fence already bound");
+		if (typeof authorize !== "function" || !expected.provider || !expected.id || !expected.api)
+			throw new Error("Shared provider invocation requires exact owner authority");
+		this.sharedInvocationFence = {
+			expected: Object.freeze({ provider: expected.provider, id: expected.id, api: expected.api }),
+			authorize,
+		};
+	}
+
+	private assertSharedInvocation(
+		model: AnyModel,
+		operation: SharedInvocationOperation,
+		stage: SharedProviderInvocation["stage"],
+	): void {
+		const fence = this.sharedInvocationFence;
+		if (!fence) return; // Ordinary non-shared SDK behavior is unchanged.
+		if (
+			model.provider !== fence.expected.provider ||
+			model.id !== fence.expected.id ||
+			model.api !== fence.expected.api
+		)
+			throw new Error("Shared provider invocation identity mismatch");
+		if (
+			fence.authorize(
+				Object.freeze({
+					provider: model.provider,
+					model: model.id,
+					api: model.api,
+					baseUrl: model.baseUrl,
+					operation,
+					stage,
+				}),
+			) !== true
+		)
+			throw new Error("Shared provider invocation refused by current owner");
+	}
+
 	private async prepareRequest<
 		TModel extends AnyModel,
 		TOptions extends ProviderRequestOptions<TModel> & ModelsRequestTransforms,
 	>(
 		model: TModel,
 		options: TOptions | undefined,
+		operation: SharedInvocationOperation,
 	): Promise<{
 		provider: Provider;
 		model: TModel;
 		options: Omit<TOptions, "transformHeaders"> & ProviderRequestOptions<TModel>;
 	}> {
+		this.assertSharedInvocation(model, operation, "prepare");
 		const provider = this.models.getProvider(model.provider);
 		if (!provider) throw new ModelsError("provider", `Unknown provider: ${model.provider}`);
 		const resolution = await this.getAuth(model, {
@@ -782,7 +850,9 @@ export class ModelRuntime implements Models {
 				const prepared = await this.prepareRequest(
 					model,
 					options as (StreamOptions & ModelsRequestTransforms) | undefined,
+					"stream",
 				);
+				this.assertSharedInvocation(prepared.model, "stream", "invoke");
 				return prepared.provider.stream(prepared.model, transcript, prepared.options as ApiStreamOptions<TApi>);
 			},
 			undefined,
@@ -829,7 +899,8 @@ export class ModelRuntime implements Models {
 			model,
 			async () => {
 				assertChatModel(model);
-				const prepared = await this.prepareRequest(model, options);
+				const prepared = await this.prepareRequest(model, options, "streamSimple");
+				this.assertSharedInvocation(prepared.model, "streamSimple", "invoke");
 				return prepared.provider.streamSimple(prepared.model, transcript, prepared.options as SimpleStreamOptions);
 			},
 			undefined,
@@ -850,10 +921,11 @@ export class ModelRuntime implements Models {
 			model,
 			async () => {
 				assertChatModel(model);
-				const prepared = await this.prepareRequest(model, options);
+				const prepared = await this.prepareRequest(model, options, "fetchDeferred");
 				if (!prepared.provider.fetchDeferred) {
 					throw new ModelsError("provider", `Provider ${model.provider} does not support deferred responses`);
 				}
+				this.assertSharedInvocation(prepared.model, "fetchDeferred", "invoke");
 				return prepared.provider.fetchDeferred(prepared.model, handle, prepared.options as DeferredFetchOptions);
 			},
 			undefined,
@@ -875,10 +947,11 @@ export class ModelRuntime implements Models {
 		options?: ModelsDeferredCancelOptions,
 	): Promise<void> {
 		assertChatModel(model);
-		const prepared = await this.prepareRequest(model, options);
+		const prepared = await this.prepareRequest(model, options, "cancelDeferred");
 		if (!prepared.provider.cancelDeferred) {
 			throw new ModelsError("provider", `Provider ${model.provider} does not support deferred responses`);
 		}
+		this.assertSharedInvocation(prepared.model, "cancelDeferred", "invoke");
 		await prepared.provider.cancelDeferred(prepared.model, handle, prepared.options as DeferredCancelOptions);
 	}
 
@@ -889,10 +962,11 @@ export class ModelRuntime implements Models {
 	): Promise<AssistantImages> {
 		try {
 			assertImageModel(model);
-			const prepared = await this.prepareRequest(model, options);
+			const prepared = await this.prepareRequest(model, options, "generateImages");
 			if (!prepared.provider.generateImages) {
 				throw new ModelsError("provider", `Provider ${model.provider} does not support image generation`);
 			}
+			this.assertSharedInvocation(prepared.model, "generateImages", "invoke");
 			return await prepared.provider.generateImages(prepared.model, context, prepared.options as ImagesOptions);
 		} catch (error) {
 			return imageErrorResult(model, error, options?.signal?.aborted);
@@ -907,10 +981,11 @@ export class ModelRuntime implements Models {
 		try {
 			assertClassifierModel(model);
 			assertClassifierInputSupported(model, context);
-			const prepared = await this.prepareRequest(model, options);
+			const prepared = await this.prepareRequest(model, options, "classify");
 			if (!prepared.provider.classify) {
 				throw new ModelsError("provider", `Provider ${model.provider} does not support classification`);
 			}
+			this.assertSharedInvocation(prepared.model, "classify", "invoke");
 			return await prepared.provider.classify(prepared.model, context, prepared.options as ClassifierOptions);
 		} catch (error) {
 			return classifierErrorResult(model, error, options?.signal?.aborted);

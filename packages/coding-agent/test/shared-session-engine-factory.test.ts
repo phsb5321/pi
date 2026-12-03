@@ -734,6 +734,7 @@ describe("existing shared host socket admission", () => {
 		const effectsDb = new DatabaseSync(join(a.cwd, "socket-effects.sqlite"));
 		const router = createSharedRpcSocketAdmission();
 		const options = {
+			assertGrantAuthority: () => {},
 			promptEffects: createSharedPromptEffects(effectsDb),
 			getTheme: () => theme,
 			reportDiagnostics: () => {},
