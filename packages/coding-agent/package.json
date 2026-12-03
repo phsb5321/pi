@@ -18,6 +18,10 @@
 		},
 		"./rpc-entry": {
 			"import": "./dist/bundle/rpc-entry.js"
+		},
+		"./shared-host": {
+			"types": "./dist/shared-host.d.ts",
+			"import": "./dist/shared-host.js"
 		}
 	},
 	"files": [
