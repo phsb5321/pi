@@ -1,6 +1,6 @@
 // Linux cooperative transcript custody, held by an open file description rather than a resident helper.
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	type BigIntStats,
 	closeSync,
@@ -14,6 +14,14 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { isAbsolute } from "node:path";
+
+export interface WriterTranscriptCheckpoint {
+	readonly path: string;
+	readonly device: string;
+	readonly inode: string;
+	readonly bytes: number;
+	readonly sha256: string;
+}
 
 /** Fixed-size raw transcript pages; base64 preserves even split UTF-8 and JSONL records. */
 export const OWNED_TRANSCRIPT_PAGE_BYTES = 64 * 1024;
@@ -157,6 +165,22 @@ export class SessionWriterCustody {
 			nextOffset: offset + length,
 			dataBase64: page.toString("base64"),
 		};
+	}
+
+	/** Exact lineage for a cooperative transfer, streamed under the existing exclusive lock. */
+	checkpoint(): WriterTranscriptCheckpoint {
+		return this.readSnapshot((read) => {
+			const hash = createHash("sha256");
+			const chunk = Buffer.allocUnsafe(OWNED_TRANSCRIPT_PAGE_BYTES);
+			for (let count = read(chunk); count > 0; count = read(chunk)) hash.update(chunk.subarray(0, count));
+			return {
+				path: this.path,
+				device: String(this.expected.dev),
+				inode: String(this.expected.ino),
+				bytes: Number(this.expected.size),
+				sha256: hash.digest("hex"),
+			};
+		});
 	}
 
 	/** Bind exactly one manager for the lifetime of this lease, including failed opens. */

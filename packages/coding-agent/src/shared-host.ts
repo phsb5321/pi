@@ -1,11 +1,13 @@
 import { chmodSync, closeSync, lstatSync, openSync, realpathSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { isAbsolute, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
+import type { SharedProviderAuthority } from "./core/model-runtime.ts";
 import {
 	createSharedSessionEngineFactory,
 	type SharedPersistentSeatOptions,
 	type SharedPresentationIdentity,
+	type SharedSeatEngine,
 } from "./core/shared-session-engine-factory.ts";
 import type { RpcCommand } from "./modes/rpc/rpc-types.ts";
 import { createSharedPromptEffects, type SharedPromptEffects } from "./modes/rpc/shared-prompt-effects.ts";
@@ -15,6 +17,11 @@ import {
 	type SharedRpcSocketConnection,
 	type SharedRpcSocketGrant,
 } from "./modes/rpc/shared-rpc-socket.ts";
+import {
+	createSharedWriterTransfer,
+	type ReadFrozenNativeDraft,
+	type SharedWriterTransferPlan,
+} from "./modes/rpc/shared-writer-transfer.ts";
 
 export interface SharedHostSeatOptions
 	extends Omit<SharedPersistentSeatOptions, "presentationIdentity">,
@@ -24,6 +31,8 @@ export interface SharedHostSeatOptions
 	authorizeCommand(command: RpcCommand): (() => void) | undefined | Promise<(() => void) | undefined>;
 	/** Recheck native identity/custody before minting each one-use capability. */
 	assertGrantAuthority(): void;
+	/** Current seat/provider admission at the runtime dispatch boundary. */
+	authorizeProviderInvocation: SharedProviderAuthority;
 }
 
 export interface SharedHostSeat {
@@ -33,14 +42,27 @@ export interface SharedHostSeat {
 	close(): Promise<void>;
 }
 
+export type SharedHostWriter = {
+	readonly plan: SharedWriterTransferPlan;
+	readonly epoch: string;
+	readonly readFrozenDraft: ReadFrozenNativeDraft;
+} & ({ readonly role: "incumbent" } | { readonly role: "successor"; assertEditorResynced(): void });
+
+export interface SharedManagedHostSeat extends SharedHostSeat {
+	releaseWriter(): Promise<void>;
+}
+
 export interface SharedHost {
 	openPersistentSeat(options: SharedHostSeatOptions): Promise<SharedHostSeat>;
+	openManagedSeat(options: SharedHostSeatOptions, writer: SharedHostWriter): Promise<SharedManagedHostSeat>;
 	close(): Promise<void>;
 }
 
 export interface SharedHostOptions {
 	/** Pre-provisioned, real, owner-only directory for this service instance. */
 	readonly directory: string;
+	/** Required for a native managed host; do not fall back to the ordinary open path. */
+	readonly managedOnly?: boolean;
 	/** Called only inside the trusted launcher. Grant delivery and reconciliation stay with its native owner. */
 	bindAuthority(host: SharedHost): Promise<void> | void;
 }
@@ -63,6 +85,9 @@ export async function startSharedHost(options: SharedHostOptions): Promise<Share
 	const bound = new Map<string, SharedRpcSocketConnection>();
 	let db: DatabaseSync | undefined;
 	let journal: SharedPromptEffects | undefined;
+	let transfer: ReturnType<typeof createSharedWriterTransfer>;
+	let managedSession: StatementSync;
+	const managedOnly = options.managedOnly === true;
 	let ready = false;
 	let closing = false;
 	let opening = 0;
@@ -87,70 +112,116 @@ export async function startSharedHost(options: SharedHostOptions): Promise<Share
 			},
 		);
 	});
-	const host: SharedHost = {
-		async openPersistentSeat(options) {
-			if (!journal || closing) throw new Error("Shared host is not accepting seats");
-			const {
-				identity: sourceIdentity,
-				authorizeCommand,
-				assertGrantAuthority,
+	async function openSeat(options: SharedHostSeatOptions, writer?: SharedHostWriter): Promise<SharedManagedHostSeat> {
+		if (!journal || closing) throw new Error("Shared host is not accepting seats");
+		const {
+			identity: sourceIdentity,
+			authorizeCommand,
+			assertGrantAuthority,
+			authorizeProviderInvocation,
+			getTheme,
+			reportDiagnostics,
+			onShutdownRequested,
+			...seatOptions
+		} = options;
+		if (typeof authorizeProviderInvocation !== "function")
+			throw new Error("Shared host requires provider invocation authority");
+		const identity = Object.freeze({ ...sourceIdentity });
+		if (identity.sessionId !== seatOptions.expectedSessionId)
+			throw new Error("Shared host session identity mismatch");
+		assertGrantAuthority();
+		const native = writer && { ...writer, plan: { ...writer.plan, identity: { ...writer.plan.identity } } };
+		let cutting = false;
+		const acceptedSeat = {
+			...seatOptions,
+			presentationIdentity: identity,
+			async createModelRuntime() {
+				const runtime = await seatOptions.createModelRuntime();
+				runtime.bindSharedInvocationFence(seatOptions.model, (invocation) => {
+					assertAvailable();
+					return authorizeProviderInvocation(invocation);
+				});
+				return runtime;
+			},
+		};
+		function assertAvailable() {
+			if (closing || cutting) throw new Error("Shared host seat is draining");
+			assertGrantAuthority();
+			if (native?.role === "successor") native.assertEditorResynced();
+		}
+		opening++;
+		try {
+			let engine: SharedSeatEngine;
+			if (!native) {
+				if (managedOnly) throw new Error("Managed host requires the writer transfer port");
+				engine = await factory.openPersistent(acceptedSeat, (manager) => {
+					if (managedSession.get(manager.getSessionId()))
+						throw new Error("Managed transcript cannot use ordinary reopen");
+				});
+			} else if (native.role === "incumbent") {
+				engine = await transfer.openIncumbent(native.plan, native.epoch, acceptedSeat);
+			} else {
+				engine = await transfer.acquire(native.plan, native.epoch, acceptedSeat, native.readFrozenDraft);
+			}
+			const route = admission.register(engine, {
+				identity,
+				assertGrantAuthority: assertAvailable,
 				getTheme,
 				reportDiagnostics,
 				onShutdownRequested,
-				...seatOptions
-			} = options;
-			const identity = Object.freeze({ ...sourceIdentity });
-			if (identity.sessionId !== seatOptions.expectedSessionId)
-				throw new Error("Shared host session identity mismatch");
-			assertGrantAuthority();
-			opening++;
-			try {
-				const engine = await factory.openPersistent({ ...seatOptions, presentationIdentity: identity });
-				const route = admission.register(engine, {
-					identity,
-					getTheme,
-					reportDiagnostics,
-					onShutdownRequested,
-					promptEffects: journal,
-					async authorizeCommand(command) {
-						if (closing) throw new Error("Shared host is draining");
-						const recheck = await authorizeCommand(command);
-						if (!recheck) throw new Error("Shared host command not admitted");
-						return () => {
-							if (closing) throw new Error("Shared host is draining");
-							recheck();
-						};
-					},
-				});
-				const seat: SharedHostSeat = {
-					issueGrant() {
-						if (closing) throw new Error("Shared host is draining");
-						assertGrantAuthority();
-						return route.issueGrant();
-					},
-					observeConnection() {
-						const connection = bound.get(identity.sessionId);
-						if (!connection || closing) throw new Error("Shared host has no active connection to reconcile");
-						return {
-							confirmResync() {
-								assertGrantAuthority();
-								if (closing || bound.get(identity.sessionId) !== connection)
-									throw new Error("Shared host connection changed during reconciliation");
-								connection.confirmResync();
-							},
-						};
-					},
-					async close() {
-						await route.close();
-						engine.close();
-						seats.delete(seat);
-					},
-				};
-				seats.add(seat);
-				return seat;
-			} finally {
-				opening--;
-			}
+				promptEffects: journal,
+				async authorizeCommand(command) {
+					assertAvailable();
+					const recheck = await authorizeCommand(command);
+					if (!recheck) throw new Error("Shared host command not admitted");
+					return () => {
+						assertAvailable();
+						recheck();
+					};
+				},
+			});
+			const seat: SharedManagedHostSeat = {
+				issueGrant() {
+					return route.issueGrant();
+				},
+				observeConnection() {
+					const connection = bound.get(identity.sessionId);
+					if (!connection || closing) throw new Error("Shared host has no active connection to reconcile");
+					return {
+						confirmResync() {
+							if (bound.get(identity.sessionId) !== connection)
+								throw new Error("Shared host connection changed during reconciliation");
+							assertAvailable();
+							connection.confirmResync();
+						},
+					};
+				},
+				async releaseWriter() {
+					if (native?.role !== "incumbent") throw new Error("Writer release requires the exact incumbent");
+					assertAvailable();
+					cutting = true;
+					await transfer.release(native.plan, native.epoch, engine, route, native.readFrozenDraft);
+					seats.delete(seat);
+				},
+				async close() {
+					await route.close();
+					engine.close();
+					seats.delete(seat);
+				},
+			};
+			seats.add(seat);
+			return seat;
+		} finally {
+			opening--;
+		}
+	}
+	const host: SharedHost = {
+		openPersistentSeat(options) {
+			return openSeat(options);
+		},
+		openManagedSeat(options, writer) {
+			if (!managedOnly) return Promise.reject(new Error("Writer transfer requires managed host mode"));
+			return openSeat(options, writer);
 		},
 		close() {
 			if (closeAttempt) return closeAttempt;
@@ -191,6 +262,8 @@ export async function startSharedHost(options: SharedHostOptions): Promise<Share
 			throw new Error("Shared host journal must be an owner-only regular file");
 		db = new DatabaseSync(journalPath);
 		journal = createSharedPromptEffects(db);
+		transfer = createSharedWriterTransfer(db, factory);
+		managedSession = db.prepare("SELECT 1 FROM shared_writer_transfer_v1 WHERE session_id=?");
 		await options.bindAuthority(host);
 		ready = true;
 		return host;

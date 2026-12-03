@@ -4,7 +4,7 @@ import type { ModelRuntime } from "./model-runtime.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import { type CreateAgentSessionOptions, createAgentSession } from "./sdk.ts";
 import { SessionManager } from "./session-manager.ts";
-import { SessionWriterCustody } from "./session-writer-custody.ts";
+import { SessionWriterCustody, type WriterTranscriptCheckpoint } from "./session-writer-custody.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 
 export interface SharedPresentationIdentity {
@@ -43,6 +43,8 @@ export interface SharedSeatEngine {
 	readonly session: AgentSession;
 	/** Attach the single native presentation without disposing the resident SDK session. */
 	attach(identity: SharedPresentationIdentity): SharedPresentation;
+	/** Trusted host only; requires an idle, detached persistent engine. */
+	writerCheckpoint(): WriterTranscriptCheckpoint;
 	/** Only an idle, detached engine with no pending messages may close. */
 	close(): void;
 }
@@ -167,6 +169,11 @@ export function createSharedSessionEngineFactory() {
 						},
 					};
 				},
+				writerCheckpoint() {
+					if (closed || attachment || !opened.isIdle || opened.pendingMessageCount !== 0 || !custody)
+						throw new Error("Writer checkpoint requires an idle detached persistent engine");
+					return custody.checkpoint();
+				},
 				close() {
 					if (closed) return;
 					if (attachment) throw new Error("Shared presentation is still attached");
@@ -196,7 +203,11 @@ export function createSharedSessionEngineFactory() {
 			return open(options);
 		},
 		/** Acquire the transcript before reading it into the resident engine. */
-		async openPersistent(options: SharedPersistentSeatOptions): Promise<SharedSeatEngine> {
+		async openPersistent(
+			options: SharedPersistentSeatOptions,
+			/** Host-only admission, still under the exclusive descriptor, before SDK construction. */
+			admit?: (manager: SessionManager, checkpoint: () => WriterTranscriptCheckpoint) => void,
+		): Promise<SharedSeatEngine> {
 			const { sessionFile, expectedSessionId, flockPath, ...seatOptions } = options;
 			// Reject invalid native identity or already-used mutable state before any transcript I/O.
 			// Acquisition and read are synchronous, so the subsequent reservation cannot interleave.
@@ -205,6 +216,7 @@ export function createSharedSessionEngineFactory() {
 			let sessionManager: SessionManager;
 			try {
 				sessionManager = SessionManager.openWithWriterCustody(custody, expectedSessionId);
+				admit?.(sessionManager, () => custody.checkpoint());
 			} catch (error) {
 				custody.release();
 				throw error;

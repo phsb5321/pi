@@ -15,7 +15,10 @@ const HANDSHAKE_BYTES = 512;
 const FRAME_BYTES = 1024 * 1024;
 const PENDING_OUTPUT_BYTES = 2 * FRAME_BYTES;
 
-type SeatOptions = Omit<SharedRpcPresentationOptions, "peer">;
+type SeatOptions = Omit<SharedRpcPresentationOptions, "peer"> & {
+	/** Current native owner authority, including after asynchronous startup. */
+	assertGrantAuthority(): void;
+};
 type RouteState =
 	| { kind: "initial" }
 	| { kind: "binding" }
@@ -78,6 +81,7 @@ export function createSharedRpcSocketAdmission() {
 			issueGrant() {
 				if (route.state.kind !== "initial" && route.state.kind !== "resident")
 					throw new Error("Shared socket seat is not eligible");
+				route.options.assertGrantAuthority();
 				const now = Date.now();
 				if (route.grant && route.grant.expiresAt > now) throw new Error("Shared socket grant already outstanding");
 				revoke(route);
@@ -116,7 +120,9 @@ export function createSharedRpcSocketAdmission() {
 			// Consume before any async operation. Failed or uncertain attachment is not replayable.
 			revoke(route);
 			if (expiresAt <= Date.now()) throw new Error("Shared socket grant expired");
-			const peer = socketPeer(socket);
+			const assertAuthority = () => route.options.assertGrantAuthority();
+			assertAuthority();
+			const peer = socketPeer(socket, assertAuthority);
 			let presentation: SharedRpcPresentation;
 			switch (route.state.kind) {
 				case "initial":
@@ -136,10 +142,18 @@ export function createSharedRpcSocketAdmission() {
 				default:
 					throw new Error("Shared socket route unavailable");
 			}
+			// Startup can yield while a previously valid owner is revoked.
+			assertAuthority();
 			peer.writeLine(
 				serializeJsonLine({ type: "shared_rpc_socket_bound", sessionId: route.options.identity.sessionId }),
 			);
-			return { sessionId: route.options.identity.sessionId, confirmResync: () => presentation.confirmResync(peer) };
+			return {
+				sessionId: route.options.identity.sessionId,
+				confirmResync() {
+					assertAuthority();
+					presentation.confirmResync(peer);
+				},
+			};
 		} catch (error) {
 			// Closing a rejected physical connection must not terminate its resident engine.
 			socket.destroy();
@@ -212,9 +226,11 @@ function readGrant(socket: Socket): Promise<string> {
 }
 
 /** Physical framing and backpressure only; EOF never closes the resident session. */
-function socketPeer(socket: Socket): SharedRpcPeer {
+function socketPeer(socket: Socket, assertAuthority: () => void): SharedRpcPeer {
 	return {
 		writeLine(line) {
+			// This includes extension UI during startup and asynchronous command output.
+			assertAuthority();
 			if (socket.destroyed || !socket.writable) throw new Error("Shared socket disconnected");
 			if (Buffer.byteLength(line) + socket.writableLength > PENDING_OUTPUT_BYTES) {
 				// Do not truncate a transcript or buffer unbounded output. Reconcile on reconnect.
@@ -282,6 +298,7 @@ function socketPeer(socket: Socket): SharedRpcPeer {
 						const line = decoder.decode(buffer ? buffer.subarray(0, bytes) : part);
 						buffer = undefined;
 						bytes = 0;
+						assertAuthority();
 						onLine(line.endsWith("\r") ? line.slice(0, -1) : line);
 					} catch {
 						disconnect();

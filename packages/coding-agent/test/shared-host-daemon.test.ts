@@ -92,6 +92,7 @@ it.skipIf(process.platform !== "linux")(
 					assertGrantAuthority() {
 						if (!allowGrant) throw new Error("fixture writer revoked");
 					},
+					authorizeProviderInvocation: () => true, // Isolated fixture authority only.
 					authorizeCommand(command) {
 						return command.id === "deny" ? undefined : () => {};
 					},
