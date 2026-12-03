@@ -43,6 +43,7 @@ export interface SharedRpcSocketSeat {
 }
 
 export interface SharedRpcSocketConnection {
+	readonly sessionId: string;
 	/** Trusted host only, after verifying transcript and draft reconciliation. */
 	confirmResync(): void;
 }
@@ -138,7 +139,7 @@ export function createSharedRpcSocketAdmission() {
 			peer.writeLine(
 				serializeJsonLine({ type: "shared_rpc_socket_bound", sessionId: route.options.identity.sessionId }),
 			);
-			return { confirmResync: () => presentation.confirmResync(peer) };
+			return { sessionId: route.options.identity.sessionId, confirmResync: () => presentation.confirmResync(peer) };
 		} catch (error) {
 			// Closing a rejected physical connection must not terminate its resident engine.
 			socket.destroy();
