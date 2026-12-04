@@ -636,10 +636,81 @@ function parseSessionEntryLine(line: string): FileEntry | null {
 	}
 }
 
+/** Tool-result text parts at least this long stay on disk after a session file is opened. */
+const DISK_HELD_TOOL_TEXT_MIN_CHARS = 1024;
+const DISK_HELD_TEXT_UNAVAILABLE = "[tool output unavailable: the session file changed after it was loaded]";
+
+/** Read one tool-result text part back from the exact bytes of its session file line. */
+function readDiskHeldText(filePath: string, offset: number, length: number, entryId: string, index: number): string {
+	try {
+		const buffer = Buffer.allocUnsafe(length);
+		const fd = openSync(filePath, "r");
+		try {
+			if (readSync(fd, buffer, 0, length, offset) !== length) return DISK_HELD_TEXT_UNAVAILABLE;
+		} finally {
+			closeSync(fd);
+		}
+		const entry = JSON.parse(buffer.toString("utf8")) as FileEntry;
+		if (entry.type !== "message" || entry.id !== entryId || entry.message.role !== "toolResult") {
+			return DISK_HELD_TEXT_UNAVAILABLE;
+		}
+		const part = entry.message.content[index];
+		return part?.type === "text" ? part.text : DISK_HELD_TEXT_UNAVAILABLE;
+	} catch {
+		return DISK_HELD_TEXT_UNAVAILABLE;
+	}
+}
+
+/**
+ * Keep large tool-result text of a loaded entry on disk: `text` becomes an enumerable accessor
+ * that re-reads the entry's line on each access, so JSON.stringify, spreads and structuredClone
+ * still see the exact string while the heap holds only the line's offset. Assigning `text`
+ * turns it back into a plain data property.
+ */
+function holdToolResultTextOnDisk(entry: FileEntry, filePath: string, offset: number, length: number): void {
+	if (entry.type !== "message" || entry.message?.role !== "toolResult" || !Array.isArray(entry.message.content))
+		return;
+	const entryId = entry.id;
+	entry.message.content.forEach((part, index) => {
+		if (part?.type !== "text" || typeof part.text !== "string" || part.text.length < DISK_HELD_TOOL_TEXT_MIN_CHARS) {
+			return;
+		}
+		Object.defineProperty(part, "text", {
+			enumerable: true,
+			configurable: true,
+			get: () => readDiskHeldText(filePath, offset, length, entryId, index),
+			set: (value: string) => {
+				Object.defineProperty(part, "text", { value, writable: true, enumerable: true, configurable: true });
+			},
+		});
+	});
+}
+
+/** Replace disk-held tool-result text with plain strings (before the backing file is rewritten). */
+function materializeDiskHeldText(entries: FileEntry[]): void {
+	for (const entry of entries) {
+		if (entry.type !== "message" || entry.message.role !== "toolResult" || !Array.isArray(entry.message.content)) {
+			continue;
+		}
+		for (const part of entry.message.content) {
+			const descriptor = Object.getOwnPropertyDescriptor(part, "text");
+			if (descriptor?.get) {
+				Object.defineProperty(part, "text", {
+					value: descriptor.get.call(part),
+					writable: true,
+					enumerable: true,
+					configurable: true,
+				});
+			}
+		}
+	}
+}
+
 /** Read using the same bounded streaming decoder for legacy and owned sessions. */
 function readSessionEntries(
 	readChunk: (buffer: Buffer) => number,
 	validateFirstEntry?: (entry: FileEntry) => void,
+	onParsedEntry?: (entry: FileEntry, lineStartByte: number, lineLength: number) => void,
 ): {
 	entries: FileEntry[];
 	pending: string;
@@ -648,12 +719,19 @@ function readSessionEntries(
 	const entries: FileEntry[] = [];
 	let pending = "";
 	let malformed = false;
-	const accept = (line: string): void => {
+	const trackBytes = onParsedEntry !== undefined;
+	const newlineBytes: number[] = [];
+	let newlineCursor = 0;
+	let lineStartByte = 0;
+	let fileBytes = 0;
+	const accept = (line: string, lineEndByte: number): void => {
 		const entry = parseSessionEntryLine(line);
 		if (entry) {
 			if (entries.length === 0) validateFirstEntry?.(entry);
+			if (onParsedEntry) onParsedEntry(entry, lineStartByte, lineEndByte - lineStartByte);
 			entries.push(entry);
 		} else if (line.trim()) malformed = true;
+		lineStartByte = lineEndByte + 1;
 	};
 	const decoder = new StringDecoder("utf8");
 	const buffer = Buffer.allocUnsafe(SESSION_READ_BUFFER_SIZE);
@@ -661,33 +739,60 @@ function readSessionEntries(
 	while (true) {
 		const bytesRead = readChunk(buffer);
 		if (bytesRead === 0) break;
-		const text = decoder.write(buffer.subarray(0, bytesRead));
+		const chunk = buffer.subarray(0, bytesRead);
+		if (trackBytes) {
+			for (let i = chunk.indexOf(10); i !== -1; i = chunk.indexOf(10, i + 1)) newlineBytes.push(fileBytes + i);
+		}
+		fileBytes += bytesRead;
+		const text = decoder.write(chunk);
 		// Only the new text is scanned, so a line longer than the read buffer is not rescanned per read.
 		let lineStart = 0;
 		let newlineIndex = text.indexOf("\n", lineStart);
 		while (newlineIndex !== -1) {
-			accept(pending + text.slice(lineStart, newlineIndex));
-			pending = "";
+			const newlineByte = trackBytes ? newlineBytes[newlineCursor++]! : 0;
+			accept(pending + text.slice(lineStart, newlineIndex), newlineByte);
 			lineStart = newlineIndex + 1;
 			newlineIndex = text.indexOf("\n", lineStart);
 		}
+		if (trackBytes) newlineBytes.splice(0, newlineCursor);
+		newlineCursor = 0;
 		pending += text.slice(lineStart);
 	}
 
 	pending += decoder.end();
-	accept(pending);
+	accept(pending, fileBytes);
 	return { entries, pending, malformed };
 }
 
-/** Exported for testing */
-export function loadEntriesFromFile(filePath: string): FileEntry[] {
+/**
+ * Exported for testing.
+ * With `holdToolTextOnDisk`, large tool-result text of a current-version file stays on disk
+ * (see holdToolResultTextOnDisk); line offsets come from the raw bytes, not decoded lengths.
+ */
+export function loadEntriesFromFile(filePath: string, options?: { holdToolTextOnDisk?: boolean }): FileEntry[] {
 	const resolvedFilePath = normalizePath(filePath);
 	if (!existsSync(resolvedFilePath)) return [];
 
 	const fd = openSync(resolvedFilePath, "r");
 	let result: ReturnType<typeof readSessionEntries>;
 	try {
-		result = readSessionEntries((buffer) => readSync(fd, buffer, 0, buffer.length, null));
+		let diskHold = options?.holdToolTextOnDisk === true;
+		let seenEntries = 0;
+		result = readSessionEntries(
+			(buffer) => readSync(fd, buffer, 0, buffer.length, null),
+			undefined,
+			options?.holdToolTextOnDisk
+				? (entry, lineStartByte, lineLength) => {
+						if (seenEntries === 0) {
+							// A file that still needs migration is rewritten on load: keep its text in memory.
+							diskHold = entry.type === "session" && entry.version === CURRENT_SESSION_VERSION;
+						} else if (diskHold) {
+							holdToolResultTextOnDisk(entry, resolvedFilePath, lineStartByte, lineLength);
+						}
+						seenEntries++;
+					}
+				: undefined,
+		);
 	} finally {
 		closeSync(fd);
 	}
@@ -1084,7 +1189,7 @@ export class SessionManager {
 	private _setSessionFile(sessionFile: string, preloadedFileEntries?: FileEntry[]): void {
 		this.sessionFile = resolvePath(sessionFile);
 		if (existsSync(this.sessionFile)) {
-			const entries = preloadedFileEntries ?? loadEntriesFromFile(this.sessionFile);
+			const entries = preloadedFileEntries ?? loadEntriesFromFile(this.sessionFile, { holdToolTextOnDisk: true });
 
 			// If file was empty, initialize it with a valid session header. If it was
 			// non-empty but did not parse as a pi session, fail without modifying it.
@@ -1191,6 +1296,8 @@ export class SessionManager {
 	private _rewriteFile(): void {
 		if (this.writerCustody) throw new Error("Transcript rewrite requires explicit writer-custody handoff");
 		if (!this.persist || !this.sessionFile) return;
+		// Truncating the file would pull the bytes out from under disk-held tool text.
+		materializeDiskHeldText(this.fileEntries);
 		mkdirSync(dirname(this.sessionFile), { recursive: true });
 		const fd = openSync(this.sessionFile, "w");
 		try {
