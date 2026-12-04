@@ -1065,8 +1065,11 @@ export function getLanguageFromPath(filePath: string): string | undefined {
 	return extToLang[ext];
 }
 
+let markdownTheme: MarkdownTheme | undefined;
+
+/** One shared theme: its functions read the live `theme`, so a theme switch needs no new object. */
 export function getMarkdownTheme(): MarkdownTheme {
-	return {
+	markdownTheme ??= {
 		heading: (text: string) => theme.fg("mdHeading", text),
 		link: (text: string) => theme.fg("mdLink", text),
 		linkUrl: (text: string) => theme.fg("mdLinkUrl", text),
@@ -1083,6 +1086,7 @@ export function getMarkdownTheme(): MarkdownTheme {
 		strikethrough: (text: string) => theme.strikethrough(text),
 		highlightCode,
 	};
+	return markdownTheme;
 }
 
 export function getSelectListTheme(): SelectListTheme {
