@@ -56,7 +56,7 @@ export interface SharedAttachment {
 	readonly sessionId: string;
 	readonly cwd: string;
 	readonly env: Readonly<Record<string, string>>;
-	/** Entries after `options.after`, or all entries when no cursor was given. */
+	/** Entries after `options.after` up to attach time (all when no cursor), read on each access. */
 	readonly missed: readonly SessionEntry[];
 	subscribe(listener: (event: AgentSessionEvent) => void): () => void;
 	/** The session's current messages, for a presentation that redraws after (re)attach. */
@@ -211,8 +211,9 @@ export class SharedSessionHost {
 			if (index < 0) throw new Error(`Shared client ${credentials.clientId} sent an unknown cursor`);
 			start = index + 1;
 		}
-		// Replay snapshot and live delivery start in the same synchronous step: no event falls between them.
-		const missed = copy(entries.slice(start));
+		// Replay boundary and live delivery start in the same synchronous step: no event falls between them.
+		// Entries are append-only, so [start, end) is read on demand and not retained by the attachment.
+		const end = entries.length;
 		const state: AttachmentState = { listeners: new Set(), buffer: [], overflowed: false };
 		hosted.current = state;
 		const attached = () => hosted.current === state;
@@ -222,7 +223,9 @@ export class SharedSessionHost {
 			sessionId: session.sessionId,
 			cwd: context.cwd,
 			env: context.env,
-			missed,
+			get missed() {
+				return copy(session.sessionManager.getEntries().slice(start, end));
+			},
 			subscribe(listener) {
 				if (!attached()) throw new Error("Shared client is detached");
 				if (state.overflowed) throw new Error("Shared client event buffer overflowed; reattach with your cursor");
