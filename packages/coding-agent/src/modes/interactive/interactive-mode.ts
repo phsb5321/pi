@@ -15,6 +15,7 @@ import {
 	isRetryableAssistantError,
 	type Message,
 	type Model,
+	type ToolResultMessage,
 	type Usage,
 } from "@earendil-works/pi-ai/compat";
 import type {
@@ -162,6 +163,7 @@ import { ExtensionEditorComponent } from "./components/extension-editor.ts";
 import { ExtensionInputComponent } from "./components/extension-input.ts";
 import { ExtensionSelectorComponent } from "./components/extension-selector.ts";
 import { FooterComponent, formatTokens } from "./components/footer.ts";
+import { HistoryContainer, LazyHistoryRow, TranscriptDocument } from "./components/history-window.ts";
 import { formatKeyText, keyDisplayText, keyHint, keyText, rawKeyHint } from "./components/keybinding-hints.ts";
 import { LoginDialogComponent } from "./components/login-dialog.ts";
 import { createMarkdownTransform } from "./components/markdown-transform.ts";
@@ -565,7 +567,8 @@ export class InteractiveMode {
 	private mainScreenRenderState: TuiMainScreenRenderState | undefined;
 	private loadedResourcesContainer: Container;
 	private chatContainer: Container;
-	private documentContainer: Container;
+	private documentContainer: TranscriptDocument;
+	private markdownThemeWithSettings: MarkdownTheme | undefined;
 	private transcriptScrollView: TuiLayouts.ScrollView | undefined;
 	private fullscreenLayoutRoot: Component | undefined;
 	private pendingMessagesContainer: Container;
@@ -769,8 +772,8 @@ export class InteractiveMode {
 		seedTerminalFocusFromHerdr(this.ui);
 		this.headerContainer = new Container();
 		this.loadedResourcesContainer = new Container();
-		this.chatContainer = new Container();
-		this.documentContainer = new Container();
+		this.chatContainer = new HistoryContainer();
+		this.documentContainer = new TranscriptDocument();
 		this.documentContainer.addChild(this.headerContainer);
 		this.documentContainer.addChild(this.loadedResourcesContainer);
 		this.documentContainer.addChild(this.chatContainer);
@@ -1028,6 +1031,8 @@ export class InteractiveMode {
 
 	private mountInteractiveTui(tui: TuiMainScreen | TuiAltScreen, components: readonly Component[]): void {
 		for (const component of components) tui.addChild(component);
+		// History rows are windowed only where a scroll viewport exists; the regular renderer needs every line.
+		this.documentContainer.setWindowing(TuiLayouts.isViewportTUI(tui) ? this.transcriptScrollView : undefined);
 		if (TuiLayouts.isViewportTUI(tui)) {
 			if (!this.fullscreenLayoutRoot) throw new Error("Fullscreen layout is not initialized");
 			tui.setLayoutRoot(this.fullscreenLayoutRoot);
@@ -1564,10 +1569,12 @@ export class InteractiveMode {
 	}
 
 	private getMarkdownThemeWithSettings(): MarkdownTheme {
-		return {
-			...getMarkdownTheme(),
-			codeBlockIndent: this.settingsManager.getCodeBlockIndent(),
-		};
+		// One shared theme per setting value: every message component used to get its own copy.
+		const codeBlockIndent = this.settingsManager.getCodeBlockIndent();
+		if (this.markdownThemeWithSettings?.codeBlockIndent !== codeBlockIndent) {
+			this.markdownThemeWithSettings = { ...getMarkdownTheme(), codeBlockIndent };
+		}
+		return this.markdownThemeWithSettings;
 	}
 
 	// =========================================================================
@@ -2651,7 +2658,8 @@ export class InteractiveMode {
 
 	private setHiddenThinkingLabel(label?: string): void {
 		this.hiddenThinkingLabel = label ?? this.defaultHiddenThinkingLabel;
-		for (const child of this.chatContainer.children) {
+		for (const entry of this.chatContainer.children) {
+			const child = entry instanceof LazyHistoryRow ? entry.refresh() : entry;
 			if (child instanceof AssistantMessageComponent) {
 				child.setHiddenThinkingLabel(this.hiddenThinkingLabel);
 			}
@@ -4178,7 +4186,7 @@ export class InteractiveMode {
 
 	private addMessageToChat(
 		message: AgentMessage,
-		options?: { populateHistory?: boolean; messageId?: string; timestamp?: string },
+		options?: { populateHistory?: boolean; messageId?: string; timestamp?: string; lazy?: boolean },
 	): void {
 		switch (message.role) {
 			case "bashExecution": {
@@ -4282,15 +4290,16 @@ export class InteractiveMode {
 							this.chatContainer.addChild(userComponent);
 						}
 					} else {
-						const userComponent = new UserMessageComponent(
-							textContent,
-							this.getMarkdownThemeWithSettings(),
-							this.outputPad,
-							this.getMarkdownTransformers(),
-							options?.messageId,
-							options?.timestamp,
-						);
-						this.chatContainer.addChild(userComponent);
+						const build = () =>
+							new UserMessageComponent(
+								textContent,
+								this.getMarkdownThemeWithSettings(),
+								this.outputPad,
+								this.getMarkdownTransformers(),
+								options?.messageId,
+								options?.timestamp,
+							);
+						this.chatContainer.addChild(options?.lazy ? new LazyHistoryRow(build) : build());
 					}
 					if (options?.populateHistory) {
 						this.editor.addToHistory?.(textContent);
@@ -4299,17 +4308,18 @@ export class InteractiveMode {
 				break;
 			}
 			case "assistant": {
-				const assistantComponent = new AssistantMessageComponent(
-					message,
-					this.hideThinkingBlock,
-					this.getMarkdownThemeWithSettings(),
-					this.hiddenThinkingLabel,
-					this.outputPad,
-					this.getMarkdownTransformers(),
-					options?.messageId,
-					options?.timestamp,
-				);
-				this.chatContainer.addChild(assistantComponent);
+				const build = () =>
+					new AssistantMessageComponent(
+						message,
+						this.hideThinkingBlock,
+						this.getMarkdownThemeWithSettings(),
+						this.hiddenThinkingLabel,
+						this.outputPad,
+						this.getMarkdownTransformers(),
+						options?.messageId,
+						options?.timestamp,
+					);
+				this.chatContainer.addChild(options?.lazy ? new LazyHistoryRow(build) : build());
 				break;
 			}
 			case "toolResult": {
@@ -4328,7 +4338,10 @@ export class InteractiveMode {
 		options: { updateFooter?: boolean; populateHistory?: boolean } = {},
 	): void {
 		this.pendingTools.clear();
+		// History rows rebuild from these messages on demand when the chat is windowed (fullscreen).
+		const lazy = this.chatContainer instanceof HistoryContainer;
 		const renderedPendingTools = new Map<string, ToolExecutionComponent>();
+		const lazyPendingTools = new Map<string, { row: LazyHistoryRow; result: { message?: ToolResultMessage } }>();
 		// Cache misses are not persisted, unlike successful cache-warming usage.
 		// Re-derive them and inject them after the assistant messages that paid for them.
 		const cacheMisses = this.settingsManager.getNotices().cacheMisses
@@ -4361,28 +4374,13 @@ export class InteractiveMode {
 				this.addMessageToChat(message, {
 					messageId: meta?.id,
 					timestamp: meta?.timestamp,
+					lazy,
 				});
 				// Render tool call components
 				for (const content of message.content) {
 					if (content.type === "toolCall") {
-						const component = new ToolExecutionComponent(
-							content.name,
-							content.id,
-							content.arguments,
-							{
-								showImages: this.settingsManager.getShowImages(),
-								imageWidthCells: this.settingsManager.getImageWidthCells(),
-								outputPad: this.outputPad,
-							},
-							this.getRegisteredToolDefinition(content.name),
-							this.ui,
-							this.sessionManager.getCwd(),
-						);
-						component.setExpanded(this.toolOutputExpanded);
-						this.chatContainer.addChild(component);
-
+						let errorMessage: string | undefined;
 						if (message.stopReason === "aborted" || message.stopReason === "error") {
-							let errorMessage: string;
 							if (message.stopReason === "aborted") {
 								const retryAttempt = this.session.retryAttempt;
 								errorMessage =
@@ -4392,9 +4390,38 @@ export class InteractiveMode {
 							} else {
 								errorMessage = message.errorMessage || "Error";
 							}
-							component.updateResult({ content: [{ type: "text", text: errorMessage }], isError: true });
+						}
+						const result: { message?: ToolResultMessage } = {};
+						const build = () => {
+							const component = new ToolExecutionComponent(
+								content.name,
+								content.id,
+								content.arguments,
+								{
+									showImages: this.settingsManager.getShowImages(),
+									imageWidthCells: this.settingsManager.getImageWidthCells(),
+									outputPad: this.outputPad,
+								},
+								this.getRegisteredToolDefinition(content.name),
+								this.ui,
+								this.sessionManager.getCwd(),
+							);
+							component.setExpanded(this.toolOutputExpanded);
+							if (errorMessage !== undefined) {
+								component.updateResult({ content: [{ type: "text", text: errorMessage }], isError: true });
+							} else if (result.message) {
+								component.updateResult(result.message);
+							}
+							return component;
+						};
+						if (lazy) {
+							const row = new LazyHistoryRow(build);
+							this.chatContainer.addChild(row);
+							if (errorMessage === undefined) lazyPendingTools.set(content.id, { row, result });
 						} else {
-							renderedPendingTools.set(content.id, component);
+							const component = build();
+							this.chatContainer.addChild(component);
+							if (errorMessage === undefined) renderedPendingTools.set(content.id, component);
 						}
 					}
 				}
@@ -4409,6 +4436,12 @@ export class InteractiveMode {
 					component.updateResult(message);
 					renderedPendingTools.delete(message.toolCallId);
 				}
+				const pending = lazyPendingTools.get(message.toolCallId);
+				if (pending) {
+					pending.result.message = message;
+					pending.row.refresh();
+					lazyPendingTools.delete(message.toolCallId);
+				}
 			} else {
 				// All other messages use standard rendering
 				const meta = messageMeta?.get(message);
@@ -4416,12 +4449,17 @@ export class InteractiveMode {
 					...options,
 					messageId: meta?.id,
 					timestamp: meta?.timestamp,
+					lazy,
 				});
 			}
 		}
 
 		for (const [toolCallId, component] of renderedPendingTools) {
 			this.pendingTools.set(toolCallId, component);
+		}
+		// A tool call still waiting for its result is updated live: keep its component.
+		for (const [toolCallId, { row }] of lazyPendingTools) {
+			this.pendingTools.set(toolCallId, row.pin() as ToolExecutionComponent);
 		}
 		this.ui.requestRender();
 	}
@@ -4987,7 +5025,8 @@ export class InteractiveMode {
 
 	/** Update rendered assistant messages without rebuilding live tool components. */
 	private updateThinkingBlockVisibility(): void {
-		for (const child of this.chatContainer.children) {
+		for (const entry of this.chatContainer.children) {
+			const child = entry instanceof LazyHistoryRow ? entry.refresh() : entry;
 			if (child instanceof AssistantMessageComponent) {
 				child.setHideThinkingBlock(this.hideThinkingBlock);
 			}
@@ -5376,7 +5415,8 @@ export class InteractiveMode {
 					},
 					onShowImagesChange: (enabled) => {
 						this.settingsManager.setShowImages(enabled);
-						for (const child of this.chatContainer.children) {
+						for (const entry of this.chatContainer.children) {
+							const child = entry instanceof LazyHistoryRow ? entry.refresh() : entry;
 							if (child instanceof ToolExecutionComponent) {
 								child.setShowImages(enabled);
 							}
@@ -5384,7 +5424,8 @@ export class InteractiveMode {
 					},
 					onImageWidthCellsChange: (width) => {
 						this.settingsManager.setImageWidthCells(width);
-						for (const child of this.chatContainer.children) {
+						for (const entry of this.chatContainer.children) {
+							const child = entry instanceof LazyHistoryRow ? entry.refresh() : entry;
 							if (child instanceof ToolExecutionComponent) {
 								child.setImageWidthCells(width);
 							}
