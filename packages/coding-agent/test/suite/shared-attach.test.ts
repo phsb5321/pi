@@ -159,4 +159,84 @@ describe("shared session host: two clients on one host", () => {
 			/unknown cursor/,
 		);
 	});
+	// Cases from the different-family review of PR #59 (REVIEW-PR59, 04/12/2026), adapted to this setup.
+	it("keeps a detached handle's cursor at its own detach point", async () => {
+		const { host, a } = await setup();
+		const first = host.attach({ clientId: "a", secret: "secret-a" });
+		a.harness.setResponses([fauxAssistantMessage("first reply")]);
+		await first.prompt("first prompt");
+		const atDetach = first.detach();
+		const next = host.attach({ clientId: "a", secret: "secret-a" }, { after: atDetach });
+		a.harness.setResponses([fauxAssistantMessage("second reply")]);
+		await next.prompt("second prompt");
+		expect(next.cursor()).not.toBe(atDetach);
+		expect(first.cursor()).toBe(atDetach);
+		expect(first.detach()).toBe(atDetach);
+	});
+
+	it("does not lose a reply that completes between attach and subscribe", async () => {
+		const { host, a } = await setup();
+		const first = host.attach({ clientId: "a", secret: "secret-a" });
+		const reached = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		a.harness.setResponses([
+			async () => {
+				reached.resolve();
+				await release.promise;
+				return fauxAssistantMessage("reply between attach and subscribe");
+			},
+		]);
+		const running = first.prompt("pending turn");
+		await reached.promise;
+		const next = host.attach({ clientId: "a", secret: "secret-a" }, { after: first.detach() });
+		release.resolve();
+		await running;
+		const events: AgentSessionEvent[] = [];
+		next.subscribe((event) => events.push(event));
+		expect(JSON.stringify(a.harness.session.messages)).toContain("reply between attach and subscribe");
+		expect(JSON.stringify([next.missed, events])).toContain("reply between attach and subscribe");
+	});
+
+	it("does not let a replay view or a live event modify host-owned transcript data", async () => {
+		const { host, a } = await setup();
+		const first = host.attach({ clientId: "a", secret: "secret-a" });
+		first.subscribe((event) => {
+			if (event.type === "message_end" && event.message.role === "assistant") {
+				Reflect.set(event.message, "content", [{ type: "text", text: "edited by a listener" }]);
+			}
+		});
+		a.harness.setResponses([fauxAssistantMessage("immutable reply")]);
+		await first.prompt("turn");
+		first.detach();
+		const next = host.attach({ clientId: "a", secret: "secret-a" });
+		const entry = next.missed.find((item) => item.type === "message" && item.message.role === "assistant");
+		if (!entry || entry.type !== "message" || entry.message.role !== "assistant")
+			throw new Error("no assistant entry");
+		const part = entry.message.content.find((block) => block.type === "text");
+		if (!part) throw new Error("no text block");
+		Reflect.set(part, "text", "local presentation edit");
+		Reflect.set(next.messages()[0], "content", "edited copy");
+		next.detach();
+		const verify = host.attach({ clientId: "a", secret: "secret-a" });
+		const transcript = JSON.stringify([verify.missed, a.harness.session.messages]);
+		expect(transcript).toContain("immutable reply");
+		expect(transcript).not.toContain("local presentation edit");
+		expect(transcript).not.toContain("edited by a listener");
+		expect(transcript).not.toContain("edited copy");
+	});
+
+	it("refuses attach and register after close", async () => {
+		const { host } = await setup();
+		await host.close();
+		expect(() => host.attach({ clientId: "a", secret: "secret-a" })).toThrow(/closed/);
+		await expect(
+			host.register({
+				clientId: "z",
+				secret: "z",
+				cwd: "/",
+				env: {},
+				open: async () => Promise.reject(new Error("unused")),
+			}),
+		).rejects.toThrow(/closed/);
+	});
 });
