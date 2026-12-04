@@ -1,6 +1,3 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall, Type } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionContext, InlineExtension } from "../../src/core/extensions/index.ts";
@@ -12,11 +9,9 @@ const HOST_ONLY = "PI_TEST_EXTENSION_SESSION_HOST_ONLY";
 
 describe("extension session environment", () => {
 	const harnesses: Harness[] = [];
-	const roots: string[] = [];
 
 	afterEach(() => {
 		for (const harness of harnesses.splice(0)) harness.cleanup();
-		for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 		vi.unstubAllEnvs();
 	});
 
@@ -24,12 +19,8 @@ describe("extension session environment", () => {
 		vi.stubEnv(SEAT, "host");
 		vi.stubEnv(HOST_ONLY, "host only");
 		const hostCwd = process.cwd();
-		const root = mkdtempSync(join(tmpdir(), "pi-extension-session-env-"));
-		roots.push(root);
 
 		async function setup(label: string) {
-			const cwd = join(root, label);
-			mkdirSync(cwd);
 			const extensionEnv = { [SEAT]: label };
 			const seen: Array<{ kind: string; cwd: string; seat: string | undefined }> = [];
 			const capture = (kind: string, ctx: ExtensionContext) => {
@@ -58,21 +49,24 @@ describe("extension session environment", () => {
 					},
 				});
 			};
-			const extensionsResult = await createTestExtensionsResult([extension], cwd);
+			const extensionsResult = await createTestExtensionsResult([extension]);
 			extensionsResult.runtime.sessionEnv = extensionEnv;
 			const resourceLoader = createTestResourceLoader({ extensionsResult });
-			const harness = await createHarness({ cwd, resourceLoader });
+			const harness = await createHarness({ resourceLoader });
 			harnesses.push(harness);
 			extensionEnv[SEAT] = "caller mutated input";
 			harness.setResponses([
 				fauxAssistantMessage(fauxToolCall("read_session_env", {}), { stopReason: "toolUse" }),
 				fauxAssistantMessage("done"),
 			]);
-			return { harness, cwd, label, seen };
+			return { harness, cwd: harness.tempDir, label, seen };
 		}
 
 		const a = await setup("left");
 		const b = await setup("right");
+		expect(a.cwd).not.toBe(b.cwd);
+		expect(a.cwd).not.toBe(hostCwd);
+		expect(b.cwd).not.toBe(hostCwd);
 		await Promise.all([a.harness.session.prompt("read marker"), b.harness.session.prompt("read marker")]);
 		await Promise.all([a.harness.session.prompt("/read-session-env"), b.harness.session.prompt("/read-session-env")]);
 
