@@ -397,6 +397,7 @@ export class ExtensionRunner {
 	private uiContext: ExtensionUIContext;
 	private mode: ExtensionMode = "print";
 	private cwd: string;
+	private readonly sessionEnv: ExtensionContext["env"] | undefined;
 	private sessionManager: SessionManager;
 	private modelRegistry: ModelRegistry;
 	private errorListeners: Set<ExtensionErrorListener> = new Set();
@@ -440,6 +441,7 @@ export class ExtensionRunner {
 		this.runtime = runtime;
 		this.uiContext = noOpUIContext;
 		this.cwd = cwd;
+		this.sessionEnv = runtime.sessionEnv === undefined ? undefined : Object.freeze({ ...runtime.sessionEnv });
 		this.sessionManager = sessionManager;
 		this.modelRegistry = modelRegistry;
 	}
@@ -938,6 +940,10 @@ export class ExtensionRunner {
 			get cwd() {
 				runner.assertActive();
 				return runner.cwd;
+			},
+			get env() {
+				runner.assertActive();
+				return runner.sessionEnv ?? process.env;
 			},
 			get sessionManager() {
 				runner.assertActive();
