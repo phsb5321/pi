@@ -918,10 +918,6 @@ export function getActiveBackgroundAnsi(text: string): string {
 	return tracker.getActiveBackgroundCode();
 }
 
-function* graphemeSegments(text: string): Generator<string> {
-	for (const { segment } of graphemeSegmenter.segment(text)) yield segment;
-}
-
 /**
  * Split text into words while keeping ANSI codes attached.
  */
@@ -958,9 +954,9 @@ function splitIntoTokensWithAnsi(text: string): string[] {
 		if (end === -1) end = text.length;
 
 		const chunk = text.slice(i, end);
-		// Printable ASCII characters are single graphemes, so skip the segmenter for them.
 		const ascii = isPrintableAscii(chunk);
-		for (const segment of ascii ? chunk : graphemeSegments(chunk)) {
+		// Non-ASCII prose can still contain long runs of standalone graphemes.
+		for (const segment of ascii ? chunk : graphemesOf(chunk)) {
 			const segmentIsSpace = segment === " ";
 			if (!ascii && !segmentIsSpace && cjkBreakRegex.test(segment)) {
 				flushCurrent();

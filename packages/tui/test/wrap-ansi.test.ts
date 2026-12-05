@@ -3,6 +3,15 @@ import { describe, it } from "node:test";
 import { visibleWidth, wrapTextWithAnsi } from "../src/utils.ts";
 
 describe("wrapTextWithAnsi", () => {
+	it("preserves combining marks, CJK breaks, and joined emoji in mixed styled prose", () => {
+		assert.deepStrictEqual(wrapTextWithAnsi("café café 漢字 👩‍💻 é é", 7), ["café", "café 漢", "字 👩‍💻 é", "é"]);
+		assert.deepStrictEqual(wrapTextWithAnsi("ab \x1b[4m漢字 👩‍💻 é\x1b[24m xyz", 6), [
+			"ab \x1b[4m漢\x1b[24m",
+			"\x1b[4m字 👩‍💻\x1b[24m",
+			"\x1b[4mé\x1b[24m xyz",
+		]);
+	});
+
 	describe("underline styling", () => {
 		it("should not apply underline style before the styled text", () => {
 			const underlineOn = "\x1b[4m";
