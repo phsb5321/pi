@@ -48,6 +48,8 @@ export { getMcpToolExposure } from "../../core/mcp-servers.ts";
 export interface McpServerEntry {
 	name: string;
 	config: McpServerConfig;
+	/** Opt in to closing a settled connection without ending its owning session. */
+	closeWhenIdle?: boolean;
 	/** Config file that defined the entry, or the path of the extension that registered it. */
 	source: string;
 	/**
@@ -111,6 +113,11 @@ function readConfigFile(path: string, scope: "global" | "project", state: McpCon
 			}
 			continue;
 		}
+		const closeWhenIdle = isRecord(value) ? value.closeWhenIdle : undefined;
+		if (closeWhenIdle !== undefined && typeof closeWhenIdle !== "boolean") {
+			errors.push(`${path}: server "${name}": closeWhenIdle must be a boolean`);
+			continue;
+		}
 		const config = validateMcpServerConfig(name, value);
 		if (typeof config === "string") {
 			errors.push(`${path}: ${config}`);
@@ -126,7 +133,7 @@ function readConfigFile(path: string, scope: "global" | "project", state: McpCon
 			errors.push(`${path}: server "${name}": auth is only allowed in the global mcp.json`);
 			continue;
 		}
-		servers.set(name, { name, config, source: path, scope });
+		servers.set(name, { name, config, closeWhenIdle, source: path, scope });
 	}
 }
 
