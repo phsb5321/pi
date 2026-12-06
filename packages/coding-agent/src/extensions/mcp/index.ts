@@ -306,6 +306,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		const startupWaitMs = options.startupWaitMs ?? DEFAULT_STARTUP_WAIT_MS;
 		/** Working directory of the session, for stdio servers. */
 		let sessionCwd = process.cwd();
+		let isSessionSettled: (() => boolean | undefined) | undefined;
 		let credentials = options.credentials;
 		/** The session's model registry, which resolves `auth.provider` tokens. */
 		let modelRegistry: ModelRegistry | undefined;
@@ -586,6 +587,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 				entry: server.entry,
 				lifecycleOwner: session.signal,
 				retainIdleConnections: options.retainIdleConnections,
+				isSessionSettled,
 				cwd: sessionCwd,
 				createTransport: options.createTransport ?? runtime.createDefaultTransport,
 				credentials: getCredentials(runtime),
@@ -1167,6 +1169,15 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			modelRegistry = ctx.modelRegistry;
 			session = new AbortController();
 			const { signal } = session;
+			isSessionSettled = () => {
+				if (signal.aborted) return undefined;
+				try {
+					return ctx.isIdle() && !ctx.hasPendingMessages();
+				} catch {
+					// A disposed extension context can throw before this timer is cleared. Hold instead.
+					return undefined;
+				}
+			};
 			configuredEntries = loaded.servers;
 			const registered = registeredServers();
 			overridden = registered.overridden;

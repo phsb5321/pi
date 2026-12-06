@@ -184,16 +184,19 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 	/** Requests in flight; a connection with any is never idle. */
 	private inflight = 0;
 	private idleTimer: NodeJS.Timeout | undefined;
-	/** Set while the idle timeout closes the client, so the close is not reported as a dropped connection. */
-	private closingIdle = false;
+	/** A later call waits for the old child to stop before starting another one. */
+	private closingIdle: Promise<void> | undefined;
+	private readonly isSessionSettled: (() => boolean | undefined) | undefined;
 	private readonly idleMs: number | undefined;
 
 	constructor(options: {
 		entry: McpServerEntry;
 		/** Explicit session ownership, independent of idle connection policy. */
 		lifecycleOwner?: object;
-		/** Fleet operation: retain idle transports rather than stopping existing helpers. */
+		/** Fleet default for servers without an explicit per-server option. */
 		retainIdleConnections?: boolean;
+		/** The owner is settled. Undefined means its state is unavailable. */
+		isSessionSettled?: () => boolean | undefined;
 		cwd: string;
 		createTransport: McpTransportFactory;
 		credentials: McpOAuthCredentialStore;
@@ -215,8 +218,9 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		this.onTools = options.onTools;
 		this.onChange = options.onChange;
 		this.log = options.log;
-		// Preserve standalone policy; no automatic transport teardown for owned fleet sessions.
-		const idleSeconds = options.retainIdleConnections ? undefined : getMcpIdleTimeoutSeconds(this.entry.config);
+		this.isSessionSettled = options.isSessionSettled;
+		const closeWhenIdle = this.entry.closeWhenIdle ?? !options.retainIdleConnections;
+		const idleSeconds = closeWhenIdle ? getMcpIdleTimeoutSeconds(this.entry.config) : undefined;
 		this.idleMs = idleSeconds === undefined ? undefined : idleSeconds * 1000;
 		const url = this.oauthUrl;
 		const provider = "url" in this.entry.config ? this.entry.config.auth?.provider : undefined;
@@ -300,19 +304,30 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 	private async closeIfIdle(): Promise<void> {
 		const client = this.client;
 		if (!client || this.closed || this.opening) return;
-		if (this.inflight > 0) {
+		const optedIn = this.entry.closeWhenIdle === true;
+		if (optedIn && (!this.ownershipKnown || this.uncertainEffects || this.memoryRelease)) return;
+		const settled = optedIn ? this.isSessionSettled?.() : true;
+		if (settled === undefined) return;
+		if (!settled || this.inflight > 0 || this.pendingClosures.size > 0 || (optedIn && this.memoryOwners.size !== 1)) {
 			this.touchIdle();
 			return;
 		}
-		this.closingIdle = true;
+		const closing = this.closeClientOnce(client);
+		this.closingIdle = closing;
 		this.client = undefined;
 		this.state = "idle";
 		this.error = undefined;
 		this.changed();
 		try {
-			await this.closeClientOnce(client).catch(() => undefined);
-		} finally {
-			this.closingIdle = false;
+			await closing;
+			this.closingIdle = undefined;
+		} catch (error) {
+			// Keep the rejected latch: starting another helper could duplicate the old one.
+			if (!this.closed) {
+				this.state = "failed";
+				this.error = `Idle close failed: ${errorMessage(error)}`;
+				this.changed();
+			}
 		}
 	}
 
@@ -394,7 +409,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		if (this.client?.connectionState === "connected") return Promise.resolve(this.client);
 		// Publish before the first synchronous change callback can reenter discovery.
 		this.opening ??= Promise.resolve()
-			.then(() => this.open())
+			.then(() => (this.closingIdle ? this.closingIdle.then(() => this.open()) : this.open()))
 			.finally(() => {
 				this.opening = undefined;
 			});
