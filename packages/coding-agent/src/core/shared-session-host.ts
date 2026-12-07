@@ -39,11 +39,26 @@ export interface SharedClientContext {
 	readonly spawnHook: BashSpawnHook;
 }
 
+/** Resident AgentSession or its lazy stand-in; disposal may await resource release. */
+export type SharedHostedSession = Omit<AgentSession, "dispose"> & {
+	dispose(): void | Promise<void>;
+	/**
+	 * True while the session appends entries only through an attachment's `prompt` (an idle-evicted stand-in).
+	 * The host then reads no entry at attach unless a cursor is given: the end of the replay window is read
+	 * when `missed` is first read or the first prompt starts, and the tail comes from `getEntryTail`.
+	 */
+	readonly appendsOnlyOnPrompt?: boolean;
+	/** Id of the latest entry without reading the transcript, for a session with `appendsOnlyOnPrompt`. */
+	readonly getEntryTail?: () => string | undefined;
+	/** Number of entries without reading the transcript, for a session with `appendsOnlyOnPrompt`. */
+	readonly getEntryCount?: () => number;
+};
+
 export interface SharedClientRegistration extends SharedClientCredentials {
 	readonly cwd: string;
 	readonly env: Readonly<Record<string, string | undefined>>;
 	/** Create the client's session. Its SessionManager must use `context.cwd`. */
-	open(context: SharedClientContext): Promise<AgentSession>;
+	open(context: SharedClientContext): Promise<SharedHostedSession>;
 }
 
 export interface SharedAttachOptions {
@@ -80,7 +95,7 @@ interface AttachmentState {
 interface HostedClient {
 	readonly secretDigest: Buffer;
 	readonly context: SharedClientContext;
-	readonly session: AgentSession;
+	readonly session: SharedHostedSession;
 	readonly unsubscribe: () => void;
 	current?: AttachmentState;
 }
@@ -108,12 +123,18 @@ function copy<T>(value: T): T {
 	}
 }
 
+/** Id of the latest entry. A deferred session answers it without reading its transcript (PORT-HARDEN F6). */
+function tailOf(session: SharedHostedSession): string | undefined {
+	return session.appendsOnlyOnPrompt ? session.getEntryTail?.() : session.sessionManager.getEntries().at(-1)?.id;
+}
+
 export class SharedSessionHost {
 	private readonly options: SharedSessionHostOptions;
 	private readonly clients = new Map<string, HostedClient>();
 	private readonly registering = new Set<string>();
 	private readonly pending = new Set<Promise<unknown>>();
 	private closed = false;
+	private closing: Promise<void> | undefined;
 
 	constructor(options: SharedSessionHostOptions = {}) {
 		this.options = options;
@@ -162,7 +183,7 @@ export class SharedSessionHost {
 					? `Shared client ${clientId} session cwd mismatch`
 					: undefined;
 		if (refusal) {
-			session.dispose();
+			await session.dispose();
 			throw new Error(refusal);
 		}
 		const hosted: HostedClient = {
@@ -204,27 +225,39 @@ export class SharedSessionHost {
 		if (!hosted || !matches) throw new Error("Shared client identity refused");
 		if (hosted.current) throw new Error(`Shared client ${credentials.clientId} is already attached`);
 		const { session, context } = hosted;
-		const entries = session.sessionManager.getEntries();
+		// PORT-HARDEN F6: a session that appends only through an attachment's prompt (an evicted stand-in) is
+		// read by nobody at attach unless a cursor is given. After a restart, 50 panes attaching at once
+		// parsed 50 transcripts for a replay that the thin presentation never reads.
 		let start = 0;
+		let end: number | undefined;
 		if (options.after !== undefined) {
+			const entries = session.sessionManager.getEntries();
 			const index = entries.findIndex((entry) => entry.id === options.after);
 			if (index < 0) throw new Error(`Shared client ${credentials.clientId} sent an unknown cursor`);
 			start = index + 1;
+			end = entries.length;
+		} else if (session.appendsOnlyOnPrompt !== true) {
+			// A session that appends on its own (live, mid-turn) fixes its boundary now.
+			end = session.sessionManager.getEntries().length;
 		}
 		// Replay boundary and live delivery start in the same synchronous step: no event falls between them.
 		// Entries are append-only, so [start, end) is read on demand and not retained by the attachment.
-		const end = entries.length;
+		// A deferred session gets its boundary when replay or the first prompt needs it: nothing else appends.
+		const boundary = () => {
+			if (end === undefined) end = session.getEntryCount?.() ?? session.sessionManager.getEntries().length;
+			return end;
+		};
 		const state: AttachmentState = { listeners: new Set(), buffer: [], overflowed: false };
 		hosted.current = state;
 		const attached = () => hosted.current === state;
-		const tail = () => session.sessionManager.getEntries().at(-1)?.id;
+		const tail = () => tailOf(session);
 		return {
 			clientId: context.clientId,
 			sessionId: session.sessionId,
 			cwd: context.cwd,
 			env: context.env,
 			get missed() {
-				return copy(session.sessionManager.getEntries().slice(start, end));
+				return copy(session.sessionManager.getEntries().slice(start, boundary()));
 			},
 			subscribe(listener) {
 				if (!attached()) throw new Error("Shared client is detached");
@@ -236,8 +269,10 @@ export class SharedSessionHost {
 				return () => state.listeners.delete(listener);
 			},
 			messages: () => copy(session.messages),
-			async prompt(text) {
-				if (!attached()) throw new Error("Shared client is detached");
+			prompt: async (text) => {
+				// The replay window closes before input can append to it.
+				boundary();
+				if (this.closed || !attached()) throw new Error("Shared client is detached");
 				await session.prompt(text);
 			},
 			cursor: () => (attached() ? tail() : state.cursor),
@@ -254,18 +289,31 @@ export class SharedSessionHost {
 		};
 	}
 
-	async close(): Promise<void> {
+	close(): Promise<void> {
+		if (this.closing) return this.closing;
 		this.closed = true;
+		this.closing = this.closeNow();
+		return this.closing;
+	}
+
+	private async closeNow(): Promise<void> {
 		await Promise.allSettled(this.pending);
-		for (const hosted of this.clients.values()) {
-			if (hosted.current) {
-				hosted.current.cursor = hosted.session.sessionManager.getEntries().at(-1)?.id;
-				hosted.current = undefined;
+		const failures: unknown[] = [];
+		for (const [clientId, hosted] of this.clients) {
+			try {
+				if (hosted.current) {
+					hosted.current.cursor = tailOf(hosted.session);
+					hosted.current = undefined;
+				}
+				hosted.unsubscribe();
+				await hosted.session.waitForIdle();
+				await hosted.session.dispose();
+				this.clients.delete(clientId);
+			} catch (error) {
+				// Unknown release is not success. Still drain the other clients.
+				failures.push(error);
 			}
-			hosted.unsubscribe();
-			await hosted.session.waitForIdle();
-			hosted.session.dispose();
 		}
-		this.clients.clear();
+		if (failures.length > 0) throw new AggregateError(failures, "Shared host release could not be confirmed");
 	}
 }

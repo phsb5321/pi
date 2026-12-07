@@ -125,6 +125,8 @@ const CHAT_LIMIT = 20;
 
 export interface SharedPresentation {
 	stop(): void;
+	/** Repaint the whole screen, for a transport that dropped frames while its relay was not reading. */
+	redraw(): void;
 }
 
 /** Draw `attachment` on `terminal` until `stop()`. Requires an initialized theme (`initTheme`). */
@@ -189,6 +191,10 @@ export function presentSharedSession(attachment: SharedAttachment, terminal: Ter
 		stop() {
 			unsubscribe();
 			ui.stop();
+		},
+		redraw() {
+			// A forced render resets the diff against the last frame, which the relay did not receive.
+			ui.requestRender(true);
 		},
 	};
 }

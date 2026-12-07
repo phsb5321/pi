@@ -19,16 +19,24 @@
  * last entry and that entry is the last line of its file (Pi writes nothing to disk before the
  * first assistant message).
  *
+ * Cold reads (PORT-HARDEN F6): a cold stand-in answers the leaf id and the entry count from its eviction
+ * record while the file is unchanged, and otherwise from the file's index (`session-index.ts`: a sidecar
+ * beside the transcript, never a full parse per attach). Entries are parsed only when a replay asks for them.
+ *
+ * Reload custody (PORT-HARDEN F7): the file's size and mtime are recorded at eviction. A reload of a file
+ * that changed since then is refused: another process may hold it, and loading it would be a second writer.
+ *
  * ponytail: the stand-in implements only the AgentSession members SharedSessionHost uses
  * (sessionId, sessionManager.getSessionId/getCwd/getEntries, subscribe, prompt, waitForIdle,
  * dispose), and is cast to AgentSession. A structural `SharedHostedSession` type for
  * `register.open` in shared-session-host.ts removes the cast; that change is requested from the
  * host owner. Entry reads of a cold session load the file transiently.
  */
-import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
 import type { AgentSession, AgentSessionEvent, AgentSessionEventListener } from "./agent-session.ts";
-import { loadEntriesFromFile, type SessionEntry, type SessionHeader } from "./session-manager.ts";
-import type { SharedClientContext } from "./shared-session-host.ts";
+import { SessionIndex } from "./session-index.ts";
+import type { SessionEntry, SessionHeader } from "./session-manager.ts";
+import type { SharedClientContext, SharedHostedSession } from "./shared-session-host.ts";
 
 export interface SessionLruLoad {
 	/** A session whose SessionManager was opened on the given file. */
@@ -98,6 +106,21 @@ function lastFileEntryId(file: string): string | undefined {
 	}
 }
 
+/** Size and modification time: what tells one version of a file from another between two looks. */
+interface FileState {
+	readonly size: number;
+	readonly mtimeMs: number;
+}
+
+function fileState(file: string): FileState {
+	const stat = statSync(file);
+	return { size: stat.size, mtimeMs: stat.mtimeMs };
+}
+
+function sameFile(a: FileState, b: FileState): boolean {
+	return a.size === b.size && a.mtimeMs === b.mtimeMs;
+}
+
 function lastAssistantText(session: AgentSession, chars: number): string {
 	const message = session.messages.findLast((m) => m.role === "assistant");
 	if (!message || !("content" in message) || !Array.isArray(message.content)) return "";
@@ -122,8 +145,14 @@ class LruSession {
 	private readonly listeners = new Set<AgentSessionEventListener>();
 	private live: Live | undefined;
 	private loading: Promise<Live> | undefined;
+	private readonly prompts = new Set<Promise<void>>();
+	private disposal: Promise<void> | undefined;
+	private eviction: Promise<void> | undefined;
 	private busy = 0;
 	private closed = false;
+	private index: SessionIndex | undefined;
+	private indexKey = "";
+	private evictedFile: FileState | undefined;
 	leafId: string | undefined;
 	entryCount: number | undefined;
 	lastScreen = "";
@@ -141,10 +170,7 @@ class LruSession {
 		this.sessionManager = {
 			getSessionId: () => this.sessionId,
 			getCwd: () => this.cwd,
-			getEntries: () =>
-				this.live
-					? this.live.session.sessionManager.getEntries()
-					: (loadEntriesFromFile(this.sessionFile).filter((entry) => entry.type !== "session") as SessionEntry[]),
+			getEntries: () => (this.live ? this.live.session.sessionManager.getEntries() : this.coldEntries()),
 		};
 	}
 
@@ -152,39 +178,107 @@ class LruSession {
 		return this.live !== undefined;
 	}
 
+	/** PORT-HARDEN F6: while cold, entries change only through an attachment's prompt; the host reads none at attach. */
+	get appendsOnlyOnPrompt(): boolean {
+		return this.live === undefined;
+	}
+
+	/** Id of the latest entry: the live entries, else the eviction record or the file's index. */
+	getEntryTail(): string | undefined {
+		return this.live ? this.live.session.sessionManager.getEntries().at(-1)?.id : (this.coldLeafId() ?? undefined);
+	}
+
+	getEntryCount(): number {
+		return this.live ? this.live.session.sessionManager.getEntries().length : this.coldEntryCount();
+	}
+
+	/** True when the file changed since the last eviction: another process may hold it (F7). */
+	private fileChangedSinceEviction(): boolean {
+		const evicted = this.evictedFile;
+		return evicted !== undefined && !sameFile(evicted, fileState(this.sessionFile));
+	}
+
+	/** The file's index, opened again when the file changed since the last open. */
+	private coldIndex(): SessionIndex {
+		const state = fileState(this.sessionFile);
+		const key = `${state.size}:${state.mtimeMs}`;
+		if (!this.index || this.indexKey !== key) {
+			this.index?.close();
+			this.index = SessionIndex.open(this.sessionFile);
+			this.indexKey = key;
+		}
+		return this.index;
+	}
+
+	/** The record of an unchanged file answers without opening it; else one sidecar read replaces a full parse. */
+	private coldLeafId(): string | null {
+		if (this.leafId === undefined || this.fileChangedSinceEviction()) return this.coldIndex().leafId;
+		return this.leafId;
+	}
+
+	private coldEntryCount(): number {
+		if (this.entryCount === undefined || this.fileChangedSinceEviction()) return this.coldIndex().size;
+		return this.entryCount;
+	}
+
+	private coldEntries(): SessionEntry[] {
+		const index = this.coldIndex();
+		return index.isSession ? index.readAll() : [];
+	}
+
 	subscribe(listener: AgentSessionEventListener): () => void {
 		this.listeners.add(listener);
 		return () => this.listeners.delete(listener);
 	}
 
-	async prompt(text: string): Promise<void> {
+	prompt(text: string): Promise<void> {
 		this.busy++;
-		try {
-			const live = await this.ensureLive();
-			await live.session.prompt(text);
-		} finally {
-			this.busy--;
-			this.lastUsed = Date.now();
-		}
+		const running = this.ensureLive()
+			.then(async (live) => {
+				if (this.closed) throw new Error(`Session ${this.sessionId} is closed`);
+				await live.session.prompt(text);
+			})
+			.finally(() => {
+				this.prompts.delete(running);
+				this.busy--;
+				this.lastUsed = Date.now();
+			});
+		this.prompts.add(running);
+		return running;
 	}
 
 	async waitForIdle(): Promise<void> {
+		// A cold prompt is already admitted even before a live AgentSession exists.
+		await Promise.allSettled([...this.prompts, this.loading]);
+		await this.eviction;
 		await this.live?.session.waitForIdle();
 	}
 
-	dispose(): void {
+	dispose(): Promise<void> {
+		if (this.disposal) return this.disposal;
 		this.closed = true;
+		this.disposal = this.disposeNow();
+		return this.disposal;
+	}
+
+	private async disposeNow(): Promise<void> {
+		await this.waitForIdle();
+		this.index?.close();
+		this.index = undefined;
 		const live = this.live;
 		this.live = undefined;
-		this.pool.forget(this);
 		if (live) {
 			live.unsubscribe();
 			live.session.dispose();
-			void live.release?.();
+			await live.release?.();
 		}
+		// Do not release the local reservation before resource cleanup succeeds.
+		this.pool.forget(this);
 	}
 
 	async ensureLive(): Promise<Live> {
+		if (this.closed) throw new Error(`Session ${this.sessionId} is closed`);
+		if (this.eviction) await this.eviction;
 		if (this.closed) throw new Error(`Session ${this.sessionId} is closed`);
 		this.lastUsed = Date.now();
 		this.pool.touched(this);
@@ -196,7 +290,19 @@ class LruSession {
 	}
 
 	private async loadLive(): Promise<Live> {
+		// PORT-HARDEN F7: custody was checked once, at registration. After an eviction another process may
+		// have taken the file (the stub path resumes `--session <file>` through the old launcher), and loading
+		// it would be a second writer: a file that changed since the eviction is refused, not loaded.
+		if (this.fileChangedSinceEviction())
+			throw new Error(
+				`Session ${this.sessionId} changed on disk since it was evicted; ${this.sessionFile} may have another writer`,
+			);
 		const { session, release } = await this.pool.options.load(this.sessionFile, this.context);
+		if (this.closed) {
+			// Disposal owns this late resource and is waiting for loading to settle.
+			this.live = { session, release, unsubscribe: () => {} };
+			throw new Error(`Session ${this.sessionId} is closed`);
+		}
 		if (session.sessionManager.getSessionId() !== this.sessionId) {
 			session.dispose();
 			await release?.();
@@ -205,15 +311,19 @@ class LruSession {
 		const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
 			for (const listener of this.listeners) listener(event);
 		});
-		this.live = { session, release, unsubscribe };
+		const live = { session, release, unsubscribe };
+		this.live = live;
+		this.index?.close();
+		this.index = undefined;
 		await this.pool.enforceBound(this);
-		return this.live;
+		if (this.closed) throw new Error(`Session ${this.sessionId} is closed`);
+		return live;
 	}
 
 	/** Dispose the live session if nothing can be lost. Returns whether it was evicted. */
 	async evict(): Promise<boolean> {
 		const live = this.live;
-		if (!live || this.busy > 0 || this.loading || !live.session.isIdle) return false;
+		if (!live || this.closed || this.eviction || this.busy > 0 || this.loading || !live.session.isIdle) return false;
 		const manager = live.session.sessionManager;
 		const entries = manager.getEntries();
 		const last = entries.at(-1)?.id;
@@ -221,10 +331,18 @@ class LruSession {
 		this.leafId = last;
 		this.entryCount = entries.length;
 		this.lastScreen = lastAssistantText(live.session, this.pool.screenChars);
+		this.evictedFile = fileState(this.sessionFile);
 		this.live = undefined;
-		live.unsubscribe();
-		live.session.dispose();
-		await live.release?.();
+		// Keep the reservation through teardown, even if a load or close races it.
+		// A rejected release stays latched: the old resource is not known stopped.
+		const eviction = Promise.resolve().then(async () => {
+			live.unsubscribe();
+			live.session.dispose();
+			await live.release?.();
+		});
+		this.eviction = eviction;
+		await eviction;
+		this.eviction = undefined;
 		return true;
 	}
 }
@@ -241,12 +359,12 @@ export class SessionLru {
 	}
 
 	/** The `open` callback for `SharedSessionHost.register`: a cold session on `sessionFile`. */
-	open(sessionFile: string): (context: SharedClientContext) => Promise<AgentSession> {
+	open(sessionFile: string): (context: SharedClientContext) => Promise<SharedHostedSession> {
 		return async (context) => {
 			const session = new LruSession(this, sessionFile, context);
 			if (this.sessions.has(session.sessionId)) throw new Error(`Session ${session.sessionId} is already open`);
 			this.sessions.set(session.sessionId, session);
-			return session as unknown as AgentSession;
+			return session as unknown as SharedHostedSession;
 		};
 	}
 
