@@ -141,6 +141,7 @@ describe("PR59 independent isolation checks with the faux provider", () => {
 		const { host, a, b, envs } = await setup();
 		envs.get("a")!.PI_TEST_CLIENT = "changed-after-register";
 		envs.get("b")!.PI_TEST_CLIENT = "changed-after-register";
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion, not a template literal
 		const command = 'printf "%s|%s" "$PI_TEST_CLIENT" "${PI_TEST_HOST_ONLY-unset}"';
 		for (const harness of [a, b]) {
 			harness.setResponses([
