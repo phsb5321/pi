@@ -282,25 +282,33 @@ export class TranscriptDocument extends Container {
 		}
 		const leaves = this.leaves();
 
-		// Pass 1: heights. A row measured for the first time is built, rendered and released at once,
-		// so loading a long transcript never holds more than one history component.
+		// Pass 1: heights, and the lines of every live row. A live row (a pinned tool that is
+		// still running) can change without the row being told, so it is rendered here and these
+		// lines are the ones painted below: one geometry for paint, scroll and mouse dispatch.
 		const heights = new Int32Array(leaves.length);
-		const lines = new Array<readonly string[] | undefined>(leaves.length);
+		const rowLines = new Array<readonly string[] | undefined>(leaves.length);
 		let totalHeight = 0;
 		let measured = 0;
 		for (let index = 0; index < leaves.length; index++) {
 			const leaf = leaves[index]!;
 			if (leaf instanceof LazyHistoryRow) {
-				let height = leaf.measuredHeight(width);
-				if (height === undefined) {
-					height = leaf.render(width).length;
-					leaf.release();
-					measured++;
+				if (leaf.live !== undefined) {
+					const part = leaf.render(width);
+					rowLines[index] = part;
+					heights[index] = part.length;
+				} else {
+					// A released row renders from its source, so its measured height still holds.
+					let height = leaf.measuredHeight(width);
+					if (height === undefined) {
+						height = leaf.render(width).length;
+						leaf.release();
+						measured++;
+					}
+					heights[index] = height;
 				}
-				heights[index] = height;
 			} else {
 				const real = leaf.render(width);
-				lines[index] = real;
+				rowLines[index] = real;
 				heights[index] = real.length;
 			}
 			totalHeight += heights[index]!;
@@ -315,16 +323,25 @@ export class TranscriptDocument extends Container {
 		let y = 0;
 		for (let index = 0; index < leaves.length; index++) {
 			const leaf = leaves[index]!;
-			const rowHeight = heights[index]!;
+			let rowHeight = heights[index]!;
 			const visible = y < end && y + rowHeight > start;
-			let part = lines[index];
+			let part = rowLines[index];
 			if (leaf instanceof LazyHistoryRow) {
-				// A live component answers from its own caches; a released one is rebuilt.
-				if (visible) part = leaf.render(width);
-				else {
-					part ??= leaf.stub();
+				if (visible) {
+					// A row that was released is built now; a live one was rendered in pass 1.
+					part ??= leaf.render(width);
+				} else {
+					part = leaf.stub();
 					leaf.release();
 				}
+			}
+			// A row that renders taller than it was measured shifts every row below it. Keep the
+			// measured geometry in step with the painted lines so the hit test stays exact.
+			const emitted = part?.length ?? 0;
+			if (emitted !== rowHeight) {
+				heights[index] = emitted;
+				totalHeight += emitted - rowHeight;
+				rowHeight = emitted;
 			}
 			for (const line of part ?? []) out.push(line);
 			y += rowHeight;
