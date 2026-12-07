@@ -6,6 +6,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { APP_NAME } from "../../../src/config.ts";
 import type { SessionManager } from "../../../src/core/session-manager.ts";
 import { InteractiveMode } from "../../../src/modes/interactive/interactive-mode.ts";
+import { errnoError, type HandlerContext, type InteractiveModePrivates } from "./signal-handler-context.ts";
 
 // Regression for https://github.com/earendil-works/pi/issues/5080
 //
@@ -202,28 +203,6 @@ describe("InteractiveMode.shutdown ordering (#5080)", () => {
 // exit with 129. The error is recorded as a lost terminal, not a crash, so the
 // next start says why pi disappeared without asking for /bug.
 
-type HandlerContext = {
-	isShuttingDown: boolean;
-	terminalLost: boolean;
-	signalCleanupHandlers: Array<() => void>;
-	runtimeHost: { dispose: () => Promise<void> };
-	shutdown: () => Promise<void>;
-	unregisterSignalHandlers: () => void;
-	handleTerminalLost: (error: Error) => void;
-	uncaughtCrash: (error: Error) => never;
-	recordCrash: (kind: string, error: unknown) => boolean;
-	getCrashExtensionHint: () => string | undefined;
-	crashReportInstructions: () => string;
-	ui: { stop: () => void };
-};
-
-type InteractiveModePrivates = {
-	registerSignalHandlers(this: HandlerContext): void;
-	unregisterSignalHandlers(this: HandlerContext): void;
-	handleTerminalLost(this: HandlerContext, error: Error): void;
-	uncaughtCrash(this: HandlerContext, error: Error): never;
-};
-
 const proto = InteractiveMode.prototype as unknown as InteractiveModePrivates;
 
 function createHandlerContext(dispose: () => Promise<void>): HandlerContext {
@@ -242,10 +221,6 @@ function createHandlerContext(dispose: () => Promise<void>): HandlerContext {
 		ui: { stop: vi.fn() },
 	};
 	return context;
-}
-
-function errnoError(message: string, code: string): NodeJS.ErrnoException {
-	return Object.assign(new Error(message), { code });
 }
 
 describe("lost terminal", () => {
