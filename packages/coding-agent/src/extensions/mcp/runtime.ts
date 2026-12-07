@@ -173,6 +173,8 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 	private memoryRelease?: Promise<{ disposition: string; reason: string }>;
 	private terminalClose?: Promise<boolean>;
 	private readonly clientClosures = new WeakMap<McpClient, Promise<void>>();
+	/** The transport of each client, so a refused close can be retried on the transport itself (F12). */
+	private readonly clientTransports = new WeakMap<McpClient, McpTransport>();
 	private readonly pendingClosures = new Set<Promise<void>>();
 	/** Aborted by `close()`; cancels a connect in progress, including the wait between retries. */
 	private readonly shutdown = new AbortController();
@@ -189,6 +191,21 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 	private idleTimer: NodeJS.Timeout | undefined;
 	/** A later call waits for the old child to stop before starting another one. */
 	private closingIdle: Promise<void> | undefined;
+	/**
+	 * A refused idle close (F12): the old helper may still be running, so the server stays off until a
+	 * reconnect proves the transport is gone. `ownershipKnown` and `uncertainEffects` are the values from
+	 * before the refused close, restored once the close is proven.
+	 */
+	private idleCloseLatch:
+		| {
+				client: McpClient;
+				transport: McpTransport | undefined;
+				error: string;
+				doubt: { ownershipKnown: boolean; uncertainEffects: boolean };
+		  }
+		| undefined;
+	/** What a refused close doubted, recorded where the doubt is created (F12). */
+	private refusedCloseDoubt: { ownershipKnown: boolean; uncertainEffects: boolean } | undefined;
 	private readonly isSessionSettled: (() => boolean | undefined) | undefined;
 	private readonly idleMs: number | undefined;
 
@@ -351,13 +368,36 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 			await closing;
 			this.closingIdle = undefined;
 		} catch (error) {
-			// Keep the rejected latch: starting another helper could duplicate the old one.
+			// The old helper may still be running: keep the server off (F12). A reconnect retries the
+			// close and releases the latch only when the transport is really gone.
 			if (!this.closed) {
+				this.idleCloseLatch = {
+					client,
+					transport: this.clientTransports.get(client),
+					error: `Idle close failed: ${errorMessage(error)}`,
+					doubt: this.refusedCloseDoubt ?? { ownershipKnown: false, uncertainEffects: true },
+				};
 				this.state = "failed";
-				this.error = `Idle close failed: ${errorMessage(error)}`;
+				this.error = this.idleCloseLatch.error;
 				this.changed();
 			}
 		}
+	}
+
+	/**
+	 * Release the latch of a refused idle close (F12). The client's own close drops its transport, so the
+	 * retry closes the transport directly; only a proven close releases the latch and the doubts it caused.
+	 */
+	private async releaseIdleCloseLatch(): Promise<void> {
+		const latch = this.idleCloseLatch;
+		if (!latch) return;
+		if (!latch.transport) throw new Error("Idle close latch cannot be released: the transport is unknown");
+		await latch.transport.close();
+		this.idleCloseLatch = undefined;
+		this.closingIdle = undefined;
+		// The old transport is gone: the ownership and effect doubts its refused close caused are resolved.
+		this.ownershipKnown = latch.doubt.ownershipKnown;
+		this.uncertainEffects = latch.doubt.uncertainEffects;
 	}
 
 	/** Raw client compatibility cannot prove exclusive lifecycle ownership. */
@@ -435,6 +475,8 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 	private acquireClient(): Promise<McpClient> {
 		if (this.closed || this.memoryRelease)
 			return Promise.reject(new Error(`MCP server "${this.entry.name}" is shut down`));
+		// A refused idle close keeps the server off (F12): the old helper may still be running.
+		if (this.idleCloseLatch) return Promise.reject(new Error(this.idleCloseLatch.error));
 		if (this.client?.connectionState === "connected") return Promise.resolve(this.client);
 		// Publish before the first synchronous change callback can reenter discovery.
 		this.opening ??= Promise.resolve()
@@ -520,6 +562,8 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		const end = this.beginOperation();
 		try {
 			await this.opening?.catch(() => undefined);
+			// A refused idle close is retried here; only a proven close releases the latch (F12).
+			await this.releaseIdleCloseLatch();
 			if (this.client) await this.dropClient(this.client);
 			await this.acquireClient();
 		} finally {
@@ -572,6 +616,11 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 			closing = Promise.resolve()
 				.then(() => client.close())
 				.catch((error) => {
+					// The transport may still be running: keep what was known before this doubt (F12).
+					this.refusedCloseDoubt = {
+						ownershipKnown: this.ownershipKnown,
+						uncertainEffects: this.uncertainEffects,
+					};
 					this.ownershipKnown = false;
 					this.uncertainEffects = true;
 					throw error;
@@ -633,6 +682,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 			if (this.closed) throw new Error("shut down while connecting");
 			if (client.connectionState !== "connected") throw new Error("connection closed during setup");
 			this.client = client;
+			this.clientTransports.set(client, transport);
 			this.tools = tools;
 			this.hasResources = client.serverCapabilities?.resources !== undefined;
 			this.instructions = client.instructions?.trim() || undefined;
@@ -700,6 +750,8 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 			const outcomes = await Promise.allSettled([
 				...this.pendingClosures,
 				client ? this.closeClientOnce(client) : undefined,
+				// The refused transport of a latched idle close is closed again here (F12).
+				this.idleCloseLatch?.transport?.close(),
 				opening?.catch(() => undefined),
 			]);
 			await this.authProvider?.settled();
