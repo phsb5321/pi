@@ -1,5 +1,3 @@
-import { setFlagsFromString } from "node:v8";
-import { runInNewContext } from "node:vm";
 import {
 	type Component,
 	Container,
@@ -13,9 +11,6 @@ import {
 const STUB_ROW = "\u0000";
 /** Rows kept materialized beyond the viewport on each side, on top of one viewport height. */
 const WINDOW_MARGIN_ROWS = 64;
-/** Rows measured in one render that count as a bulk load (resume, rebuild) worth one collection. */
-const BULK_LOAD_ROWS = 256;
-const BULK_LOAD_COLLECT_DELAY_MS = 1500;
 
 /** True when two rendered line arrays hold the same text. */
 function sameLines(a: readonly string[], b: readonly string[]): boolean {
@@ -182,7 +177,6 @@ export class TranscriptDocument extends Container {
 	private rendered: RenderedWindow | undefined;
 	/** Full source lines for search, prompt jumps and copy; weak so an idle seat does not keep them. */
 	private source: WeakRef<SourceLines> | undefined;
-	private collectTimer: NodeJS.Timeout | undefined;
 
 	/** Turn windowing on for the fullscreen renderer; the regular renderer needs every real line. */
 	setWindowing(scrollView: ScrollView | undefined): void {
@@ -288,7 +282,6 @@ export class TranscriptDocument extends Container {
 		const heights = new Int32Array(leaves.length);
 		const rowLines = new Array<readonly string[] | undefined>(leaves.length);
 		let totalHeight = 0;
-		let measured = 0;
 		for (let index = 0; index < leaves.length; index++) {
 			const leaf = leaves[index]!;
 			if (leaf instanceof LazyHistoryRow) {
@@ -302,7 +295,6 @@ export class TranscriptDocument extends Container {
 					if (height === undefined) {
 						height = leaf.render(width).length;
 						leaf.release();
-						measured++;
 					}
 					heights[index] = height;
 				}
@@ -347,25 +339,7 @@ export class TranscriptDocument extends Container {
 			y += rowHeight;
 		}
 		this.rendered = { width, start, end, totalHeight, leaves, heights };
-		if (measured >= BULK_LOAD_ROWS) this.scheduleCollection();
 		return out;
-	}
-
-	/**
-	 * Measuring a long transcript builds and drops every row once. An idle seat allocates nothing
-	 * afterwards, so V8 keeps that garbage committed (about 50 MiB for a 50 MB transcript).
-	 * ponytail: one full collection after a bulk load. `gc` is exposed to a fresh context only, the
-	 * global scope never sees it. `v8.queryObjects` also collects, but its heap walk left about 40 MiB
-	 * of fragmented malloc heap. Upgrade path: an idle-GC policy in the launcher (`--expose-gc`).
-	 */
-	private scheduleCollection(): void {
-		if (this.collectTimer) return;
-		this.collectTimer = setTimeout(() => {
-			this.collectTimer = undefined;
-			setFlagsFromString("--expose-gc");
-			(runInNewContext("gc") as () => void)();
-		}, BULK_LOAD_COLLECT_DELAY_MS);
-		this.collectTimer.unref?.();
 	}
 
 	private viewportRows(view: ScrollView, totalHeight: number): { top: number; height: number } {
