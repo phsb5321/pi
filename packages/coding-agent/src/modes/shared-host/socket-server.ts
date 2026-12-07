@@ -351,16 +351,27 @@ export class SharedSocketServer {
 			const grant = match ? this.revoke(digest(match[1])) : undefined;
 			if (!match || !grant) throw new Error("grant refused");
 			const clientId = grant.credentials.clientId;
+			// A consumed grant gets exactly one terminal notification. A second one would release a claim
+			// that a newer owner has taken since.
+			let notified = false;
+			const notify = (outcome: "attached" | "refused") => {
+				if (notified) return;
+				notified = true;
+				this.options.onAttach?.(clientId, outcome);
+			};
 			let attachment: SharedAttachment;
 			try {
 				attachment = await this.attachWhenFree(grant.credentials);
 			} catch (error) {
-				this.options.onAttach?.(clientId, "refused");
+				notify("refused");
 				throw error;
 			}
-			// The pane went away while its attach was awaited: it holds nothing, so it is released here.
+			// The pane went away while its attach was awaited: it holds nothing, so the host attachment is
+			// released and the grant's owner is told once. Without that the seat claim would never be freed
+			// and every later open would be refused.
 			if (socket.destroyed) {
 				attachment.detach();
+				notify("refused");
 				return;
 			}
 			let remote: RemoteTerminal;
@@ -382,7 +393,7 @@ export class SharedSocketServer {
 				if (this.terminals.get(clientId) === remote) this.terminals.delete(clientId);
 				if (this.outputs.get(clientId) === output) this.outputs.delete(clientId);
 			};
-			this.options.onAttach?.(clientId, "attached");
+			notify("attached");
 		};
 
 		const drainFrames = () => {
