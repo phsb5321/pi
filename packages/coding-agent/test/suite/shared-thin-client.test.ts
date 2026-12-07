@@ -1,141 +1,18 @@
-import { type ChildProcessWithoutNullStreams, execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import xterm from "@xterm/headless";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { SessionManager } from "../../src/core/session-manager.ts";
-import { SharedSessionHost } from "../../src/core/shared-session-host.ts";
-import { initTheme } from "../../src/modes/interactive/theme/theme.ts";
-import { SharedSocketServer } from "../../src/modes/shared-host/socket-server.ts";
-import { createHarness, getMessageText, type Harness } from "./harness.ts";
-
-const here = dirname(fileURLToPath(import.meta.url));
-const RELAY_SOURCE = join(here, "../../relay/pi-relay.c");
-const PTY_PANE = join(here, "fixtures/pty-pane.py");
-
-function chatTexts(harness: Harness): string[] {
-	return harness.session.messages
-		.filter((message) => message.role === "user" || message.role === "assistant")
-		.map(getMessageText);
-}
-
-async function waitUntil(check: () => boolean, what: string, timeoutMs = 15_000): Promise<void> {
-	const deadline = Date.now() + timeoutMs;
-	while (!check()) {
-		if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
-		await new Promise((resolve) => setTimeout(resolve, 25));
-	}
-}
-
-/** A real pty running the relay; its output is parsed by a headless terminal emulator. */
-class Pane {
-	readonly process: ChildProcessWithoutNullStreams;
-	readonly exited: Promise<number>;
-	private readonly screen: InstanceType<typeof xterm.Terminal>;
-
-	constructor(relay: string, socketPath: string, grantFile: string, columns = 80, rows = 24) {
-		this.screen = new xterm.Terminal({ cols: columns, rows, allowProposedApi: true, scrollback: 1000 });
-		this.process = spawn("python3", [PTY_PANE, relay, socketPath, grantFile], {
-			env: { ...process.env, PANE_COLS: String(columns), PANE_ROWS: String(rows) },
-		});
-		this.process.stdout.on("data", (data: Buffer) => this.screen.write(data));
-		this.exited = new Promise((resolve) => this.process.on("exit", (code) => resolve(code ?? -1)));
-	}
-
-	text(): string {
-		const buffer = this.screen.buffer.active;
-		const lines: string[] = [];
-		for (let i = 0; i < buffer.length; i++) lines.push(buffer.getLine(i)?.translateToString(true) ?? "");
-		return lines.join("\n");
-	}
-
-	waitFor(text: string): Promise<void> {
-		return waitUntil(() => this.text().includes(text), `pane text ${JSON.stringify(text)}`);
-	}
-
-	async type(text: string): Promise<void> {
-		this.send({ write: text });
-		await new Promise((resolve) => setTimeout(resolve, 50));
-		this.send({ write: "\r" });
-	}
-
-	resize(columns: number, rows: number): void {
-		this.screen.resize(columns, rows);
-		this.send({ resize: [columns, rows] });
-	}
-
-	kill(): void {
-		this.send({ kill: true });
-	}
-
-	close(): void {
-		if (this.process.exitCode === null) this.process.kill("SIGKILL");
-	}
-
-	private send(command: object): void {
-		this.process.stdin.write(`${JSON.stringify(command)}\n`);
-	}
-}
+import { describe, expect, it } from "vitest";
+import { harnessClient, paneSuite, startPaneHost, waitUntil } from "./fixtures/relay-pane.ts";
+import { getMessageText, type Harness } from "./harness.ts";
 
 describe("shared host thin client: relays in ptys", () => {
-	let relay: string;
-	let buildDir: string;
-	const cleanups: Array<() => void | Promise<void>> = [];
+	const { relay, cleanups } = paneSuite("pi-relay-build-");
 
-	beforeAll(() => {
-		initTheme("dark");
-		buildDir = mkdtempSync(join(tmpdir(), "pi-relay-build-"));
-		relay = join(buildDir, "pi-relay");
-		execFileSync(process.env.CC ?? "cc", ["-O2", "-o", relay, RELAY_SOURCE]);
-	});
-
-	afterAll(() => {
-		rmSync(buildDir, { recursive: true, force: true });
-	});
-
-	afterEach(async () => {
-		while (cleanups.length > 0) await cleanups.pop()?.();
-	});
+	const clients = ["a", "b"].map((clientId) => harnessClient({ clientId }));
 
 	async function setup() {
-		// Short path: Unix socket paths are limited to 108 bytes.
-		const root = mkdtempSync(join(process.env.XDG_RUNTIME_DIR ?? tmpdir(), "pi-thin-"));
-		cleanups.push(() => rmSync(root, { recursive: true, force: true }));
-		const host = new SharedSessionHost();
-		cleanups.push(() => host.close());
-		const harnesses = new Map<string, Harness>();
-		for (const clientId of ["a", "b"]) {
-			const cwd = join(root, `cwd-${clientId}`);
-			mkdirSync(cwd);
-			await host.register({
-				clientId,
-				secret: `secret-${clientId}`,
-				cwd,
-				env: { PATH: process.env.PATH },
-				async open(context) {
-					const harness = await createHarness({
-						cwd: context.cwd,
-						sessionManager: SessionManager.create(context.cwd, join(root, "sessions")),
-					});
-					cleanups.push(() => harness.cleanup());
-					harnesses.set(clientId, harness);
-					return harness.session;
-				},
-			});
-		}
-		const socketPath = join(root, "host.sock");
-		const server = await SharedSocketServer.listen({ host, socketPath, grantDir: join(root, "grants") });
-		cleanups.push(() => server.close());
-		const pane = (grantFile: string, columns?: number, rows?: number) => {
-			const opened = new Pane(relay, socketPath, grantFile, columns, rows);
-			cleanups.push(() => opened.close());
-			return opened;
-		};
-		const grant = (clientId: string) => server.issueGrant({ clientId, secret: `secret-${clientId}` });
-		return { root, server, pane, grant, a: harnesses.get("a")!, b: harnesses.get("b")! };
+		const host = await startPaneHost<Harness>({ relay, clients, cleanups });
+		return { ...host, a: host.values.get("a")!, b: host.values.get("b")! };
 	}
 
 	it("writes grants as 0600 files, consumes them on attach, and refuses wrong or reused grants", async () => {
@@ -256,3 +133,9 @@ describe("shared host thin client: relays in ptys", () => {
 		}
 	});
 });
+
+function chatTexts(harness: Harness): string[] {
+	return harness.session.messages
+		.filter((message) => message.role === "user" || message.role === "assistant")
+		.map(getMessageText);
+}

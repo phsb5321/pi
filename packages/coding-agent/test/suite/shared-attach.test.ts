@@ -3,9 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it } from "vitest";
-import type { AgentSessionEvent } from "../../src/core/agent-session.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
-import { SharedSessionHost } from "../../src/core/shared-session-host.ts";
+import { type SharedAttachmentEvent, SharedSessionHost } from "../../src/core/shared-session-host.ts";
 import { createBashTool } from "../../src/core/tools/bash.ts";
 import { createHarness, getMessageText, getToolResult, type Harness } from "./harness.ts";
 
@@ -87,8 +86,8 @@ describe("shared session host: two clients on one host", () => {
 		const { host, a, b } = await setup();
 		const attachA = host.attach({ clientId: "a", secret: "secret-a" });
 		const attachB = host.attach({ clientId: "b", secret: "secret-b" });
-		const eventsA: AgentSessionEvent[] = [];
-		const eventsB: AgentSessionEvent[] = [];
+		const eventsA: SharedAttachmentEvent[] = [];
+		const eventsB: SharedAttachmentEvent[] = [];
 		attachA.subscribe((event) => eventsA.push(event));
 		attachB.subscribe((event) => eventsB.push(event));
 
@@ -123,7 +122,7 @@ describe("shared session host: two clients on one host", () => {
 				return fauxAssistantMessage("two");
 			},
 		]);
-		const firstEvents: AgentSessionEvent[] = [];
+		const firstEvents: SharedAttachmentEvent[] = [];
 		first.subscribe((event) => firstEvents.push(event));
 		const running = first.prompt("turn two");
 		await reachedProvider;
@@ -191,7 +190,7 @@ describe("shared session host: two clients on one host", () => {
 		const next = host.attach({ clientId: "a", secret: "secret-a" }, { after: first.detach() });
 		release.resolve();
 		await running;
-		const events: AgentSessionEvent[] = [];
+		const events: SharedAttachmentEvent[] = [];
 		next.subscribe((event) => events.push(event));
 		expect(JSON.stringify(a.harness.session.messages)).toContain("reply between attach and subscribe");
 		expect(JSON.stringify([next.missed, events])).toContain("reply between attach and subscribe");
