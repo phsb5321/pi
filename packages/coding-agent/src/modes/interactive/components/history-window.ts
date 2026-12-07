@@ -17,6 +17,15 @@ const WINDOW_MARGIN_ROWS = 64;
 const BULK_LOAD_ROWS = 256;
 const BULK_LOAD_COLLECT_DELAY_MS = 1500;
 
+/** True when two rendered line arrays hold the same text. */
+function sameLines(a: readonly string[], b: readonly string[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let index = 0; index < a.length; index++) {
+		if (a[index] !== b[index]) return false;
+	}
+	return true;
+}
+
 /**
  * One transcript history row rebuilt from its source on demand.
  *
@@ -29,6 +38,10 @@ export class LazyHistoryRow implements Component {
 	private component: Component | undefined;
 	private memoWidth: number | undefined;
 	private blank: Uint8Array | undefined;
+	/** Text of the last render, while the row is live: the signal that the row changed. */
+	private lastLines: readonly string[] | undefined;
+	/** Bumped on every change that can alter the row's rendered content. */
+	private revision = 0;
 	private pinned = false;
 
 	constructor(build: () => Component) {
@@ -40,6 +53,14 @@ export class LazyHistoryRow implements Component {
 		return this.component;
 	}
 
+	/**
+	 * Revision of the row's content. The source snapshot (search, copy, prompt jumps) keys on it,
+	 * so a row that changed never serves text from an older snapshot.
+	 */
+	get contentRevision(): number {
+		return this.revision;
+	}
+
 	/** Height at `width` from the last real render, without building the component. */
 	measuredHeight(width: number): number | undefined {
 		return this.memoWidth === width ? this.blank?.length : undefined;
@@ -48,6 +69,10 @@ export class LazyHistoryRow implements Component {
 	render(width: number): readonly string[] {
 		this.component ??= this.build();
 		const lines = this.component.render(width);
+		// A live component can change without the row being told (a running tool grows). The text
+		// itself is the signal: different text means the source snapshot taken earlier is stale.
+		if (this.lastLines !== undefined && !sameLines(this.lastLines, lines)) this.revision++;
+		this.lastLines = lines;
 		this.memoWidth = width;
 		const blank = new Uint8Array(lines.length);
 		for (let index = 0; index < lines.length; index++) blank[index] = lines[index] === "" ? 1 : 0;
@@ -65,7 +90,9 @@ export class LazyHistoryRow implements Component {
 
 	/** Drop the component (not the height memo) unless the row is pinned. */
 	release(): void {
-		if (!this.pinned) this.component = undefined;
+		if (this.pinned) return;
+		this.component = undefined;
+		this.lastLines = undefined;
 	}
 
 	/** Build and keep the component for good, e.g. a tool call still waiting for its live result. */
@@ -81,10 +108,12 @@ export class LazyHistoryRow implements Component {
 	 * row returns its component so the caller can update it in place.
 	 */
 	refresh(): Component | undefined {
+		this.revision++;
 		this.memoWidth = undefined;
 		this.blank = undefined;
 		if (this.pinned) return this.component;
 		this.component = undefined;
+		this.lastLines = undefined;
 		return undefined;
 	}
 
@@ -102,11 +131,18 @@ export class LazyHistoryRow implements Component {
 		if (!this.component) return undefined;
 		const result = dispatchMouseEvent(this.component, event);
 		// A click can change per-row state (expand one tool row). Keep that state: never release the row again.
-		if (result && (event.type === "press" || event.type === "click")) this.pinned = true;
+		if (result && (event.type === "press" || event.type === "click")) {
+			this.pinned = true;
+			// The row's own state changed, so its height and text can differ from the memo.
+			this.revision++;
+			this.memoWidth = undefined;
+			this.blank = undefined;
+		}
 		return result;
 	}
 
 	invalidate(): void {
+		this.revision++;
 		this.component?.invalidate();
 		this.memoWidth = undefined;
 		this.blank = undefined;
@@ -120,6 +156,8 @@ interface SourceLines {
 	width: number;
 	leaves: Component[];
 	parts: (readonly string[] | undefined)[];
+	/** Content revision of every row when the snapshot was taken. */
+	revisions: number[];
 	lines: string[];
 }
 
@@ -178,6 +216,7 @@ export class TranscriptDocument extends Container {
 		const cached = this.source?.deref();
 		if (cached && this.sourceStillValid(cached, width, leaves)) return cached.lines;
 		const parts = new Array<readonly string[] | undefined>(leaves.length);
+		const revisions = new Array<number>(leaves.length);
 		const lines: string[] = [];
 		for (let index = 0; index < leaves.length; index++) {
 			const leaf = leaves[index]!;
@@ -186,13 +225,16 @@ export class TranscriptDocument extends Container {
 				const wasLive = leaf.live !== undefined;
 				part = leaf.render(width);
 				if (!wasLive) leaf.release();
+				// The revision after the render: rendering a row can be the change itself.
+				revisions[index] = leaf.contentRevision;
 			} else {
 				part = leaf.render(width);
 				parts[index] = part;
+				revisions[index] = 0;
 			}
 			for (const line of part) lines.push(line);
 		}
-		this.source = new WeakRef({ width, leaves, parts, lines });
+		this.source = new WeakRef({ width, leaves, parts, revisions, lines });
 		return lines;
 	}
 
@@ -202,7 +244,8 @@ export class TranscriptDocument extends Container {
 			const leaf = leaves[index]!;
 			if (leaf !== source.leaves[index]) return false;
 			if (leaf instanceof LazyHistoryRow) {
-				if (leaf.measuredHeight(width) === undefined) return false;
+				// The row's own revision: a row that expanded or whose live tool grew moved it.
+				if (leaf.contentRevision !== source.revisions[index]) return false;
 			} else if (leaf.render(width) !== source.parts[index]) return false;
 		}
 		return true;
