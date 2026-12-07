@@ -2,20 +2,22 @@
  * The provider boundary of a hosted seat.
  *
  * A seat reaches a provider only through the existing shared invocation fence, bound to the model the
- * pane was assigned, with the owner's current authority. This suite drives the real pilot plan, a real
- * `ModelRuntime`, the real fence and a counting faux provider, with a test-only authority: no live
- * provider, no credential and no admission is created here.
+ * trusted owner assigned to that seat, with that seat's current authority. The caller's `--model` never
+ * decides it. This suite drives the real pilot plan, a real `ModelRuntime`, the real fence and a counting
+ * faux provider, with test-only bindings: no live provider, no credential and no admission.
  *
  * It proves, before any provider call:
- * - an unauthorized seat is refused before the SDK boundary;
+ * - a seat with no owner binding, or a binding without authority, is refused;
+ * - a caller that asks for another seat's provider/model, or for a thinking level the seat was not
+ *   assigned, is refused before a runtime, an SDK or a provider exists;
  * - an authorization that goes stale between preparation and invocation is refused at invoke;
  * - a substituted provider is refused by the fence's identity check;
  * - one seat cannot overwrite another seat's binding;
- * - and the authorized control reaches the provider exactly once.
+ * - and both proper controls reach their own provider exactly once.
  */
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
 	fauxAssistantMessage,
 	getApiProvider,
@@ -29,7 +31,12 @@ import {
 	type SharedProviderInvocation,
 } from "../../src/core/model-runtime.ts";
 import type { SharedClientContext } from "../../src/core/shared-session-host.ts";
-import { type PilotPlanDependencies, planPilotSession } from "../../src/modes/shared-host/pilot-host.ts";
+import {
+	type PilotPlanDependencies,
+	type PilotSeatBinding,
+	type PilotSeatIdentity,
+	planPilotSession,
+} from "../../src/modes/shared-host/pilot-host.ts";
 
 vi.setConfig({ testTimeout: 120_000, hookTimeout: 60_000 });
 
@@ -42,8 +49,6 @@ interface Seat {
 	readonly root: string;
 	readonly sessionFile: string;
 	readonly context: SharedClientContext;
-	/** The real pilot plan for this seat. */
-	readonly plan: ReturnType<typeof planPilotSession>;
 }
 
 /** A real runtime with two faux providers (`faux` and `faux2`) behind a counting api wrapper. */
@@ -91,13 +96,29 @@ async function seatRuntime(agentDir: string): Promise<ModelRuntime> {
 	return runtime;
 }
 
-function seat(authorize: SharedProviderAuthority, model = "faux/echo"): Seat {
+const admit: SharedProviderAuthority = () => true;
+
+/** Two distinct owner assignments, keyed by the canonical session file. */
+const ASSIGNMENTS = new Map<string, PilotSeatBinding>([
+	["a", { provider: "faux", model: "echo", thinking: "high", authorize: admit }],
+	["b", { provider: "faux2", model: "echo", thinking: "off", authorize: admit }],
+]);
+
+/** The owner's answer for a canonical seat: the assignment is selected by the session file itself. */
+function assignmentFor(identity: PilotSeatIdentity): PilotSeatBinding | undefined {
+	const name = basename(identity.sessionFile)
+		.replace(/\.jsonl$/, "")
+		.at(-1);
+	return name === "a" || name === "b" ? ASSIGNMENTS.get(name) : undefined;
+}
+
+function seat(name: string, resolver: (identity: PilotSeatIdentity) => PilotSeatBinding | undefined): Seat {
 	const root = mkdtempSync(join(tmpdir(), "pi-fence-"));
 	const agentDir = join(root, "agent");
 	const cwd = join(root, "cwd");
 	const sessionDir = join(root, "sessions");
 	for (const dir of [agentDir, cwd, sessionDir]) mkdirSync(dir, { recursive: true });
-	const sessionFile = join(sessionDir, "2026-12-07T00-00-00-000Z_77777777-7777-4777-8777-777777777777.jsonl");
+	const sessionFile = join(sessionDir, `2026-12-07T00-00-00-000Z_77777777-7777-4777-8777-777777777777${name}.jsonl`);
 	const runtimes: ModelRuntime[] = [];
 	const deps: PilotPlanDependencies = {
 		agentDir,
@@ -106,60 +127,117 @@ function seat(authorize: SharedProviderAuthority, model = "faux/echo"): Seat {
 			runtimes.push(runtime);
 			return runtime;
 		},
-		authorizeProviderInvocation: authorize,
+		resolveSeatBinding: resolver,
 		assertSeatAvailable: () => {},
 		extensions: "builtin",
 		extensionPaths: [],
 	};
 	const context: SharedClientContext = {
-		clientId: "seat-test",
+		clientId: `seat-${name}`,
 		cwd,
 		env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
 		spawnHook: (spawn) => spawn,
 	};
-	const plan = planPilotSession({ sessionFile, cwd, env: context.env, model }, deps);
-	return { deps, runtimes, root, sessionFile, context, plan };
+	return { deps, runtimes, root, sessionFile, context };
 }
 
-const admit: SharedProviderAuthority = () => true;
-const refuse: SharedProviderAuthority = () => false;
+function planFor(s: Seat, asked?: string) {
+	return planPilotSession(
+		{
+			sessionFile: s.sessionFile,
+			cwd: s.context.cwd,
+			env: s.context.env,
+			clientId: s.context.clientId,
+			model: asked,
+		},
+		s.deps,
+	);
+}
+
 const prompt = { messages: [{ role: "user" as const, content: "hello", timestamp: Date.now() }] };
 
-describe("shared pilot provider fence: a seat reaches a provider only under the owner's authority", () => {
+describe("shared pilot provider fence: a seat reaches a provider only under its own owner assignment", () => {
 	const roots: string[] = [];
 	afterEach(() => {
 		calls.length = 0;
 		while (roots.length > 0) rmSync(roots.pop() as string, { recursive: true, force: true });
 	});
 
-	function tracked(authorize: SharedProviderAuthority, model?: string): Seat {
-		const created = seat(authorize, model);
+	function tracked(name: string, resolver: (identity: PilotSeatIdentity) => PilotSeatBinding | undefined): Seat {
+		const created = seat(name, resolver);
 		roots.push(created.root);
 		return created;
 	}
 
-	it("refuses an unauthorized seat before the SDK boundary and before any provider call", async () => {
-		const s = tracked(refuse);
-		await expect(s.plan.create(s.context)).rejects.toThrow("Shared provider invocation refused by current owner");
+	it("accepts both proper controls: each seat reaches its own assigned provider exactly once", async () => {
+		const a = tracked("a", assignmentFor);
+		await planFor(a, "faux/echo:high").create(a.context);
+		const b = tracked("b", assignmentFor);
+		await planFor(b, "faux2/echo:off").create(b.context);
+		const modelA = a.runtimes[0].getModel("faux", "echo");
+		const modelB = b.runtimes[0].getModel("faux2", "echo");
+		if (!modelA || !modelB) throw new Error("the seat runtimes lost their assigned models");
+		await a.runtimes[0].complete(modelA, prompt);
+		await b.runtimes[0].complete(modelB, prompt);
+		expect(calls).toEqual(["stream:faux/echo", "stream:faux2/echo"]);
+	});
+
+	it("refuses seat A asking for seat B's provider and model, before a runtime, an SDK or a provider", async () => {
+		const a = tracked("a", assignmentFor);
+		await expect(planFor(a, "faux2/echo:off").create(a.context)).rejects.toThrow("Seat assignment mismatch");
+		expect(a.runtimes).toHaveLength(0);
+		expect(calls).toEqual([]);
+	});
+
+	it("refuses a thinking level the seat was not assigned, before a runtime, an SDK or a provider", async () => {
+		const a = tracked("a", assignmentFor);
+		await expect(planFor(a, "faux/echo:off").create(a.context)).rejects.toThrow("Seat assignment mismatch");
+		expect(a.runtimes).toHaveLength(0);
+		expect(calls).toEqual([]);
+	});
+
+	it("refuses a seat with no owner binding", async () => {
+		const s = tracked("none", () => undefined);
+		await expect(planFor(s, "faux/echo").create(s.context)).rejects.toThrow("no owner binding for this seat");
+		expect(s.runtimes).toHaveLength(0);
+		expect(calls).toEqual([]);
+	});
+
+	it("refuses a binding that carries no authority", async () => {
+		const s = tracked("a", () => ({ provider: "faux", model: "echo" }) as unknown as PilotSeatBinding);
+		await expect(planFor(s, "faux/echo").create(s.context)).rejects.toThrow("carries no authority");
+		expect(s.runtimes).toHaveLength(0);
+		expect(calls).toEqual([]);
+	});
+
+	it("refuses an assigned api the catalog model does not have", async () => {
+		const s = tracked("a", () => ({
+			provider: "faux",
+			model: "echo",
+			api: "not-the-assigned-api",
+			authorize: admit,
+		}));
+		await expect(planFor(s, "faux/echo").create(s.context)).rejects.toThrow("api mismatch");
 		expect(s.runtimes).toHaveLength(1);
 		expect(calls).toEqual([]);
 	});
 
-	it("refuses a seat with no assigned model instead of choosing one", async () => {
-		const s = tracked(admit, "");
-		await expect(s.plan.create(s.context)).rejects.toThrow("needs an assigned model");
-		expect(s.runtimes).toHaveLength(0);
+	it("refuses an unauthorized seat before the SDK boundary and before any provider call", async () => {
+		const s = tracked("a", () => ({ provider: "faux", model: "echo", authorize: () => false }));
+		await expect(planFor(s, "faux/echo").create(s.context)).rejects.toThrow(
+			"Shared provider invocation refused by current owner",
+		);
+		expect(s.runtimes).toHaveLength(1);
 		expect(calls).toEqual([]);
 	});
 
 	it("refuses an authorization that goes stale between preparation and invocation", async () => {
 		const stale: SharedProviderAuthority = (invocation: SharedProviderInvocation) => invocation.stage === "prepare";
-		const s = tracked(stale);
-		await s.plan.create(s.context);
+		const s = tracked("a", () => ({ provider: "faux", model: "echo", authorize: stale }));
+		await planFor(s, "faux/echo").create(s.context);
 		expect(calls).toEqual([]);
 		const model = s.runtimes[0].getModel("faux", "echo");
 		if (!model) throw new Error("the seat runtime has no faux/echo");
-		// The refusal is the stream's error, not a throw: the provider was never reached.
 		const answer = await s.runtimes[0].complete(model, prompt);
 		expect(answer.stopReason).toBe("error");
 		expect(answer.errorMessage).toContain("Shared provider invocation refused by current owner");
@@ -167,8 +245,8 @@ describe("shared pilot provider fence: a seat reaches a provider only under the 
 	});
 
 	it("refuses a substituted provider before any provider call", async () => {
-		const s = tracked(admit);
-		await s.plan.create(s.context);
+		const s = tracked("a", () => ({ provider: "faux", model: "echo", authorize: admit }));
+		await planFor(s, "faux/echo").create(s.context);
 		const other = s.runtimes[0].getModel("faux2", "echo");
 		if (!other) throw new Error("the seat runtime has no faux2/echo");
 		const answer = await s.runtimes[0].complete(other, prompt);
@@ -177,26 +255,15 @@ describe("shared pilot provider fence: a seat reaches a provider only under the 
 		expect(calls).toEqual([]);
 	});
 
-	it("accepts the authorized control and reaches the provider exactly once", async () => {
-		const s = tracked(admit);
-		await s.plan.create(s.context);
-		const model = s.runtimes[0].getModel("faux", "echo");
-		if (!model) throw new Error("the seat runtime has no faux/echo");
-		const answer = await s.runtimes[0].complete(model, prompt);
-		expect(answer.role).toBe("assistant");
-		expect(calls).toEqual(["stream:faux/echo"]);
-	});
-
 	it("gives every seat its own runtime and refuses a second binding on one", async () => {
-		const first = tracked(admit);
-		await first.plan.create(first.context);
-		const second = tracked(admit);
-		await second.plan.create(second.context);
+		const first = tracked("a", () => ({ provider: "faux", model: "echo", authorize: admit }));
+		await planFor(first, "faux/echo").create(first.context);
+		const second = tracked("b", () => ({ provider: "faux2", model: "echo", authorize: admit }));
+		await planFor(second, "faux2/echo").create(second.context);
 		expect(first.runtimes[0]).not.toBe(second.runtimes[0]);
 		const model = first.runtimes[0].getModel("faux", "echo");
 		if (!model) throw new Error("the seat runtime has no faux/echo");
 		expect(() => first.runtimes[0].bindSharedInvocationFence(model, admit)).toThrow("already bound");
-		// The first seat still answers under its own binding.
 		await first.runtimes[0].complete(model, prompt);
 		expect(calls).toEqual(["stream:faux/echo"]);
 	});

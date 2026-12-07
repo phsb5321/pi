@@ -24,8 +24,10 @@ export interface PilotOpenRequest {
 	readonly sessionFile: string;
 	readonly cwd: string;
 	readonly env: Readonly<Record<string, string>>;
-	/** `provider/model` or `provider/model:thinking`, like the standalone `--model` flag. */
+	/** `provider/model` or `provider/model:thinking`, like the standalone `--model` flag. Never trusted. */
 	readonly model?: string;
+	/** Set by the admitted open path: the client id derived from the canonical file. */
+	readonly clientId?: string;
 }
 
 /** What the opener needs before it can register a seat: the session's cwd and its session factory. */
@@ -158,7 +160,7 @@ export class PilotOpener {
 		await this.options.beforeSeat?.();
 		const clientId = `seat-${createHash("sha256").update(file).digest("hex").slice(0, 16)}`;
 		const secret = randomBytes(24).toString("hex");
-		const plan = await this.options.plan({ ...request, sessionFile: file });
+		const plan = await this.options.plan({ ...request, sessionFile: file, clientId });
 		const sessionId = await this.host.register({
 			clientId,
 			secret,

@@ -1,10 +1,16 @@
 /**
- * Test-only current-owner authority for the shared pilot suites.
+ * Test-only owner preload for the shared pilot suites.
  *
- * It admits the faux provider's two models and nothing else. It reads no credential, performs no
- * provider call and mints no admission: the pilot host requires an owner authority and this is the
- * suite's stand-in for one. Suites that need a refusal pass their own module instead.
+ * `pi shared-host --authority <this file>` preloads it, so the host never loads an authority module
+ * itself. It assigns every seat the faux provider's `echo` model and admits only the faux provider's
+ * two models. It reads no credential, performs no provider call and mints no admission: it is the
+ * suite's stand-in for an owner. The real launcher/gateway binding is that owner's own prerequisite.
  */
-export function authorizeProviderInvocation(invocation) {
-	return invocation.provider === "faux" && (invocation.model === "echo" || invocation.model === "tool");
-}
+import { configurePilotHostAuthority } from "../../../dist/modes/shared-host/pilot-host.js";
+
+configurePilotHostAuthority(() => ({
+	provider: "faux",
+	model: "echo",
+	authorize: (invocation) =>
+		invocation.provider === "faux" && (invocation.model === "echo" || invocation.model === "tool"),
+}));

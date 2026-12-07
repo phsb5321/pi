@@ -14,7 +14,8 @@
 import { spawn, spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync } from "node:fs";
 import { connect } from "node:net";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { getPackageDir } from "../../config.ts";
 
 const USAGE =
@@ -66,7 +67,8 @@ async function startHost(
 		err(`pi shared-host: --sessions <dir> is required\n${USAGE}`);
 		return 64;
 	}
-	if (!flag(args, "--authority")) {
+	const authority = flag(args, "--authority");
+	if (!authority) {
 		err(`pi shared-host: --authority <module> is required; this host mints no provider admission\n${USAGE}`);
 		return 64;
 	}
@@ -85,7 +87,13 @@ async function startHost(
 	mkdirSync(socketDir, { recursive: true, mode: 0o700 });
 	const logPath = join(socketDir, "host.log");
 	const log = openSync(logPath, "a", 0o600);
-	const child = spawn(process.execPath, [hostEntry(), ...args], { detached: true, stdio: ["ignore", log, log] });
+	// The owner's module is preloaded: it imports this package's configurePilotHostAuthority and
+	// configures it before the host entry runs. The host never loads an authority module itself.
+	const preload = pathToFileURL(resolve(authority)).href;
+	const child = spawn(process.execPath, ["--import", preload, hostEntry(), ...args], {
+		detached: true,
+		stdio: ["ignore", log, log],
+	});
 	closeSync(log);
 	child.unref();
 	let exited: number | null | undefined;

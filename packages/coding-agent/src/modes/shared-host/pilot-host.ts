@@ -15,11 +15,14 @@
  * `runtime.sessionEnv` and the bash tool through the shared spawn hook. The rest of this process
  * (Node, settings, the extension modules per cwd) is the host's.
  *
- * Provider authority: this host has none of its own. Whoever starts it must supply a current-owner
- * `SharedProviderAuthority`; without one the host does not start. Every seat gets its own fresh
- * `ModelRuntime` and binds the existing shared invocation fence to the model the pane was assigned, so
- * a seat cannot reach a provider, a model or an api it was not given, and two seats cannot overwrite
- * one binding. The fence rechecks the owner at preparation and immediately before the invocation.
+ * Provider authority: this host has none of its own. A trusted owner preload configures one
+ * `PilotSeatBindingResolver`; without it the host does not start. For the canonical seat identity that
+ * the admitted open path produced, the resolver returns that seat's assignment — provider, model, api,
+ * thinking — and that seat's own `SharedProviderAuthority`. The caller's `--model` never decides it: a
+ * request that disagrees with the assignment is refused before anything is built, so a pane cannot take
+ * another seat's provider, model, api or thinking. Every seat gets its own fresh `ModelRuntime` and binds
+ * the existing shared invocation fence to the assigned model, which rechecks that seat's authority at
+ * preparation and immediately before the invocation.
  *
  * Extensions: the host loads the launcher's `--extension` paths and the built-ins, never the user's
  * extensions directory. Whether that set is safe for several sessions in one process is an open
@@ -56,12 +59,54 @@ import { SharedSocketServer } from "./socket-server.ts";
 /** `launcher`: the launcher's `--extension` paths and the built-ins. `builtin`: the built-ins only. */
 export type PilotExtensionSet = "launcher" | "builtin";
 
+/** The canonical identity of a seat, produced by the admitted open path (never by the caller). */
+export interface PilotSeatIdentity {
+	/** The real path inside the session directory that this seat writes. */
+	readonly sessionFile: string;
+	/** The client id the shared host derives from that path. */
+	readonly clientId: string;
+}
+
+/** What the trusted owner assigned to one seat. */
+export interface PilotSeatBinding {
+	readonly provider: string;
+	readonly model: string;
+	/** The assigned api. When present, the catalog model's api must equal it. */
+	readonly api?: string;
+	readonly thinking?: ThinkingLevel;
+	/** This seat's current authority. The host has none of its own. */
+	readonly authorize: SharedProviderAuthority;
+}
+
+/** The trusted owner's answer for one canonical seat: its assignment and its authority, or nothing. */
+export type PilotSeatBindingResolver = (
+	seat: PilotSeatIdentity,
+) => PilotSeatBinding | undefined | Promise<PilotSeatBinding | undefined>;
+
+let configuredResolver: PilotSeatBindingResolver | undefined;
+
+/**
+ * The owner's preload calls this once, before the host starts. It mirrors `configureSharedHost`: the
+ * owner imports this module and configures it; no socket client can configure the host, and the host
+ * never loads an authority module itself.
+ */
+export function configurePilotHostAuthority(resolve: PilotSeatBindingResolver): void {
+	if (configuredResolver) throw new Error("Shared pilot host authority already configured");
+	if (typeof resolve !== "function") throw new Error("Shared pilot host authority must be a function");
+	configuredResolver = resolve;
+}
+
+/** The configured owner resolver, or undefined when no preload configured one. */
+export function getPilotHostAuthority(): PilotSeatBindingResolver | undefined {
+	return configuredResolver;
+}
+
 export interface PilotPlanDependencies {
 	readonly agentDir: string;
 	/** A fresh runtime for one seat. Never shared between seats: each seat binds its own fence. */
 	readonly createModelRuntime: () => ModelRuntime | Promise<ModelRuntime>;
-	/** The current owner's provider admission. Required; the pilot mints none. */
-	readonly authorizeProviderInvocation: SharedProviderAuthority;
+	/** The trusted owner's assignment and authority for the canonical seat. Required. */
+	readonly resolveSeatBinding: PilotSeatBindingResolver;
 	/** Throws while the host is draining, so a closing host refuses an invocation. */
 	readonly assertSeatAvailable: () => void;
 	readonly extensions: PilotExtensionSet;
@@ -80,8 +125,8 @@ export interface PilotHostOptions {
 	readonly extensionPaths?: readonly string[];
 	/** Registers the `faux` provider with the models `echo` and `tool`. Test suites only. */
 	readonly faux?: boolean;
-	/** The current owner's provider admission. Required: the pilot host has no authority of its own. */
-	readonly authorizeProviderInvocation: SharedProviderAuthority;
+	/** The trusted owner's seat resolver. Required: the pilot host has no authority of its own. */
+	readonly resolveSeatBinding: PilotSeatBindingResolver;
 	/** Replaces the seat runtime factory. Tests use it to count provider calls. */
 	readonly createModelRuntime?: () => ModelRuntime | Promise<ModelRuntime>;
 	/** Replaces the real session plan. Tests use it to seat synthetic sessions. */
@@ -180,19 +225,37 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 			});
 			await loader.reload();
 			loader.getExtensions().runtime.sessionEnv = context.env;
-			// A hosted seat is always assigned a model: the fence pins provider, model and api, so a
-			// seat that names none cannot be pinned and is refused before anything is built.
-			const selection = parseModel(request.model);
-			if (!selection) throw new Error("A hosted seat needs an assigned model (provider/model[:thinking])");
+			// The trusted owner decides what this seat may use; the caller never does.
+			const binding = await deps.resolveSeatBinding({
+				sessionFile: request.sessionFile,
+				clientId: request.clientId ?? "",
+			});
+			if (!binding) throw new Error("Shared pilot host has no owner binding for this seat");
+			if (typeof binding.authorize !== "function")
+				throw new Error("Shared pilot host seat binding carries no authority");
+			// A caller that names anything else is refused here, before a runtime, an SDK or a provider.
+			const asked = parseModel(request.model);
+			if (
+				asked &&
+				(asked.provider !== binding.provider ||
+					asked.id !== binding.model ||
+					(asked.thinking ?? undefined) !== (binding.thinking ?? undefined))
+			)
+				throw new Error(
+					`Seat assignment mismatch: this seat is assigned ${binding.provider}/${binding.model}${binding.thinking ? `:${binding.thinking}` : ""}`,
+				);
 			// One fresh runtime per seat: a shared runtime would let one seat's binding stand for another.
 			const modelRuntime = await deps.createModelRuntime();
-			const model = modelRuntime.getModel(selection.provider, selection.id);
-			if (!model) throw new Error(`Model ${selection.provider}/${selection.id} is not available in the shared host`);
+			const model = modelRuntime.getModel(binding.provider, binding.model);
+			if (!model) throw new Error(`Model ${binding.provider}/${binding.model} is not available in the shared host`);
+			if (binding.api !== undefined && model.api !== binding.api)
+				throw new Error(`Seat assignment api mismatch: ${binding.provider}/${binding.model} is not ${binding.api}`);
 			const authorize: SharedProviderAuthority = (invocation) => {
 				deps.assertSeatAvailable();
-				return deps.authorizeProviderInvocation(invocation);
+				return binding.authorize(invocation);
 			};
-			// The existing fence: exact identity, and the owner is rechecked at preparation and at invoke.
+			// The existing fence: exact identity, and this seat's authority is rechecked at preparation and
+			// immediately before the invocation.
 			modelRuntime.bindSharedInvocationFence({ provider: model.provider, id: model.id, api: model.api }, authorize);
 			// Fail closed before the SDK boundary: one current-owner check at preparation. A stale or
 			// substituted authorization must not reach createAgentSession, let alone a provider.
@@ -217,7 +280,8 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 				sessionManager,
 				modelRuntime,
 				model,
-				thinkingLevel: selection.thinking,
+				// The assigned thinking, never the caller's.
+				thinkingLevel: binding.thinking,
 				sessionStartEvent: { type: "session_start", reason: exists ? "resume" : "startup" },
 				// The same bash tool, with the seat's environment for everything it spawns.
 				customTools: [createBashToolDefinition(cwd, { spawnHook: context.spawnHook }) as ToolDefinition],
@@ -259,8 +323,8 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 	const socketPath = join(socketDir, "host.sock");
 	const grantDir = join(socketDir, "grants");
 	const agentDir = resolve(options.agentDir ?? getAgentDir());
-	if (typeof options.authorizeProviderInvocation !== "function")
-		throw new Error("Shared pilot host requires provider invocation authority; it mints none of its own");
+	if (typeof options.resolveSeatBinding !== "function")
+		throw new Error("Shared pilot host requires an owner seat binding resolver; it mints none of its own");
 	let closing = false;
 	const assertSeatAvailable = () => {
 		if (closing) throw new Error("Shared pilot host is closing");
@@ -278,7 +342,7 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 	const deps: PilotPlanDependencies = {
 		agentDir,
 		createModelRuntime,
-		authorizeProviderInvocation: options.authorizeProviderInvocation,
+		resolveSeatBinding: options.resolveSeatBinding,
 		assertSeatAvailable,
 		extensions: options.extensions ?? "launcher",
 		extensionPaths: [...(options.extensionPaths ?? [])],
