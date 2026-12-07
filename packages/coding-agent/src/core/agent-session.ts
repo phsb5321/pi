@@ -461,6 +461,8 @@ export class AgentSession {
 
 	// Extension system
 	private _extensionRunner!: ExtensionRunner;
+	/** The commands a pane can run: the extension commands, the prompt templates and the skills. */
+	private _commandList: (() => SlashCommandInfo[]) | undefined;
 	private _turnIndex = 0;
 	private readonly _entryIdsByMessage = new WeakMap<object, string>();
 	private readonly _boundaryDispatchedMessages = new WeakSet<object>();
@@ -3562,6 +3564,7 @@ export class AgentSession {
 
 			return [...extensionCommands, ...templates, ...skills];
 		};
+		this._commandList = getCommands;
 
 		runner.bindCore(
 			{
@@ -4621,6 +4624,13 @@ export class AgentSession {
 	 */
 	hasExtensionHandlers(eventType: string): boolean {
 		return this._extensionRunner.hasHandlers(eventType);
+	}
+
+	/**
+	 * The commands a pane can run: the extension commands, the prompt templates and the skills.
+	 */
+	getCommands(): SlashCommandInfo[] {
+		return this._commandList?.() ?? [];
 	}
 
 	/**

@@ -37,7 +37,34 @@ export interface SharedClientContext {
 	readonly env: Readonly<Record<string, string>>;
 	/** Spawns tools with this client's env snapshot instead of the host's `process.env`. */
 	readonly spawnHook: BashSpawnHook;
+	/**
+	 * Ask the attached pane a question (an extension asking to confirm or to choose). The promise waits
+	 * for the pane's answer; it is refused when no pane is attached.
+	 */
+	requestUI(question: SharedUiQuestion): Promise<SharedUiAnswer>;
 }
+
+/** A question the host session asks the pane. */
+export type SharedUiQuestion =
+	| { readonly method: "confirm"; readonly title: string; readonly message?: string }
+	| { readonly method: "select"; readonly title: string; readonly options: readonly string[] }
+	| { readonly method: "input"; readonly title: string; readonly prefill?: string };
+
+/** A question with the id the pane answers it by. */
+export type SharedUiRequest = SharedUiQuestion & { readonly id: string };
+
+/** The pane's answer to a question. */
+export type SharedUiAnswer = { readonly confirmed: boolean } | { readonly index: number } | { readonly text: string };
+
+/** A command the pane can run in the host session. */
+export interface SharedCommand {
+	readonly name: string;
+	readonly description?: string;
+	readonly argumentHint?: string;
+}
+
+/** The events an attachment receives: the session's events and the host's questions for the pane. */
+export type SharedAttachmentEvent = AgentSessionEvent | { type: "ui_request"; request: SharedUiRequest };
 
 /** Resident AgentSession or its lazy stand-in; disposal may await resource release. */
 export type SharedHostedSession = Omit<AgentSession, "dispose"> & {
@@ -73,10 +100,18 @@ export interface SharedAttachment {
 	readonly env: Readonly<Record<string, string>>;
 	/** Entries after `options.after` up to attach time (all when no cursor), read on each access. */
 	readonly missed: readonly SessionEntry[];
-	subscribe(listener: (event: AgentSessionEvent) => void): () => void;
+	subscribe(listener: (event: SharedAttachmentEvent) => void): () => void;
 	/** The session's current messages, for a presentation that redraws after (re)attach. */
 	messages(): readonly AgentMessage[];
 	prompt(text: string): Promise<void>;
+	/** The commands the host session accepts from this pane (F8). */
+	commands(): readonly SharedCommand[];
+	/** Run a command line ("/name relay") in the host session (F8). */
+	command(text: string): Promise<void>;
+	/** Stop the running turn (F8). */
+	abort(): Promise<void>;
+	/** Answer a question the host asked this pane (F8). */
+	answer(requestId: string, answer: SharedUiAnswer): void;
 	/** Id of the latest entry: the cursor for the next attach. */
 	cursor(): string | undefined;
 	/** Stop delivery and refuse further input. Returns the cursor. The session keeps running. */
@@ -84,9 +119,9 @@ export interface SharedAttachment {
 }
 
 interface AttachmentState {
-	readonly listeners: Set<(event: AgentSessionEvent) => void>;
+	readonly listeners: Set<(event: SharedAttachmentEvent) => void>;
 	/** Events from attach until the first subscribe, so none fall between replay and live delivery. */
-	buffer?: AgentSessionEvent[];
+	buffer?: SharedAttachmentEvent[];
 	overflowed: boolean;
 	/** The tail at detach (or host close); a detached handle reports this, never a newer owner's tail. */
 	cursor?: string;
@@ -97,6 +132,8 @@ interface HostedClient {
 	readonly context: SharedClientContext;
 	readonly session: SharedHostedSession;
 	readonly unsubscribe: () => void;
+	/** The questions the pane has not answered yet (F8). */
+	readonly pendingUI: Map<string, { resolve: (answer: SharedUiAnswer) => void; reject: (error: Error) => void }>;
 	current?: AttachmentState;
 }
 
@@ -108,6 +145,50 @@ export interface SharedSessionHostOptions {
 const EVENT_BUFFER_LIMIT = 10_000;
 /** Compared against when the client id is unknown, so both refusals do the same work. */
 const UNKNOWN_CLIENT_DIGEST = randomBytes(32);
+
+/**
+ * The commands the host runs itself, without a TUI (F8). The extension, skill and template commands
+ * come from the session; this list is what a pane can always ask for.
+ */
+const HOST_COMMANDS: readonly SharedCommand[] = [
+	{ name: "name", description: "Set the session name", argumentHint: "<name>" },
+	{ name: "thinking", description: "Set the thinking level", argumentHint: "<level>" },
+	{ name: "abort", description: "Stop the running turn" },
+];
+
+/** The name and the arguments of a command line ("/name relay"). */
+function parseCommand(text: string): { name: string; args: string } {
+	const trimmed = text.trim();
+	if (!trimmed.startsWith("/")) throw new Error(`Not a command: ${text}`);
+	const body = trimmed.slice(1);
+	const space = body.search(/\s/);
+	return space < 0 ? { name: body, args: "" } : { name: body.slice(0, space), args: body.slice(space + 1).trim() };
+}
+
+/**
+ * Run a command line in the host session (F8). A host command runs here; an extension, skill or template
+ * command is dispatched by the session itself, which knows its own commands.
+ */
+async function runHostCommand(session: SharedHostedSession, text: string): Promise<void> {
+	const { name, args } = parseCommand(text);
+	switch (name) {
+		case "name":
+			session.setSessionName(args);
+			return;
+		case "thinking": {
+			const levels = session.getAvailableThinkingLevels();
+			if (!levels.includes(args as (typeof levels)[number]))
+				throw new Error(`Unknown thinking level: ${args || "(none)"}`);
+			session.setThinkingLevel(args as (typeof levels)[number]);
+			return;
+		}
+		case "abort":
+			await session.abort();
+			return;
+		default:
+			await session.prompt(text.trim());
+	}
+}
 
 function digest(secret: string): Buffer {
 	return createHash("sha256").update(secret).digest();
@@ -171,7 +252,13 @@ export class SharedSessionHost {
 			if (sessionId) sessionEnv.PI_SESSION_ID = sessionId;
 			return { ...spawn, env: { ...env, ...sessionEnv } };
 		};
-		const context: SharedClientContext = Object.freeze({ clientId, cwd, env, spawnHook });
+		const context: SharedClientContext = Object.freeze({
+			clientId,
+			cwd,
+			env,
+			spawnHook,
+			requestUI: (question: SharedUiQuestion) => this.askUI(clientId, question),
+		});
 		const session = await registration.open(context);
 		sessionId = session.sessionManager.getSessionId();
 		const owner = [...this.clients.values()].find((client) => client.session.sessionId === sessionId);
@@ -191,11 +278,12 @@ export class SharedSessionHost {
 			context,
 			session,
 			unsubscribe: session.subscribe((event) => this.deliver(hosted, event)),
+			pendingUI: new Map(),
 		};
 		this.clients.set(clientId, hosted);
 	}
 
-	private deliver(hosted: HostedClient, event: AgentSessionEvent): void {
+	private deliver(hosted: HostedClient, event: SharedAttachmentEvent): void {
 		const state = hosted.current;
 		if (!state || state.overflowed) return;
 		if (state.buffer) {
@@ -215,6 +303,28 @@ export class SharedSessionHost {
 				this.options.onListenerError?.(hosted.context.clientId, error);
 			}
 		}
+	}
+
+	/**
+	 * Ask the attached pane a question (F8). The question travels on the attachment's event stream; the
+	 * pane answers it by id. A question asked without a pane is refused, never left waiting.
+	 */
+	private askUI(clientId: string, question: SharedUiQuestion): Promise<SharedUiAnswer> {
+		const hosted = this.clients.get(clientId);
+		const state = hosted?.current;
+		if (!hosted || !state) return Promise.reject(new Error("Shared client is detached"));
+		if (state.overflowed) return Promise.reject(new Error("Shared client event buffer overflowed"));
+		const request: SharedUiRequest = { ...question, id: randomBytes(8).toString("hex") };
+		return new Promise<SharedUiAnswer>((resolve, reject) => {
+			hosted.pendingUI.set(request.id, { resolve, reject });
+			this.deliver(hosted, { type: "ui_request", request });
+		});
+	}
+
+	/** A question the pane will never answer is refused, not left waiting. */
+	private refusePendingUI(hosted: HostedClient, reason: string): void {
+		for (const pending of hosted.pendingUI.values()) pending.reject(new Error(reason));
+		hosted.pendingUI.clear();
 	}
 
 	attach(credentials: SharedClientCredentials, options: SharedAttachOptions = {}): SharedAttachment {
@@ -251,6 +361,7 @@ export class SharedSessionHost {
 		hosted.current = state;
 		const attached = () => hosted.current === state;
 		const tail = () => tailOf(session);
+		const host = this;
 		return {
 			clientId: context.clientId,
 			sessionId: session.sessionId,
@@ -275,12 +386,36 @@ export class SharedSessionHost {
 				if (this.closed || !attached()) throw new Error("Shared client is detached");
 				await session.prompt(text);
 			},
+			commands: () => [
+				...HOST_COMMANDS,
+				...session.getCommands().map((command) => ({
+					name: command.name,
+					description: command.description,
+				})),
+			],
+			command: async (text) => {
+				// A command can append to the session (a name change is an entry).
+				boundary();
+				if (this.closed || !attached()) throw new Error("Shared client is detached");
+				await runHostCommand(session, text);
+			},
+			abort: async () => {
+				if (this.closed || !attached()) throw new Error("Shared client is detached");
+				await session.abort();
+			},
+			answer: (requestId, answer) => {
+				const pending = hosted.pendingUI.get(requestId);
+				if (!pending) throw new Error("Unknown or already answered request");
+				hosted.pendingUI.delete(requestId);
+				pending.resolve(answer);
+			},
 			cursor: () => (attached() ? tail() : state.cursor),
 			detach() {
 				// A stale detach from an earlier attachment cannot release a newer one.
 				if (attached()) {
 					state.cursor = tail();
 					hosted.current = undefined;
+					host.refusePendingUI(hosted, "Shared client is detached");
 				}
 				state.listeners.clear();
 				state.buffer = undefined;
@@ -305,6 +440,7 @@ export class SharedSessionHost {
 					hosted.current.cursor = tailOf(hosted.session);
 					hosted.current = undefined;
 				}
+				this.refusePendingUI(hosted, "Shared host is closed");
 				hosted.unsubscribe();
 				await hosted.session.waitForIdle();
 				await hosted.session.dispose();
