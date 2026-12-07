@@ -18,7 +18,7 @@ import { join } from "node:path";
 import { getPackageDir } from "../../config.ts";
 
 const USAGE =
-	"usage: pi shared-host --sessions <dir> [--socket-dir <dir>] [--agent-dir <dir>] [--extensions launcher|builtin] [--extension <path>]... [--faux]\n" +
+	"usage: pi shared-host --sessions <dir> --authority <module> [--socket-dir <dir>] [--agent-dir <dir>] [--extensions launcher|builtin] [--extension <path>]... [--faux]\n" +
 	"       pi --shared-host <socket> --session <file> [--model <provider/model[:thinking]>]";
 const START_TIMEOUT_MS = 30_000;
 
@@ -64,6 +64,10 @@ async function startHost(
 	}
 	if (!flag(args, "--sessions")) {
 		err(`pi shared-host: --sessions <dir> is required\n${USAGE}`);
+		return 64;
+	}
+	if (!flag(args, "--authority")) {
+		err(`pi shared-host: --authority <module> is required; this host mints no provider admission\n${USAGE}`);
 		return 64;
 	}
 	const socketDir =

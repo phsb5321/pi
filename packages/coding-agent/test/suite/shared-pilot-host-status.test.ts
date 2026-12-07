@@ -2,7 +2,16 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { hostArgs, makeRoot, makeSeat, pi, running, type Seat, startHost } from "./fixtures/shared-pilot-fixture.ts";
+import {
+	hostArgs,
+	makeRoot,
+	makeSeat,
+	pi,
+	running,
+	type Seat,
+	startHost,
+	TEST_AUTHORITY,
+} from "./fixtures/shared-pilot-fixture.ts";
 
 // A host start and a prompt round through real processes take longer than the default 30 s.
 vi.setConfig({ testTimeout: 180_000, hookTimeout: 120_000 });
@@ -59,6 +68,19 @@ describe("shared pilot host: pi shared-host", () => {
 		expect(existsSync(join(seat.socketDir, "host.sock"))).toBe(false);
 	});
 
+	it("refuses to start without an owner authority module", async () => {
+		const seat = newSeat();
+		const run = pi(
+			["shared-host", "--sessions", seat.sessionDir, "--socket-dir", seat.socketDir, "--agent-dir", seat.agentDir],
+			seat.env({}),
+			seat.cwd,
+		);
+		expect(run.code).toBe(64);
+		expect(run.stderr).toContain("--authority");
+		expect(run.stderr).toContain("mints no provider admission");
+		expect(existsSync(join(seat.socketDir, "host.sock"))).toBe(false);
+	});
+
 	it("replaces the lock of a dead host and removes the socket it left", async () => {
 		const seat = newSeat();
 		// A host that was killed left its socket file and a lock that names a dead pid.
@@ -87,7 +109,19 @@ describe("shared pilot host: pi shared-host", () => {
 	it("refuses an unknown extension set before it listens", async () => {
 		const seat = newSeat();
 		const run = pi(
-			["shared-host", "--sessions", seat.sessionDir, "--socket-dir", seat.socketDir, "--extensions", "all"],
+			[
+				"shared-host",
+				"--sessions",
+				seat.sessionDir,
+				"--socket-dir",
+				seat.socketDir,
+				"--agent-dir",
+				seat.agentDir,
+				"--authority",
+				TEST_AUTHORITY,
+				"--extensions",
+				"all",
+			],
 			seat.env({}),
 			seat.cwd,
 		);

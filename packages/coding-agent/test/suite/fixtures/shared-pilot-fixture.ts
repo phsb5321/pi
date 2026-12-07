@@ -53,6 +53,8 @@ export interface HostOptions {
 	readonly faux?: boolean;
 	readonly extensions?: "launcher" | "builtin";
 	readonly extensionPaths?: readonly string[];
+	/** The owner authority module. Defaults to the suite's test-only faux authority. */
+	readonly authority?: string;
 }
 
 export interface Host {
@@ -142,6 +144,9 @@ export function pi(args: readonly string[], env: Record<string, string>, cwd?: s
 	return { code: run.status ?? -1, stdout: run.stdout ?? "", stderr: run.stderr ?? "" };
 }
 
+/** The suite's test-only authority: it admits the faux provider's models and nothing else. */
+export const TEST_AUTHORITY = join(PACKAGE_ROOT, "test", "suite", "fixtures", "pilot-test-authority.mjs");
+
 export function hostArgs(seat: Seat, options: HostOptions = {}): string[] {
 	return [
 		"shared-host",
@@ -153,6 +158,8 @@ export function hostArgs(seat: Seat, options: HostOptions = {}): string[] {
 		seat.agentDir,
 		"--extensions",
 		options.extensions ?? "builtin",
+		"--authority",
+		options.authority ?? TEST_AUTHORITY,
 		...(options.faux ? ["--faux"] : []),
 		...(options.extensionPaths ?? []).flatMap((path) => ["--extension", path]),
 	];
