@@ -50,7 +50,13 @@ let held: SessionManager | SessionIndex | undefined;
 let first: { heap: number; pss: number } | undefined;
 for (let i = 0; i < OPENS; i++) {
 	const started = performance.now();
-	held = arm === "current" ? SessionManager.open(file) : SessionIndex.open(file);
+	if (arm === "current") {
+		// The reader before the index: open and parse every entry.
+		held = SessionManager.open(file);
+		held.getEntries();
+	} else {
+		held = SessionIndex.open(file);
+	}
 	openMs.push(performance.now() - started);
 	if (i === 0) first = sample();
 }
@@ -64,7 +70,6 @@ if (held instanceof SessionIndex) {
 	tailMs = performance.now() - tailStarted;
 	if (tail.length !== Math.min(TAIL_ENTRIES, held.size)) throw new Error("short tail read");
 	tailHeapMiB = (sample().heap - after.heap) / MiB;
-	held.close();
 }
 
 console.log(

@@ -38,6 +38,7 @@ import {
 	createCompactionSummaryMessage,
 	createCustomMessage,
 } from "./messages.ts";
+import { SessionIndex } from "./session-index.ts";
 import type { OwnedTranscriptPage, SessionWriterCustody } from "./session-writer-custody.ts";
 export const CURRENT_SESSION_VERSION = 3;
 
@@ -615,6 +616,8 @@ export function getDefaultSessionDir(cwd: string, agentDir: string = getDefaultA
 }
 
 const SESSION_READ_BUFFER_SIZE = 1024 * 1024;
+/** Entries examined per pass of findEntries() on a session that is not loaded. */
+const FIND_PAGE_ENTRIES = 256;
 const SESSION_HEADER_READ_BUFFER_SIZE = 4096;
 /** Bound synchronous header discovery while allowing large cwd and custom metadata fields. */
 const MAX_SESSION_HEADER_SCAN_BYTES = 1024 * 1024;
@@ -679,10 +682,11 @@ function readSessionEntries(
 	return { entries, pending, malformed };
 }
 
-/** Exported for testing */
-export function loadEntriesFromFile(filePath: string): FileEntry[] {
+/** Read a session file and validate its header without changing it. `pending` is a last line without a newline. */
+function readSessionFile(filePath: string): { entries: FileEntry[]; pending: string } {
 	const resolvedFilePath = normalizePath(filePath);
-	if (!existsSync(resolvedFilePath)) return [];
+	const notASession = { entries: [] as FileEntry[], pending: "" };
+	if (!existsSync(resolvedFilePath)) return notASession;
 
 	const fd = openSync(resolvedFilePath, "r");
 	let result: ReturnType<typeof readSessionEntries>;
@@ -694,13 +698,20 @@ export function loadEntriesFromFile(filePath: string): FileEntry[] {
 	const { entries, pending } = result;
 
 	// Validate session header before repairing the file.
-	if (entries.length === 0) return entries;
+	if (entries.length === 0) return { entries, pending };
 	const header = entries[0];
 	if (header.type !== "session" || typeof (header as { id?: unknown }).id !== "string") {
-		return [];
+		return notASession;
 	}
+	return { entries, pending };
+}
 
-	if (pending) appendFileSync(resolvedFilePath, "\n");
+/** Exported for testing */
+export function loadEntriesFromFile(filePath: string): FileEntry[] {
+	const resolvedFilePath = normalizePath(filePath);
+	const { entries, pending } = readSessionFile(resolvedFilePath);
+
+	if (entries.length > 0 && pending) appendFileSync(resolvedFilePath, "\n");
 	return entries;
 }
 
@@ -1039,6 +1050,12 @@ export class SessionManager {
 	private labelsById: Map<string, string> = new Map();
 	private labelTimestampsById: Map<string, string> = new Map();
 	private leafId: string | null = null;
+	/**
+	 * A current-version file opened through its index. Until a method needs every entry, `fileEntries`
+	 * holds only the header, `byId` only the entries appended since the open, and entries are parsed
+	 * on demand from their offsets.
+	 */
+	private unloaded: SessionIndex | null = null;
 
 	private constructor(
 		cwd: string,
@@ -1073,6 +1090,7 @@ export class SessionManager {
 	private _setSessionFile(sessionFile: string, preloadedFileEntries?: FileEntry[]): void {
 		this.sessionFile = resolvePath(sessionFile);
 		if (existsSync(this.sessionFile)) {
+			if (!preloadedFileEntries && this._openThroughIndex()) return;
 			const entries = preloadedFileEntries ?? loadEntriesFromFile(this.sessionFile);
 
 			// If file was empty, initialize it with a valid session header. If it was
@@ -1098,6 +1116,65 @@ export class SessionManager {
 		}
 	}
 
+	/**
+	 * Open a current-version session through its index, so that no entry is parsed before it is read.
+	 * Returns false for an empty, old-version or non-session file, which takes the full path.
+	 */
+	private _openThroughIndex(): boolean {
+		const file = this.sessionFile!;
+		const header = readSessionHeaderForDiscovery(file);
+		if (header?.version !== CURRENT_SESSION_VERSION) return false;
+		const index = SessionIndex.open(file);
+		const indexed = index.header;
+		if (!index.isSession || !indexed || indexed.version !== CURRENT_SESSION_VERSION) return false;
+		// A writer stopped inside the last line. End it, as loadEntriesFromFile() does.
+		if (index.hasOpenTail && !this.writerCustody) {
+			appendFileSync(file, "\n");
+			index.refresh();
+		}
+		this._openIndexed(indexed, index);
+		return true;
+	}
+
+	/** Adopt an index: header, leaf and labels are known; the entries stay on disk. */
+	private _openIndexed(header: SessionHeader, index: SessionIndex): void {
+		this.unloaded = index;
+		this.fileEntries = [header];
+		this.sessionId = header.id;
+		this.byId.clear();
+		this.labelsById.clear();
+		this.labelTimestampsById.clear();
+		for (const entry of index.readLabels().values()) {
+			this.labelsById.set(entry.targetId, entry.label as string);
+			this.labelTimestampsById.set(entry.targetId, entry.timestamp);
+		}
+		this.leafId = index.leafId;
+		this.flushed = true;
+	}
+
+	/** Parse the whole file, as the loader does, and drop the index. The leaf chosen in memory is kept. */
+	private _materialize(): void {
+		const index = this.unloaded;
+		if (!index) return;
+		const file = this.sessionFile!;
+		const leafId = this.leafId;
+		const appended = [...this.byId.keys()];
+		this.writerCustody?.assertHeld();
+		const entries = this.writerCustody ? readSessionFile(file).entries : loadEntriesFromFile(file);
+		this.writerCustody?.assertHeld();
+		const header = entries[0];
+		if (header?.type !== "session" || header.id !== this.sessionId) {
+			throw new Error(`Session file changed since it was opened: ${file}`);
+		}
+		this.unloaded = null;
+		this.fileEntries = entries;
+		this._buildIndex();
+		this.leafId = leafId;
+		for (const id of appended) {
+			if (!this.byId.has(id)) throw new Error(`Session file changed since it was opened: ${file}`);
+		}
+	}
+
 	newSession(options?: NewSessionOptions): string | undefined {
 		if (this.writerCustody) throw new Error("Session replacement requires an explicit writer-custody handoff");
 		if (options?.id !== undefined) {
@@ -1114,6 +1191,7 @@ export class SessionManager {
 			parentSession: options?.parentSession,
 		};
 		this.fileEntries = [header];
+		this.unloaded = null;
 		this.byId.clear();
 		this.labelsById.clear();
 		this.labelTimestampsById.clear();
@@ -1128,6 +1206,7 @@ export class SessionManager {
 	}
 
 	private _loadEntries(entries: FileEntry[], options?: NewSessionOptions): void {
+		this.unloaded = null;
 		const header = entries.find((e) => e.type === "session") as SessionHeader | undefined;
 
 		if (header) {
@@ -1169,6 +1248,7 @@ export class SessionManager {
 	private _rewriteFile(): void {
 		if (this.writerCustody) throw new Error("Transcript rewrite requires explicit writer-custody handoff");
 		if (!this.persist || !this.sessionFile) return;
+		this._materialize();
 		const fd = openSync(this.sessionFile, "w");
 		try {
 			for (const entry of this.fileEntries) {
@@ -1219,9 +1299,10 @@ export class SessionManager {
 	 * first assistant reply) keeps the prompt on disk if the first turn never completes (#10000).
 	 */
 	private _hasConversation(): boolean {
-		return this.fileEntries.some(
-			(e) => e.type === "message" && (e.message.role === "user" || e.message.role === "assistant"),
-		);
+		const isConversation = (entry: FileEntry): boolean =>
+			entry.type === "message" && (entry.message.role === "user" || entry.message.role === "assistant");
+		if (this.unloaded) return this.unloaded.hasConversation() || [...this.byId.values()].some(isConversation);
+		return this.fileEntries.some(isConversation);
 	}
 
 	_persist(entry: SessionEntry): void {
@@ -1232,6 +1313,7 @@ export class SessionManager {
 		if (!this.persist || !this.sessionFile) return;
 
 		if (!this.flushed) {
+			this._materialize();
 			if (!this._hasConversation()) return;
 			const fd = openSync(this.sessionFile, "wx");
 			try {
@@ -1247,9 +1329,20 @@ export class SessionManager {
 		}
 	}
 
+	/** A short id that no entry of this session uses, parsed or not. */
+	private _newEntryId(): string {
+		const byId = this.byId;
+		const index = this.unloaded;
+		return generateId(index ? { has: (id: string) => byId.has(id) || index.indexOf(id) >= 0 } : byId);
+	}
+
+	private _hasEntry(id: string): boolean {
+		return this.byId.has(id) || (this.unloaded?.indexOf(id) ?? -1) >= 0;
+	}
+
 	private _appendEntry(entry: SessionEntry): void {
 		const previousLeafId = this.leafId;
-		this.fileEntries.push(entry);
+		if (!this.unloaded) this.fileEntries.push(entry);
 		this.byId.set(entry.id, entry);
 		this.leafId = entry.id;
 		try {
@@ -1257,7 +1350,7 @@ export class SessionManager {
 		} catch (error) {
 			// Keep memory in line with the file: an entry that was not written must not become the
 			// parent of later entries, or the file would hold entries pointing to a missing parent.
-			this.fileEntries.pop();
+			if (!this.unloaded) this.fileEntries.pop();
 			this.byId.delete(entry.id);
 			this.leafId = previousLeafId;
 			throw error;
@@ -1273,7 +1366,7 @@ export class SessionManager {
 	appendMessage(message: Message | CustomMessage | BashExecutionMessage): string {
 		const entry: SessionMessageEntry = {
 			type: "message",
-			id: generateId(this.byId),
+			id: this._newEntryId(),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 			message,
@@ -1286,7 +1379,7 @@ export class SessionManager {
 	appendThinkingLevelChange(thinkingLevel: string): string {
 		const entry: ThinkingLevelChangeEntry = {
 			type: "thinking_level_change",
-			id: generateId(this.byId),
+			id: this._newEntryId(),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 			thinkingLevel,
@@ -1299,7 +1392,7 @@ export class SessionManager {
 	appendModelChange(provider: string, modelId: string): string {
 		const entry: ModelChangeEntry = {
 			type: "model_change",
-			id: generateId(this.byId),
+			id: this._newEntryId(),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 			provider,
@@ -1313,7 +1406,7 @@ export class SessionManager {
 	appendUsage(kind: string, provider: string, model: string, usage: Usage, note?: string): UsageEntry {
 		const entry: UsageEntry = {
 			type: "usage",
-			id: generateId(this.byId),
+			id: this._newEntryId(),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 			kind,
@@ -1337,7 +1430,7 @@ export class SessionManager {
 	): string {
 		const timestamp = new Date().toISOString();
 		const systemMessage = getCurrentSystemMessage(this.buildSessionProjection().messages);
-		const id = generateId(this.byId);
+		const id = this._newEntryId();
 		const entry: CompactionEntry<T> = {
 			type: "compaction",
 			id,
@@ -1361,7 +1454,7 @@ export class SessionManager {
 			type: "custom",
 			customType,
 			data,
-			id: generateId(this.byId),
+			id: this._newEntryId(),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 		};
@@ -1374,7 +1467,7 @@ export class SessionManager {
 		const sanitizedName = name.replace(/[\r\n]+/g, " ").trim();
 		const entry: SessionInfoEntry = {
 			type: "session_info",
-			id: generateId(this.byId),
+			id: this._newEntryId(),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 			name: sanitizedName,
@@ -1388,6 +1481,15 @@ export class SessionManager {
 		// Walk entries in reverse to find the latest session_info entry.
 		// Empty names explicitly clear the session title. Reads fileEntries directly: the footer
 		// calls this on every frame, and getEntries() copies the whole session.
+		if (this.unloaded) {
+			const appended = [...this.byId.values()].reverse();
+			const infos = this.unloaded.sessionInfoIndices();
+			// Entries appended since the open come after every indexed entry in the file.
+			const latest =
+				appended.find((entry) => entry.type === "session_info") ??
+				(infos[0] === undefined ? undefined : this.unloaded.readEntry(infos[0]));
+			return latest?.type === "session_info" ? latest.name?.trim() || undefined : undefined;
+		}
 		for (let i = this.fileEntries.length - 1; i >= 0; i--) {
 			const entry = this.fileEntries[i];
 			if (entry.type === "session_info") {
@@ -1417,7 +1519,7 @@ export class SessionManager {
 			content,
 			display,
 			details,
-			id: generateId(this.byId),
+			id: this._newEntryId(),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 		};
@@ -1435,6 +1537,7 @@ export class SessionManager {
 		) {
 			throw new Error("Context edit replacement must be null or contain string/array content");
 		}
+		this._materialize();
 		const target = this.byId.get(targetId);
 		if (!target) throw new Error(`Entry ${targetId} not found`);
 		if (!this.getBranch().some((entry) => entry.id === targetId)) {
@@ -1456,7 +1559,7 @@ export class SessionManager {
 				: replacement;
 		const entry: ContextEditEntry = {
 			type: "context_edit",
-			id: generateId(this.byId),
+			id: this._newEntryId(),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 			targetId,
@@ -1475,17 +1578,22 @@ export class SessionManager {
 	}
 
 	getLeafEntry(): SessionEntry | undefined {
-		return this.leafId ? this.byId.get(this.leafId) : undefined;
+		return this.leafId ? this.getEntry(this.leafId) : undefined;
 	}
 
+	/** One entry, parsed from its offset when the session is not loaded. */
 	getEntry(id: string): SessionEntry | undefined {
-		return this.byId.get(id);
+		const appended = this.byId.get(id);
+		if (appended || !this.unloaded) return appended;
+		const at = this.unloaded.indexOf(id);
+		return at < 0 ? undefined : this.unloaded.readEntry(at);
 	}
 
 	/**
 	 * Get all direct children of an entry.
 	 */
 	getChildren(parentId: string): SessionEntry[] {
+		this._materialize();
 		const children: SessionEntry[] = [];
 		for (const entry of this.byId.values()) {
 			if (entry.parentId === parentId) {
@@ -1508,12 +1616,12 @@ export class SessionManager {
 	 * Pass undefined or empty string to clear the label.
 	 */
 	appendLabelChange(targetId: string, label: string | undefined): string {
-		if (!this.byId.has(targetId)) {
+		if (!this._hasEntry(targetId)) {
 			throw new Error(`Entry ${targetId} not found`);
 		}
 		const entry: LabelEntry = {
 			type: "label",
-			id: generateId(this.byId),
+			id: this._newEntryId(),
 			parentId: this.leafId,
 			timestamp: new Date().toISOString(),
 			targetId,
@@ -1536,6 +1644,7 @@ export class SessionManager {
 	 * Use buildSessionContext() to get the resolved messages for the LLM.
 	 */
 	getBranch(fromId?: string): SessionEntry[] {
+		this._materialize();
 		const path: SessionEntry[] = [];
 		const startId = fromId ?? this.leafId;
 		let current = startId ? this.byId.get(startId) : undefined;
@@ -1578,7 +1687,7 @@ export class SessionManager {
 
 	/** Number of session entries (excludes header), without copying them like `getEntries()`. */
 	getEntryCount(): number {
-		return this.byId.size;
+		return this.byId.size + (this.unloaded?.size ?? 0);
 	}
 
 	/**
@@ -1587,7 +1696,124 @@ export class SessionManager {
 	 * change the leaf pointer. Entries cannot be modified or deleted.
 	 */
 	getEntries(): SessionEntry[] {
+		this._materialize();
 		return this.fileEntries.filter((e): e is SessionEntry => e.type !== "session");
+	}
+
+	/**
+	 * Ids of the entries on the active branch, from the root to the leaf. No entry is parsed, so a
+	 * reader can learn the length of the conversation before it reads any page.
+	 */
+	getBranchIds(): string[] {
+		const index = this.unloaded;
+		if (!index) return this.getBranch().map((entry) => entry.id);
+		const appended = this.byId;
+		const ids: string[] = [];
+		const seen = new Set<string>();
+		// Entries appended since the open sit after every indexed entry in the file: walk them first.
+		for (let id = this.leafId; id && appended.has(id); id = appended.get(id)!.parentId) {
+			if (seen.has(id)) break;
+			seen.add(id);
+			ids.push(id);
+		}
+		const indexedLeaf =
+			this.leafId && !appended.has(this.leafId)
+				? this.leafId
+				: ids.at(-1)
+					? appended.get(ids.at(-1)!)!.parentId
+					: null;
+		if (indexedLeaf) {
+			// branchIndices() runs from the root; the walk collects from the leaf before it is reversed.
+			for (const at of index.branchIndices(index.indexOf(indexedLeaf)).reverse()) ids.push(index.idAt(at));
+		}
+		return ids.reverse();
+	}
+
+	/**
+	 * Read up to `count` entries of the active branch, oldest first, ending with `endingAtId`
+	 * (default: the leaf). The next older page ends at the `parentId` of the first entry returned.
+	 * Only those entries are parsed, so a reader can scroll a long session without loading it.
+	 */
+	readBranchPage(endingAtId?: string | null, count = 50): SessionEntry[] {
+		if (count <= 0) return [];
+		const endId = endingAtId === undefined ? this.leafId : endingAtId;
+		if (endId === null) return [];
+		const branch = this.getBranchIds();
+		const end = branch.indexOf(endId);
+		if (end < 0) throw new Error(`Entry ${endId} is not on the active branch`);
+		return this._readByIds(branch.slice(Math.max(0, end - count + 1), end + 1));
+	}
+
+	/**
+	 * Newest-first search over every entry of the file, appended ones first. An entry is parsed only
+	 * when its type and role pass `options`, and it is kept only when `match` accepts it, so a search
+	 * does not load the session. Stops after `limit` matches.
+	 */
+	findEntries(
+		match: (entry: SessionEntry) => boolean,
+		options?: { type?: string; role?: string; limit?: number },
+	): SessionEntry[] {
+		const limit = options?.limit ?? Number.POSITIVE_INFINITY;
+		const found: SessionEntry[] = [];
+		const wanted = (entry: SessionEntry): boolean =>
+			(!options?.type || entry.type === options.type) &&
+			(!options?.role || (entry.type === "message" && entry.message.role === options.role));
+		const appended = [...this.byId.values()].reverse();
+		if (this.unloaded) {
+			for (const entry of appended) {
+				if (wanted(entry) && match(entry)) {
+					found.push(entry);
+					if (found.length >= limit) return found;
+				}
+			}
+			const index = this.unloaded;
+			for (let end = index.size; end > 0 && found.length < limit; ) {
+				const start = Math.max(0, end - FIND_PAGE_ENTRIES);
+				const candidates: string[] = [];
+				for (let at = end - 1; at >= start; at--) {
+					if (options?.type && index.typeAt(at) !== options.type) continue;
+					if (options?.role && index.roleAt(at) !== options.role) continue;
+					candidates.push(index.idAt(at));
+				}
+				for (const entry of this._readByIds(candidates)) {
+					if (match(entry)) {
+						found.push(entry);
+						if (found.length >= limit) return found;
+					}
+				}
+				end = start;
+			}
+			return found;
+		}
+		for (let i = this.fileEntries.length - 1; i >= 0 && found.length < limit; i--) {
+			const entry = this.fileEntries[i];
+			if (entry.type !== "session" && wanted(entry) && match(entry)) found.push(entry);
+		}
+		return found;
+	}
+
+	/** Parse the entries with these ids. Indexed neighbours are read in one block. */
+	private _readByIds(ids: string[]): SessionEntry[] {
+		const index = this.unloaded;
+		if (!index) return ids.map((id) => this.byId.get(id)!);
+		for (const id of ids) {
+			if (!this._hasEntry(id)) throw new Error(`Entry ${id} not found`);
+		}
+		const entries: SessionEntry[] = [];
+		let i = 0;
+		while (i < ids.length) {
+			const at = this.byId.has(ids[i]) ? -1 : index.indexOf(ids[i]);
+			if (at < 0) {
+				entries.push(this.byId.get(ids[i])!);
+				i++;
+				continue;
+			}
+			let stop = i + 1;
+			while (stop < ids.length && !this.byId.has(ids[stop]) && index.indexOf(ids[stop]) === at + (stop - i)) stop++;
+			entries.push(...index.readRange(at, at + (stop - i)));
+			i = stop;
+		}
+		return entries;
 	}
 
 	/**
@@ -1646,7 +1872,7 @@ export class SessionManager {
 	 * are not modified or deleted.
 	 */
 	branch(branchFromId: string): void {
-		if (!this.byId.has(branchFromId)) {
+		if (!this._hasEntry(branchFromId)) {
 			throw new Error(`Entry ${branchFromId} not found`);
 		}
 		this.leafId = branchFromId;
@@ -1673,14 +1899,14 @@ export class SessionManager {
 		fromHook?: boolean,
 		usage?: Usage,
 	): string {
-		if (branchFromId !== null && !this.byId.has(branchFromId)) {
+		if (branchFromId !== null && !this._hasEntry(branchFromId)) {
 			throw new Error(`Entry ${branchFromId} not found`);
 		}
 		const fromId = this.leafId ?? "root";
 		this.leafId = branchFromId;
 		const entry: BranchSummaryEntry = {
 			type: "branch_summary",
-			id: generateId(this.byId),
+			id: this._newEntryId(),
 			parentId: branchFromId,
 			timestamp: new Date().toISOString(),
 			fromId,
@@ -1858,33 +2084,36 @@ export class SessionManager {
 	/** Open a current-version transcript only after the host acquired its writer custody. */
 	static openWithWriterCustody(custody: SessionWriterCustody, expectedSessionId: string): SessionManager {
 		custody.bindManager();
-		// Reject a mismatched header before decoding or retaining the rest of the transcript.
-		const { entries, pending, malformed } = custody.readSnapshot((readChunk) =>
-			readSessionEntries(readChunk, (header) => {
-				if (
-					header.type !== "session" ||
-					header.version !== CURRENT_SESSION_VERSION ||
-					header.id !== expectedSessionId
-				) {
-					throw new Error("Transcript header/version does not match writer-custody intent");
-				}
-				if (!getSessionHeaderCwd(header)) throw new Error("Transcript cwd does not match writer-custody intent");
-			}),
-		);
-		if (pending || malformed) throw new Error("Transcript requires repair before owned open");
-		const header = entries[0];
-		if (header?.type !== "session" || header.version !== CURRENT_SESSION_VERSION || header.id !== expectedSessionId) {
+		// Reject a mismatched header before indexing or retaining the rest of the transcript.
+		const header = readSessionHeader(custody.path);
+		if (
+			!header ||
+			header.type !== "session" ||
+			header.version !== CURRENT_SESSION_VERSION ||
+			header.id !== expectedSessionId
+		) {
 			throw new Error("Transcript header/version does not match writer-custody intent");
 		}
 		const cwd = getSessionHeaderCwd(header);
 		if (!cwd) throw new Error("Transcript cwd does not match writer-custody intent");
-		// Construct from the already-loaded current-version entries. No path repair or file creation is allowed.
-		const manager = new SessionManager(cwd, resolve(custody.path, ".."), undefined, false, undefined, entries);
+		// Index the transcript through its path while the descriptor holds it. No path repair or file
+		// creation is allowed: an unterminated or malformed line is rejected, not fixed.
+		const index = SessionIndex.open(custody.path);
 		custody.assertHeld();
+		const indexed = index.header;
+		if (!index.isSession || !indexed || indexed.id !== expectedSessionId) {
+			throw new Error("Transcript header/version does not match writer-custody intent");
+		}
+		if (index.hasOpenTail || index.malformedLines > 0) {
+			throw new Error("Transcript requires repair before owned open");
+		}
+		// Construct with the header only. The entries are read from the index on demand.
+		const manager = new SessionManager(cwd, resolve(custody.path, ".."), undefined, false, undefined, [header]);
 		manager.sessionFile = custody.path;
 		manager.persist = true;
-		manager.flushed = true;
+		manager._openIndexed(indexed, index);
 		manager.writerCustody = custody;
+		custody.assertHeld();
 		return manager;
 	}
 

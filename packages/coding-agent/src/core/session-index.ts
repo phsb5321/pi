@@ -1,5 +1,7 @@
+import { constants as bufferConstants } from "buffer";
+import { createHash } from "crypto";
 import { closeSync, existsSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from "fs";
-import type { SessionEntry, SessionHeader } from "./session-manager.ts";
+import type { LabelEntry, SessionEntry, SessionHeader } from "./session-manager.ts";
 
 /**
  * Index plus offsets for one append-only session file.
@@ -7,9 +9,9 @@ import type { SessionEntry, SessionHeader } from "./session-manager.ts";
  * Problem: `SessionManager.open()` reads and parses the whole JSONL file and keeps every parsed
  * entry, so an idle 50 MB transcript costs about 50 MiB of heap before anyone types.
  *
- * Example: a transcript with 20 000 entry lines gets a sidecar `<file>.idx` with 32 bytes per line
- * plus the entry ids. `SessionIndex.open()` reads that sidecar and nothing else. An entry is parsed
- * only when a caller asks for it, with one read at the recorded offset.
+ * Example: a transcript with 20 000 entry lines gets a sidecar `<file>.idx` of 128 bytes, 32 bytes
+ * per line and the entry ids. `SessionIndex.open()` reads that sidecar and nothing else. An entry
+ * is parsed only when a caller asks for it, with one read at the recorded offset.
  *
  * Solution: stream the file once to record where each line starts and how long it is, with the id,
  * parent and type of each entry. Later opens read the sidecar. A file that only grew is extended
@@ -19,11 +21,13 @@ import type { SessionEntry, SessionHeader } from "./session-manager.ts";
  * deleted sidecar costs one scan and no data. The session file is only ever read.
  */
 
-const MAGIC = "pisidx01";
-const FORMAT = 1;
-const HEADER_BYTES = 64;
+const MAGIC = "pisidx02";
+const FORMAT = 2;
+const HEADER_BYTES = 128;
 const RECORD_BYTES = 32;
 const SCAN_BUFFER_BYTES = 1024 * 1024;
+/** Lines are decoded one block at a time, so a range read never needs one string for the whole file. */
+const MAX_DECODE_BYTES = 4 * 1024 * 1024;
 
 /** Entry types with a one-byte code, answered from the index without parsing the line. */
 const ENTRY_TYPES = [
@@ -41,13 +45,13 @@ const ENTRY_TYPES = [
 ] as const;
 const MESSAGE_TYPE = ENTRY_TYPES.indexOf("message") + 1;
 const LABEL_TYPE = ENTRY_TYPES.indexOf("label") + 1;
+const SESSION_INFO_TYPE = ENTRY_TYPES.indexOf("session_info") + 1;
 
 /** Message roles with a one-byte code. Another role is OTHER_ROLE and is read from the entry. */
 const MESSAGE_ROLES = ["user", "assistant", "toolResult", "system", "custom"] as const;
 const OTHER_ROLE = MESSAGE_ROLES.length + 1;
-
-/** The line had no newline when it was indexed, so a later append can extend it. */
-const FLAG_UNTERMINATED = 1;
+const USER_ROLE = MESSAGE_ROLES.indexOf("user") + 1;
+const ASSISTANT_ROLE = MESSAGE_ROLES.indexOf("assistant") + 1;
 
 /** The entry is a root: it has no parent. */
 const ROOT = -1;
@@ -73,6 +77,8 @@ interface ScanLine {
 	readonly offset: number;
 	readonly line: Buffer;
 	readonly terminated: boolean;
+	/** The line is longer than Node can decode. `line` is empty and the line cannot be an entry. */
+	readonly tooLong: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -94,6 +100,24 @@ function readExact(fd: number, buffer: Buffer, offset: number): number {
 	return done;
 }
 
+/** Open the file for reading, run `read`, and close it. The index holds no descriptor between calls. */
+function withFile<T>(file: string, read: (fd: number) => T): T {
+	const fd = openSync(file, "r");
+	try {
+		return read(fd);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/** SHA-256 of the first `bytes` of the file at `offset`, or null when the file is shorter. */
+function hashRange(file: string, offset: number, bytes: number): string | null {
+	return withFile(file, (fd) => {
+		const line = Buffer.allocUnsafe(bytes);
+		return readExact(fd, line, offset) === bytes ? createHash("sha256").update(line).digest("hex") : null;
+	});
+}
+
 /**
  * Split the file on newline bytes and visit each line that starts at or after `from`.
  * A UTF-8 multibyte sequence never contains 0x0A, so a byte split is also a character split.
@@ -104,26 +128,33 @@ function scanLines(file: string, from: number, visit: (scanLine: ScanLine) => vo
 	try {
 		const chunk = Buffer.allocUnsafe(SCAN_BUFFER_BYTES);
 		let carry: Buffer | undefined;
+		/** The line being carried is longer than Node can decode. Its bytes are dropped until its newline. */
+		let overflow = false;
 		let lineOffset = from;
 		let position = from;
+		const emit = (line: Buffer, terminated: boolean): void => {
+			visit({ offset: lineOffset, line: overflow ? Buffer.alloc(0) : line, terminated, tooLong: overflow });
+			carry = undefined;
+			overflow = false;
+		};
 		for (;;) {
 			const read = readSync(fd, chunk, 0, chunk.length, position);
 			if (read === 0) break;
 			let start = 0;
 			// Only the bytes just read are searched, so stale bytes from an earlier read never match.
 			for (let nl = chunk.indexOf(10, 0); nl !== -1 && nl < read; nl = chunk.indexOf(10, start)) {
-				visit({ offset: lineOffset, line: splice(carry, chunk, start, nl), terminated: true });
-				carry = undefined;
+				emit(splice(carry, chunk, start, nl), true);
 				start = nl + 1;
 				lineOffset = position + start;
 			}
-			if (start < read) {
+			if (start < read && !overflow) {
 				const rest = chunk.subarray(start, read);
-				carry = carry ? Buffer.concat([carry, rest]) : Buffer.from(rest);
+				if ((carry?.length ?? 0) + rest.length > bufferConstants.MAX_STRING_LENGTH) overflow = true;
+				else carry = carry ? Buffer.concat([carry, rest]) : Buffer.from(rest);
 			}
 			position += read;
 		}
-		if (carry !== undefined) visit({ offset: lineOffset, line: carry, terminated: false });
+		if (carry !== undefined || overflow) emit(carry ?? Buffer.alloc(0), false);
 		return position;
 	} finally {
 		closeSync(fd);
@@ -140,13 +171,11 @@ export class SessionIndex {
 	readonly file: string;
 	readonly sidecar: string;
 
-	private readonly fd: number;
 	private readonly write: boolean;
 	private headerValue: SessionHeader | null = null;
 	private headerAt = 0;
 	/** The next parsed line decides whether the file is a session. */
 	private expectingHeader = true;
-	private loadedFromSidecar = false;
 	/** Per entry, in file order. `parents` holds an entry index, ROOT or UNRESOLVED. */
 	private readonly offsets: number[] = [];
 	private readonly bytes: number[] = [];
@@ -154,8 +183,7 @@ export class SessionIndex {
 	private readonly ids: string[] = [];
 	private readonly types: number[] = [];
 	private readonly roles: number[] = [];
-	private readonly flags: number[] = [];
-	private readonly byId = new Map<string, number>();
+	private byId = new Map<string, number>();
 	private fileBytes = 0;
 	/** Offset of the last line when it had no newline, else the file size. */
 	private tailStart = 0;
@@ -171,40 +199,26 @@ export class SessionIndex {
 		this.file = file;
 		this.sidecar = sidecar;
 		this.write = options.write ?? true;
-		this.fd = openSync(file, "r");
-		try {
-			if (this.loadSidecar()) this.refresh();
-			else this.scan(0, 0);
-			this.flush();
-		} catch (error) {
-			closeSync(this.fd);
-			throw error;
-		}
+		if (!this.loadSidecar()) this.scan(0, 0);
 	}
 
 	/**
 	 * Open the index of `file`. A sidecar that matches the file is used; otherwise the file is
-	 * scanned once. The sidecar is written after a scan unless `write` is false.
+	 * scanned once. The sidecar is written after a scan unless `write` is false. A sidecar that
+	 * cannot be written is skipped: it is a cache, and the next open scans again.
 	 */
 	static open(file: string, options: SessionIndexOptions = {}): SessionIndex {
-		return new SessionIndex(file, options.sidecar ?? `${file}.idx`, options);
-	}
-
-	/** Scan the whole file now and replace the sidecar. */
-	static build(file: string, options: SessionIndexOptions = {}): SessionIndex {
 		const index = new SessionIndex(file, options.sidecar ?? `${file}.idx`, { ...options, write: false });
-		try {
-			if (index.loadedFromSidecar) index.scan(0, 0);
-			index.save();
-		} catch (error) {
-			index.close();
-			throw error;
-		}
+		if (options.write ?? true) index.saveQuietly();
 		return index;
 	}
 
-	close(): void {
-		closeSync(this.fd);
+	/** Scan the whole file now, replace the sidecar, and fail if it cannot be written. */
+	static build(file: string, options: SessionIndexOptions = {}): SessionIndex {
+		const index = new SessionIndex(file, options.sidecar ?? `${file}.idx`, { ...options, write: false });
+		index.scan(0, 0);
+		index.save();
+		return index;
 	}
 
 	/** The session header, or null when the first parsed line of the file is not one. */
@@ -230,6 +244,11 @@ export class SessionIndex {
 	/** Bytes of the file that the index covers. Equal to the file size while nobody appends. */
 	get indexedBytes(): number {
 		return this.fileBytes;
+	}
+
+	/** True when the last line of the file has no newline, so a writer stopped inside it or is still writing. */
+	get hasOpenTail(): boolean {
+		return this.tailStart < this.fileBytes;
 	}
 
 	/** Lines that did not parse as a JSON object. The session loader skips them too. */
@@ -269,20 +288,45 @@ export class SessionIndex {
 		return entry.type === "message" && typeof entry.message.role === "string" ? entry.message.role : "";
 	}
 
-	private hasRole(index: number, role: (typeof MESSAGE_ROLES)[number]): boolean {
-		const code = this.roles[index];
-		return code === MESSAGE_ROLES.indexOf(role) + 1 || (code === OTHER_ROLE && this.roleAt(index) === role);
-	}
-
 	isUserMessage(index: number): boolean {
-		return this.hasRole(index, "user");
+		return this.hasRole(index, USER_ROLE, "user");
 	}
 
 	isAssistantMessage(index: number): boolean {
-		return this.hasRole(index, "assistant");
+		return this.hasRole(index, ASSISTANT_ROLE, "assistant");
 	}
 
-	/** Indices of the entries on the path from the root to `from`, in file order. Default `from`: the leaf. */
+	private hasRole(index: number, code: number, role: string): boolean {
+		return this.roles[index] === code || (this.roles[index] === OTHER_ROLE && this.roleAt(index) === role);
+	}
+
+	/** True when any entry is a user or assistant message, as `SessionManager` decides to create a file. */
+	hasConversation(): boolean {
+		for (let i = 0; i < this.size; i++) {
+			const code = this.roles[i];
+			if (code === USER_ROLE || code === ASSISTANT_ROLE) return true;
+			// A message with a role outside the built-in list can only be told apart by reading it.
+			if (code === OTHER_ROLE) {
+				const role = this.roleAt(i);
+				if (role === "user" || role === "assistant") return true;
+			}
+		}
+		return false;
+	}
+
+	/** File-order indices of the session_info entries, newest first. */
+	sessionInfoIndices(): number[] {
+		const found: number[] = [];
+		for (let i = this.size - 1; i >= 0; i--) {
+			if (this.types[i] === SESSION_INFO_TYPE) found.push(i);
+		}
+		return found;
+	}
+
+	/**
+	 * Indices of the entries on the path from the root to `from`, in file order. Default `from`: the leaf.
+	 * An entry whose parent id is unknown ends the path there.
+	 */
 	branchIndices(from: number = this.size - 1): number[] {
 		const path: number[] = [];
 		const seen = new Set<number>();
@@ -295,31 +339,41 @@ export class SessionIndex {
 
 	/** Parse one entry. */
 	readEntry(index: number): SessionEntry {
-		const line = Buffer.allocUnsafe(this.bytes[index]);
-		readExact(this.fd, line, this.offsets[index]);
-		return JSON.parse(line.toString("utf8")) as SessionEntry;
+		return this.readRange(index, index + 1)[0];
 	}
 
-	/** Parse the entries from `start` inclusive to `end` exclusive. Neighbouring lines are read together. */
+	/**
+	 * Parse the entries from `start` inclusive to `end` exclusive. Neighbouring lines are read and
+	 * decoded one block at a time. Throws when the file is shorter than the index says.
+	 */
 	readRange(start: number, end: number): SessionEntry[] {
 		const first = Math.max(0, start);
 		const last = Math.min(this.size, end);
-		const entries: SessionEntry[] = [];
-		let index = first;
-		while (index < last) {
-			let stop = index + 1;
-			while (stop < last && this.offsets[stop - 1] + this.bytes[stop - 1] + 1 === this.offsets[stop]) stop++;
-			const block = Buffer.allocUnsafe(this.offsets[stop - 1] + this.bytes[stop - 1] - this.offsets[index]);
-			const read = readExact(this.fd, block, this.offsets[index]);
-			let cursor = 0;
-			for (let i = index; i < stop; i++) {
-				const lineEnd = Math.min(cursor + this.bytes[i], read);
-				entries.push(JSON.parse(block.toString("utf8", cursor, lineEnd)) as SessionEntry);
-				cursor += this.bytes[i] + 1;
+		if (first >= last) return [];
+		return withFile(this.file, (fd) => {
+			const entries: SessionEntry[] = [];
+			let index = first;
+			while (index < last) {
+				let stop = index + 1;
+				while (
+					stop < last &&
+					this.offsets[stop - 1] + this.bytes[stop - 1] + 1 === this.offsets[stop] &&
+					this.offsets[stop] + this.bytes[stop] - this.offsets[index] <= MAX_DECODE_BYTES
+				) {
+					stop++;
+				}
+				const block = Buffer.allocUnsafe(this.offsets[stop - 1] + this.bytes[stop - 1] - this.offsets[index]);
+				const read = readExact(fd, block, this.offsets[index]);
+				// The lines of one block are contiguous, so each newline in it separates two entries.
+				const lines = block.toString("utf8", 0, read).split("\n");
+				if (read !== block.length || lines.length !== stop - index) {
+					throw new Error(`Session file changed while it was read: ${this.file}`);
+				}
+				for (const line of lines) entries.push(JSON.parse(line) as SessionEntry);
+				index = stop;
 			}
-			index = stop;
-		}
-		return entries;
+			return entries;
+		});
 	}
 
 	/** Parse the last `count` entries. */
@@ -332,14 +386,17 @@ export class SessionIndex {
 		return this.readRange(0, this.size);
 	}
 
-	/** Entry id to label, applied in file order, as `SessionManager.getLabel()` resolves them. */
-	readLabels(): Map<string, string> {
-		const labels = new Map<string, string>();
+	/**
+	 * The latest label entry for each target, applied in file order, as `SessionManager` resolves them.
+	 * A cleared label has no entry here.
+	 */
+	readLabels(): Map<string, LabelEntry> {
+		const labels = new Map<string, LabelEntry>();
 		for (let i = 0; i < this.size; i++) {
 			if (this.types[i] !== LABEL_TYPE) continue;
 			const entry = this.readEntry(i);
 			if (entry.type !== "label" || typeof entry.targetId !== "string") continue;
-			if (entry.label) labels.set(entry.targetId, entry.label);
+			if (entry.label) labels.set(entry.targetId, entry);
 			else labels.delete(entry.targetId);
 		}
 		return labels;
@@ -347,16 +404,22 @@ export class SessionIndex {
 
 	/** Index bytes appended since the last scan. A file that shrank is scanned again in full. */
 	refresh(): void {
-		const size = statSync(this.file).size;
-		if (size === this.fileBytes) return;
-		if (size < this.fileBytes || this.headerValue === null) this.scan(0, 0);
-		else this.scan(this.tailStart, this.tailCount);
-		this.flush();
+		if (statSync(this.file).size === this.fileBytes) return;
+		this.scanFromLastLine();
 	}
 
-	/** Write the sidecar when a scan changed the index and this instance writes sidecars. */
-	private flush(): void {
-		if (this.write && this.dirty && this.isSession) this.save();
+	private saveQuietly(): void {
+		if (!this.dirty) return;
+		try {
+			this.save();
+		} catch {
+			// The sidecar is a cache. Without it the next open scans the file again.
+		}
+	}
+
+	private scanFromLastLine(): void {
+		if (statSync(this.file).size < this.fileBytes || this.headerValue === null) this.scan(0, 0);
+		else this.scan(this.tailStart, this.tailCount);
 	}
 
 	/** Write the sidecar. */
@@ -364,6 +427,7 @@ export class SessionIndex {
 		const headerLine = this.headerValue ? Buffer.from(JSON.stringify(this.headerValue), "utf8") : Buffer.alloc(0);
 		const ids = Buffer.from(this.ids.join(""), "utf8");
 		const out = Buffer.alloc(HEADER_BYTES + headerLine.length + ids.length + this.size * RECORD_BYTES);
+		const stats = statSync(this.file, { bigint: true });
 		out.write(MAGIC, 0, "ascii");
 		out.writeUInt32LE(FORMAT, 8);
 		out.writeUInt32LE(this.headerAt, 12);
@@ -375,6 +439,9 @@ export class SessionIndex {
 		out.writeUInt32LE(this.malformed, 48);
 		out.writeUInt32LE(ids.length, 52);
 		out.writeUInt32LE(this.malformedBeforeTail, 56);
+		out.write(createHash("sha256").update(headerLine).digest("hex"), 64, "hex");
+		out.writeBigUInt64LE(BigInt.asUintN(64, stats.mtimeNs), 96);
+		out.writeBigUInt64LE(BigInt(stats.size), 104);
 		headerLine.copy(out, HEADER_BYTES);
 		ids.copy(out, HEADER_BYTES + headerLine.length);
 		let idStart = 0;
@@ -388,7 +455,7 @@ export class SessionIndex {
 			out.writeUInt32LE(idBytes, at + 20);
 			out.writeUInt8(this.types[i], at + 24);
 			out.writeUInt8(this.roles[i], at + 25);
-			out.writeUInt16LE(this.flags[i], at + 26);
+			out.writeUInt16LE(0, at + 26);
 			idStart += idBytes;
 		}
 		const temporary = `${this.sidecar}.${process.pid}.tmp`;
@@ -397,7 +464,10 @@ export class SessionIndex {
 		this.dirty = false;
 	}
 
-	/** Read a sidecar that matches the file. Returns false when there is none. */
+	/**
+	 * Read a sidecar that fits the file. Returns false when there is none: wrong magic or layout,
+	 * longer than the file, or written for another header line (the file was rewritten in place).
+	 */
 	private loadSidecar(): boolean {
 		if (!existsSync(this.sidecar)) return false;
 		const buffer = readFileSync(this.sidecar);
@@ -408,15 +478,24 @@ export class SessionIndex {
 		const tailStart = Number(buffer.readBigUInt64LE(32));
 		const tailCount = buffer.readUInt32LE(40);
 		const count = buffer.readUInt32LE(44);
-		const malformed = buffer.readUInt32LE(48);
-		const malformedBeforeTail = buffer.readUInt32LE(56);
 		const idBytes = buffer.readUInt32LE(52);
 		const idsAt = HEADER_BYTES + headerBytes;
 		const recordsAt = idsAt + idBytes;
-		const fileSize = statSync(this.file).size;
-		if (buffer.length !== recordsAt + count * RECORD_BYTES || fileBytes > fileSize) return false;
+		if (buffer.length !== recordsAt + count * RECORD_BYTES || fileBytes > statSync(this.file).size) return false;
+		if (headerBytes > bufferConstants.MAX_STRING_LENGTH) return false;
 		const header: unknown = JSON.parse(buffer.toString("utf8", HEADER_BYTES, idsAt));
 		if (!isSessionHeader(header)) return false;
+		const stats = statSync(this.file, { bigint: true });
+		// Same bytes and modification time: nothing was appended or rewritten since the sidecar.
+		// Otherwise the header line must still hash to the stored value, which every rewrite changes.
+		if (
+			BigInt(fileBytes) !== stats.size ||
+			buffer.readBigUInt64LE(96) !== BigInt.asUintN(64, stats.mtimeNs) ||
+			buffer.readBigUInt64LE(104) !== stats.size
+		) {
+			const hash = hashRange(this.file, buffer.readUInt32LE(12), headerBytes);
+			if (hash !== buffer.toString("hex", 64, 96)) return false;
+		}
 		const ids = buffer.toString("utf8", idsAt, recordsAt);
 		this.headerValue = header;
 		this.headerAt = buffer.readUInt32LE(12);
@@ -424,8 +503,8 @@ export class SessionIndex {
 		this.fileBytes = fileBytes;
 		this.tailStart = tailStart;
 		this.tailCount = tailCount;
-		this.malformed = malformed;
-		this.malformedBeforeTail = malformedBeforeTail;
+		this.malformed = buffer.readUInt32LE(48);
+		this.malformedBeforeTail = buffer.readUInt32LE(56);
 		for (let i = 0; i < count; i++) {
 			const at = recordsAt + i * RECORD_BYTES;
 			const idStart = buffer.readUInt32LE(at + 16);
@@ -437,24 +516,24 @@ export class SessionIndex {
 			this.byId.set(id, i);
 			this.types.push(buffer.readUInt8(at + 24));
 			this.roles.push(buffer.readUInt8(at + 25));
-			this.flags.push(buffer.readUInt16LE(at + 26));
 		}
-		this.loadedFromSidecar = true;
+		this.refresh();
 		return true;
 	}
 
 	/** Index the lines from `from`, replacing the last `drop` entries. */
 	private scan(from: number, drop: number): void {
-		this.truncate(this.size - drop);
+		// A scan from the start replaces every entry; a scan from the last line replaces only the open tail.
+		this.truncate(from === 0 ? 0 : this.size - drop);
 		const start = this.size;
 		const parentIds: unknown[] = [];
 		const state = { malformed: 0 };
-		this.dirty = true;
 		let lastOffset = -1;
 		let lastTerminated = true;
 		let lastLineIsEntry = false;
 		let lastLineIsMalformed = false;
 		let duplicateId = false;
+		this.dirty = true;
 		this.fileBytes = scanLines(this.file, from, (scanLine) => {
 			const malformedBefore = state.malformed;
 			const kind = this.accept(scanLine, parentIds, state);
@@ -485,6 +564,10 @@ export class SessionIndex {
 
 	/** Record one line and say what it is. The header is kept, blank and bad lines are skipped. */
 	private accept(scanLine: ScanLine, parentIds: unknown[], state: { malformed: number }): string {
+		if (scanLine.tooLong) {
+			state.malformed++;
+			return SKIPPED;
+		}
 		const text = scanLine.line.toString("utf8");
 		if (!text.trim()) return SKIPPED;
 		let entry: unknown;
@@ -521,7 +604,6 @@ export class SessionIndex {
 		this.ids.push(id);
 		this.types.push(type);
 		this.roles.push(role);
-		this.flags.push(scanLine.terminated ? 0 : FLAG_UNTERMINATED);
 		this.byId.set(id, this.size - 1);
 		parentIds.push(entry.parentId);
 		return duplicate ? DUPLICATE : ENTRY;
@@ -529,16 +611,7 @@ export class SessionIndex {
 
 	/** Drop the last `count` entries. A count of 0 also forgets the header. */
 	private truncate(count: number): void {
-		for (let i = this.size - 1; i >= count; i--) {
-			if (this.byId.get(this.ids[i]) === i) this.byId.delete(this.ids[i]);
-		}
-		this.offsets.length = count;
-		this.bytes.length = count;
-		this.parents.length = count;
-		this.ids.length = count;
-		this.types.length = count;
-		this.roles.length = count;
-		this.flags.length = count;
+		if (count === this.size) return;
 		if (count === 0) {
 			this.headerValue = null;
 			this.headerAt = 0;
@@ -548,5 +621,13 @@ export class SessionIndex {
 			this.tailStart = 0;
 			this.tailCount = 0;
 		}
+		this.byId = new Map();
+		for (let i = 0; i < count; i++) this.byId.set(this.ids[i], i);
+		this.offsets.length = count;
+		this.bytes.length = count;
+		this.parents.length = count;
+		this.ids.length = count;
+		this.types.length = count;
+		this.roles.length = count;
 	}
 }

@@ -69,8 +69,8 @@ describe("session index: offsets and ids beside an append-only transcript", () =
 		expect(index.readTail(3)).toEqual(expected.slice(-3));
 		const leafIndex = index.indexOf(expected.at(-1)!.id);
 		expect(index.branchIndices(leafIndex).map((i) => index.idAt(i))).toEqual(ids(manager.getBranch()));
-		expect([...index.readLabels()]).toEqual([...labelsOf(manager)]);
-		expect(index.readLabels().get(expected[3].id)).toBe("keep");
+		expect([...index.readLabels()].map(([id, entry]) => [id, entry.label])).toEqual([...labelsOf(manager)]);
+		expect(index.readLabels().get(expected[3].id)?.label).toBe("keep");
 		expect(index.readLabels().has(expected[5].id)).toBe(false);
 		let users = 0;
 		let assistants = 0;
@@ -82,7 +82,6 @@ describe("session index: offsets and ids beside an append-only transcript", () =
 		expect(users).toBe(expected.filter((e) => e.type === "message" && e.message.role === "user").length);
 		expect(assistants).toBe(turn);
 		expect(index.sidecarBytes).toBe(statSync(`${file}.idx`).size);
-		index.close();
 	});
 
 	it("extends a sidecar from its last line after an append, and rebuilds it when it is wrong", () => {
@@ -92,7 +91,6 @@ describe("session index: offsets and ids beside an append-only transcript", () =
 		let turn = grow(manager, 100_000);
 		const first = SessionIndex.build(file);
 		const sidecarEntries = first.size;
-		first.close();
 
 		// A writer stopped inside a line. The index covers the file up to that open tail and
 		// reads the broken line again on the next pass, as the loader skips it.
@@ -102,7 +100,6 @@ describe("session index: offsets and ids beside an append-only transcript", () =
 		expect(partial.size).toBe(turn * 2);
 		expect(partial.indexedBytes).toBe(statSync(file).size);
 		expect(partial.malformedLines).toBe(1);
-		partial.close();
 
 		// The loader's repair, then more turns.
 		appendFileSync(file, "\n");
@@ -112,13 +109,11 @@ describe("session index: offsets and ids beside an append-only transcript", () =
 		expect(ids(grown.readAll())).toEqual(ids(loaderEntries(file)));
 		expect(grown.size).toBeGreaterThan(sidecarEntries);
 		expect(grown.malformedLines).toBe(1);
-		grown.close();
 
 		writeFileSync(`${file}.idx`, "not an index");
 		const rebuilt = SessionIndex.open(file);
 		expect(rebuilt.size).toBeGreaterThan(0);
 		expect(ids(rebuilt.readAll())).toEqual(ids(loaderEntries(file)));
-		rebuilt.close();
 	});
 
 	it("reads a file that is not a session as empty, and skips blank and bad lines like the loader", () => {
@@ -131,14 +126,12 @@ describe("session index: offsets and ids beside an append-only transcript", () =
 		const empty = SessionIndex.open(notSession, { write: false });
 		expect(empty.isSession).toBe(false);
 		expect(empty.size).toBe(0);
-		empty.close();
 
 		const gappy = join(dir, "gappy.jsonl");
 		writeFileSync(gappy, `\n${"not json"}\n${header}\n\n${entry(1)}\n   \n${entry(2)}\n`);
 		const index = SessionIndex.build(gappy);
 		expect(index.malformedLines).toBe(1);
 		expect(ids(index.readAll())).toEqual(["l1", "l2"]);
-		index.close();
 	});
 
 	it("opens a 50 MB synthetic session with less retained memory than SessionManager", { timeout: 240_000 }, () => {
@@ -154,7 +147,6 @@ describe("session index: offsets and ids beside an append-only transcript", () =
 		const buildMs = performance.now() - buildStarted;
 		const idxBytes = built.sidecarBytes;
 		const entries = built.size;
-		built.close();
 		expect(idxBytes).toBe(statSync(`${file}.idx`).size);
 		expect(idxBytes).toBeLessThan(bytes / 10);
 
