@@ -163,7 +163,7 @@ import { ExtensionEditorComponent } from "./components/extension-editor.ts";
 import { ExtensionInputComponent } from "./components/extension-input.ts";
 import { ExtensionSelectorComponent } from "./components/extension-selector.ts";
 import { FooterComponent, formatTokens } from "./components/footer.ts";
-import { HistoryContainer, LazyHistoryRow, TranscriptDocument } from "./components/history-window.ts";
+import { HistoryContainer, LazyHistoryRow, TranscriptDocument, visitComponents } from "./components/history-window.ts";
 import { formatKeyText, keyDisplayText, keyHint, keyText, rawKeyHint } from "./components/keybinding-hints.ts";
 import { LoginDialogComponent } from "./components/login-dialog.ts";
 import { createMarkdownTransform } from "./components/markdown-transform.ts";
@@ -2633,13 +2633,10 @@ export class InteractiveMode {
 	}
 
 	private evictRenderCaches(): void {
-		const visit = (component: Component): void => {
+		// A lazy row hides its component from a plain Container walk, so visit through the row.
+		visitComponents(this.chatContainer, (component) => {
 			if (component instanceof ToolExecutionComponent) component.evictRenderCaches();
-			if (component instanceof Container) {
-				for (const child of component.children) visit(child);
-			}
-		};
-		visit(this.chatContainer);
+		});
 		// Frame-diff cache: drop the painted-frame lines through the existing state API so the
 		// next paint does a full repaint of identical output. State captured before this restores
 		// identical identity and content.

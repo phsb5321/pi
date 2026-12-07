@@ -147,6 +147,22 @@ export class LazyHistoryRow implements Component {
 /** The chat history container. `TranscriptDocument` windows its rows; alone it renders like `Container`. */
 export class HistoryContainer extends Container {}
 
+/**
+ * Visit every component under `root`, descending through the component behind a lazy row. A
+ * released row has no component, so there is nothing to visit below it.
+ */
+export function visitComponents(root: Component, visit: (component: Component) => void): void {
+	visit(root);
+	if (root instanceof LazyHistoryRow) {
+		const live = root.live;
+		if (live) visitComponents(live, visit);
+		return;
+	}
+	if (root instanceof Container) {
+		for (const child of root.children) visitComponents(child, visit);
+	}
+}
+
 interface SourceLines {
 	width: number;
 	leaves: Component[];
