@@ -198,4 +198,27 @@ describe("shared session host: commands and abort on an evicted session", () => 
 		expect(loads).toHaveLength(0);
 		expect(lru.liveCount).toBe(0);
 	});
+
+	it("keeps the session pinned across a command when an eviction is queued behind the same load", async () => {
+		const { attachment, lru, sessionFile, loads, started, releaseLoad } = await setup({ gateLoad: true });
+		// The review's sequence: an explicit load, an eviction queued behind it, a command admitted while
+		// the load is pending.
+		const loading = lru.load(attachment.sessionId);
+		await started;
+		const evicting = loading.then(() => lru.evictIdle());
+		const command = attachment.command("/name pinned-owner");
+		releaseLoad();
+		await loading;
+		await evicting;
+		await command;
+
+		expect(loads).toHaveLength(1);
+		expect(loads[0].session.sessionManager.getSessionName()).toBe("pinned-owner");
+		expect(readFileSync(sessionFile, "utf8")).toContain("pinned-owner");
+		// A command never prompts, so no provider call happened.
+		expect(loads[0].eventsOfType("agent_start")).toHaveLength(0);
+		// The pin ends with the command: the idle session is evicted again.
+		expect(await lru.evictIdle()).toBe(1);
+		expect(lru.liveCount).toBe(0);
+	});
 });

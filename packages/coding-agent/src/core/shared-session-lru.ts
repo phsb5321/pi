@@ -240,8 +240,9 @@ class LruSession {
 	 * Cold semantics are explicit, because a stand-in must stay cold to keep the live bound:
 	 * - `messages` and `getCommands()` are reads: a cold stand-in answers `[]` and loads nothing. A cold
 	 *   pane therefore lists the host's own commands; the session's commands appear once it is loaded.
-	 * - `prepareCommand()` loads the session. The host calls it before a command runs, because a command
-	 *   can mutate the session (`/name` appends to the transcript).
+	 * - `prepareCommand()` pins the session and loads it, and returns the release. The host holds the pin
+	 *   across prepare and execute, so an eviction queued behind the same load cannot take the session a
+	 *   command is about to mutate. The caller releases it in a `finally`.
 	 * - the mutating members and the levels a mutation validates against require a loaded session and say
 	 *   so when they are called cold.
 	 * - `abort()` loads only when something can be running.
@@ -254,8 +255,29 @@ class LruSession {
 		return this.live ? this.live.session.getCommands() : [];
 	}
 
-	async prepareCommand(): Promise<void> {
-		await this.ensureLive();
+	/**
+	 * Pin the session and load it for a command; the caller releases the pin when the command ends.
+	 *
+	 * The pin is taken before the load, as `prompt` does: an eviction queued behind the same load would
+	 * otherwise take the session between prepare and the mutation. `evict()` refuses while `busy` is above
+	 * zero, so the pin is the existing seam, not a new one.
+	 */
+	async prepareCommand(): Promise<() => void> {
+		this.busy++;
+		let released = false;
+		const release = () => {
+			if (released) return;
+			released = true;
+			this.busy--;
+			this.lastUsed = Date.now();
+		};
+		try {
+			await this.ensureLive();
+		} catch (error) {
+			release();
+			throw error;
+		}
+		return release;
 	}
 
 	setSessionName(name: string): void {

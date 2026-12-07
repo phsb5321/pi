@@ -70,10 +70,11 @@ export type SharedAttachmentEvent = AgentSessionEvent | { type: "ui_request"; re
 export type SharedHostedSession = Omit<AgentSession, "dispose"> & {
 	dispose(): void | Promise<void>;
 	/**
-	 * Load whatever a command needs before it runs (F8). A direct session needs nothing; an idle-evicted
-	 * stand-in loads the real session here, so a command that mutates it is persisted by its own manager.
+	 * Load and pin whatever a command needs before it runs (F8), and return the release of that pin.
+	 * A direct session needs nothing; an idle-evicted stand-in loads the real session here and keeps it
+	 * pinned, so an eviction queued behind the same load cannot take it between prepare and the mutation.
 	 */
-	readonly prepareCommand?: () => Promise<void>;
+	readonly prepareCommand?: () => Promise<(() => void) | undefined>;
 	/**
 	 * True while the session appends entries only through an attachment's `prompt` (an idle-evicted stand-in).
 	 * The host then reads no entry at attach unless a cursor is given: the end of the replay window is read
@@ -402,12 +403,17 @@ export class SharedSessionHost {
 				// A command can append to the session (a name change is an entry).
 				boundary();
 				if (this.closed || !attached()) throw new Error("Shared client is detached");
-				// A command can mutate the session: a stand-in loads it before the command runs (F8).
-				await session.prepareCommand?.();
-				// That load can outlive this attachment: a replacement may own the seat by now, so the input
-				// is stale. Reject it before anything mutates the session; the replacement keeps its session.
-				if (this.closed || !attached()) throw new Error("Shared client is detached");
-				await runHostCommand(session, text);
+				// A command can mutate the session: a stand-in loads it and pins it before the command runs (F8).
+				const release = await session.prepareCommand?.();
+				try {
+					// That load can outlive this attachment: a replacement may own the seat by now, so the input
+					// is stale. Reject it before anything mutates the session; the replacement keeps its session.
+					if (this.closed || !attached()) throw new Error("Shared client is detached");
+					await runHostCommand(session, text);
+				} finally {
+					// The pin ends with the command, so idle eviction keeps working.
+					release?.();
+				}
 			},
 			abort: async () => {
 				if (this.closed || !attached()) throw new Error("Shared client is detached");
