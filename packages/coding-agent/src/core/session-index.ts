@@ -1,6 +1,16 @@
 import { constants as bufferConstants } from "buffer";
 import { createHash } from "crypto";
-import { closeSync, existsSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from "fs";
+import {
+	closeSync,
+	existsSync,
+	openSync,
+	readFileSync,
+	readSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "fs";
 import type { LabelEntry, SessionEntry, SessionHeader } from "./session-manager.ts";
 
 /**
@@ -219,6 +229,14 @@ export class SessionIndex {
 		index.scan(0, 0);
 		index.save();
 		return index;
+	}
+
+	/**
+	 * Remove the sidecar of a transcript that is being deleted, so that deleting the file leaves no
+	 * `.idx` behind. Only the sidecar of this exact file is removed; the transcript is left to the caller.
+	 */
+	static removeSidecar(file: string): void {
+		rmSync(`${file}.idx`, { force: true });
 	}
 
 	/** The session header, or null when the first parsed line of the file is not one. */

@@ -4,6 +4,7 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	statSync,
@@ -218,6 +219,24 @@ describe("SessionManager indexed open", () => {
 		expect(reopened.getBranchIds()).toEqual(ids(moved));
 		expect(scrollBack(reopened, 4).reverse().flat()).toEqual(moved);
 		expect(isUnloaded(reopened)).toBe(true);
+	});
+
+	it("leaves no sidecar when the file it belongs to is deleted", () => {
+		const { file } = writeBranchedSession(tempDir);
+		const opened = SessionManager.open(file, tempDir);
+		expect(existsSync(`${file}.idx`)).toBe(true);
+		expect(opened.getEntryCount()).toBe(18);
+
+		// What a cancelled switch or a failed import does: delete the transcript, then the sidecar.
+		rmSync(file, { force: true });
+		SessionIndex.removeSidecar(file);
+		expect(readdirSync(tempDir)).toEqual([]);
+
+		// Removing the sidecar of a file that has none, or of another file, deletes nothing else.
+		const other = join(tempDir, "other.jsonl");
+		writeFileSync(other, "{}\n");
+		SessionIndex.removeSidecar(other);
+		expect(readdirSync(tempDir)).toEqual(["other.jsonl"]);
 	});
 
 	it("forgets an append that could not be written, loaded or not", () => {

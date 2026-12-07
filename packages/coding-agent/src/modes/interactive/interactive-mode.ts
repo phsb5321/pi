@@ -119,6 +119,7 @@ import {
 	type MissingSessionCwdChoice,
 	MissingSessionCwdError,
 } from "../../core/session-cwd.ts";
+import { SessionIndex } from "../../core/session-index.ts";
 import {
 	type SessionEntry,
 	SessionManager,
@@ -6216,6 +6217,7 @@ export class InteractiveMode {
 		if (result.cancelled) {
 			// An extension vetoed the switch; drop the fork so cancelling leaves no copy behind.
 			fs.rmSync(forkPath, { force: true });
+			SessionIndex.removeSidecar(forkPath);
 			return result;
 		}
 		this.showStatus(`Forked into new session ${fork.getSessionId()} in ${cwd}`);

@@ -12,6 +12,7 @@ import type {
 import { emitSessionShutdownEvent } from "./extensions/runner.ts";
 import type { CreateAgentSessionResult } from "./sdk.ts";
 import { assertSessionCwdExists } from "./session-cwd.ts";
+import { SessionIndex } from "./session-index.ts";
 import { SessionManager } from "./session-manager.ts";
 
 /**
@@ -410,7 +411,10 @@ export class AgentSessionRuntime {
 			assertSessionCwdExists(sessionManager, this.cwd);
 		} catch (error) {
 			// The import did not happen; drop the copy so a retry with a cwd override or a fork leaves no stray file.
-			if (!sourceAlreadyStored) rmSync(destinationPath, { force: true });
+			if (!sourceAlreadyStored) {
+				rmSync(destinationPath, { force: true });
+				SessionIndex.removeSidecar(destinationPath);
+			}
 			throw error;
 		}
 		await this.teardownCurrent("resume", sessionManager.getSessionFile());
