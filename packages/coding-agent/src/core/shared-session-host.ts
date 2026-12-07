@@ -109,7 +109,7 @@ export interface SharedAttachment {
 	/** The session's current messages, for a presentation that redraws after (re)attach. */
 	messages(): readonly AgentMessage[];
 	prompt(text: string): Promise<void>;
-	/** The commands the host session accepts from this pane (F8). */
+	/** The commands the host session accepts from this pane (F8). Synchronous: it crosses no await, so a stale attachment cannot act here. */
 	commands(): readonly SharedCommand[];
 	/** Run a command line ("/name relay") in the host session (F8). */
 	command(text: string): Promise<void>;
@@ -404,6 +404,9 @@ export class SharedSessionHost {
 				if (this.closed || !attached()) throw new Error("Shared client is detached");
 				// A command can mutate the session: a stand-in loads it before the command runs (F8).
 				await session.prepareCommand?.();
+				// That load can outlive this attachment: a replacement may own the seat by now, so the input
+				// is stale. Reject it before anything mutates the session; the replacement keeps its session.
+				if (this.closed || !attached()) throw new Error("Shared client is detached");
 				await runHostCommand(session, text);
 			},
 			abort: async () => {

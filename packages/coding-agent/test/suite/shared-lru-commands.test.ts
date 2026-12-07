@@ -23,7 +23,7 @@ describe("shared session host: commands and abort on an evicted session", () => 
 		while (cleanups.length > 0) await cleanups.pop()?.();
 	});
 
-	async function setup() {
+	async function setup(options: { gateLoad?: boolean } = {}) {
 		const root = mkdtempSync(join(tmpdir(), "pi-lru-commands-"));
 		cleanups.push(() => rmSync(root, { recursive: true, force: true }));
 		const cwd = join(root, "cwd");
@@ -35,9 +35,19 @@ describe("shared session host: commands and abort on an evicted session", () => 
 		const sessionFile = seed.getSessionFile()!;
 
 		const loads: Harness[] = [];
+		let loadStarted!: () => void;
+		const started = new Promise<void>((resolve) => {
+			loadStarted = resolve;
+		});
+		let releaseLoad!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			releaseLoad = resolve;
+		});
 		const lru = new SessionLru({
 			maxLive: 1,
 			async load(file, context) {
+				loadStarted();
+				if (options.gateLoad) await gate;
 				const harness = await createHarness({
 					cwd: context.cwd,
 					sessionManager: SessionManager.open(file),
@@ -62,7 +72,7 @@ describe("shared session host: commands and abort on an evicted session", () => 
 		cleanups.push(() => {
 			attachment.detach();
 		});
-		return { attachment, lru, sessionFile, loads, cwd };
+		return { attachment, host, credentials, lru, sessionFile, loads, cwd, started, releaseLoad };
 	}
 
 	it("lists the host commands while cold and the session's own commands once loaded", async () => {
@@ -150,5 +160,42 @@ describe("shared session host: commands and abort on an evicted session", () => 
 		loads[0].setResponses([fauxAssistantMessage("an answer")]);
 		await attachment.prompt("a question");
 		expect(attachment.messages().some((message) => getMessageText(message) === "an answer")).toBe(true);
+	});
+
+	it("rejects a command whose load outlived its attachment and leaves the replacement usable", async () => {
+		const { attachment, host, credentials, sessionFile, loads, started, releaseLoad } = await setup({
+			gateLoad: true,
+		});
+		// The old attachment starts a command; the stand-in's load is held.
+		const stale = attachment.command("/name stale-owner-write");
+		await started;
+
+		const cursor = attachment.detach();
+		const replacement = host.attach(credentials, { after: cursor });
+		cleanups.push(() => {
+			replacement.detach();
+		});
+		releaseLoad();
+
+		// The stale input must not mutate the session the replacement now fronts.
+		await expect(stale).rejects.toThrow(/detached/);
+		expect(loads).toHaveLength(1);
+		expect(loads[0].session.sessionManager.getSessionName()).not.toBe("stale-owner-write");
+		expect(readFileSync(sessionFile, "utf8")).not.toContain("stale-owner-write");
+		// Nothing ran: a rejected command starts no agent run, so no provider call happened.
+		expect(loads[0].eventsOfType("agent_start")).toHaveLength(0);
+
+		// The replacement still works and the session was not disposed or closed.
+		await replacement.command("/name fresh-owner");
+		expect(loads[0].session.sessionManager.getSessionName()).toBe("fresh-owner");
+		expect(replacement.commands().map((command) => command.name)).toContain("local-only");
+	});
+
+	it("refuses a command on a detached attachment without loading the session", async () => {
+		const { attachment, loads, lru } = await setup();
+		attachment.detach();
+		await expect(attachment.command("/name late")).rejects.toThrow(/detached/);
+		expect(loads).toHaveLength(0);
+		expect(lru.liveCount).toBe(0);
 	});
 });
