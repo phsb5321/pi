@@ -15,7 +15,12 @@ import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { SharedSessionHost } from "../../src/core/shared-session-host.ts";
+import { PilotOpener } from "../../src/modes/shared-host/pilot-opener.ts";
+import { SharedSocketServer } from "../../src/modes/shared-host/socket-server.ts";
 
+// The presentation is stubbed for this suite. vi.mock is hoisted above the imports, so the real socket
+// server and the real opener below see the stub.
 vi.mock("../../src/modes/shared-host/presentation.ts", () => ({
 	RemoteTerminal: class {
 		columns: number;
@@ -33,9 +38,6 @@ vi.mock("../../src/modes/shared-host/presentation.ts", () => ({
 	presentSharedSession: () => ({ stop: () => {}, redraw: () => {} }),
 }));
 
-const { SharedSocketServer } = await import("../../src/modes/shared-host/socket-server.ts");
-const { PilotOpener } = await import("../../src/modes/shared-host/pilot-opener.ts");
-type SharedSessionHost = import("../../src/core/shared-session-host.ts").SharedSessionHost;
 /** The server's constructor is private, so its instance type comes from the public `listen`. */
 type SocketServer = Awaited<ReturnType<typeof SharedSocketServer.listen>>;
 type Opener = InstanceType<typeof PilotOpener>;
