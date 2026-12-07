@@ -6,7 +6,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { APP_NAME } from "../../../src/config.ts";
 import type { SessionManager } from "../../../src/core/session-manager.ts";
 import { InteractiveMode } from "../../../src/modes/interactive/interactive-mode.ts";
-import { errnoError, type HandlerContext, type InteractiveModePrivates } from "./signal-handler-context.ts";
+import { createHandlerContext, errnoError, type HandlerContext, proto } from "./signal-handler-context.ts";
 
 // Regression for https://github.com/earendil-works/pi/issues/5080
 //
@@ -202,26 +202,6 @@ describe("InteractiveMode.shutdown ordering (#5080)", () => {
 // extensions clean up (session_shutdown) without writing to the terminal, then
 // exit with 129. The error is recorded as a lost terminal, not a crash, so the
 // next start says why pi disappeared without asking for /bug.
-
-const proto = InteractiveMode.prototype as unknown as InteractiveModePrivates;
-
-function createHandlerContext(dispose: () => Promise<void>): HandlerContext {
-	const context: HandlerContext = {
-		isShuttingDown: false,
-		terminalLost: false,
-		signalCleanupHandlers: [],
-		runtimeHost: { dispose: vi.fn(dispose) },
-		shutdown: vi.fn(async () => {}),
-		unregisterSignalHandlers: () => proto.unregisterSignalHandlers.call(context),
-		handleTerminalLost: (error: Error) => proto.handleTerminalLost.call(context, error),
-		uncaughtCrash: (error: Error) => proto.uncaughtCrash.call(context, error),
-		recordCrash: vi.fn(() => true),
-		getCrashExtensionHint: () => undefined,
-		crashReportInstructions: () => "",
-		ui: { stop: vi.fn() },
-	};
-	return context;
-}
 
 describe("lost terminal", () => {
 	let context: HandlerContext | undefined;

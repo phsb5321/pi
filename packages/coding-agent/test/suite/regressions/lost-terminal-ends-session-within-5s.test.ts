@@ -5,16 +5,13 @@ import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { afterEach, expect, test, vi } from "vitest";
 import { emitSessionShutdownEvent } from "../../../src/core/extensions/runner.ts";
 import { SessionManager } from "../../../src/core/session-manager.ts";
-import { InteractiveMode } from "../../../src/modes/interactive/interactive-mode.ts";
 import { createHarness, type Harness } from "../harness.ts";
-import { errnoError, type HandlerContext, type InteractiveModePrivates } from "./signal-handler-context.ts";
+import { createHandlerContext, errnoError, type HandlerContext, proto } from "./signal-handler-context.ts";
 
 // Upstream 1.8.0 (#12701): a lost terminal ends pi like a hangup. Fleet seam: a Herdr pane closed
 // under a seat is a lost terminal. The seat's real session must run its extension cleanup once,
 // leave the transcript on disk, and exit with 129 inside 5 s even when a cleanup handler never
 // returns, so no dead seat lingers for the next census.
-
-const proto = InteractiveMode.prototype as unknown as InteractiveModePrivates;
 
 const tempDirs: string[] = [];
 const harnesses: Harness[] = [];
@@ -62,27 +59,12 @@ function armTerminalLoss(harness: Harness) {
 	vi.useFakeTimers();
 	const exit = vi.spyOn(process, "exit").mockImplementation((() => {}) as typeof process.exit);
 	vi.spyOn(console, "error").mockImplementation(() => {});
-	const ctx: HandlerContext = {
-		isShuttingDown: false,
-		terminalLost: false,
-		signalCleanupHandlers: [],
-		runtimeHost: {
-			dispose: vi.fn(async () => {
-				await emitSessionShutdownEvent(harness.session.extensionRunner, {
-					type: "session_shutdown",
-					reason: "quit",
-				});
-			}),
-		},
-		shutdown: async () => {},
-		unregisterSignalHandlers: () => proto.unregisterSignalHandlers.call(ctx),
-		handleTerminalLost: (error: Error) => proto.handleTerminalLost.call(ctx, error),
-		uncaughtCrash: (error: Error) => proto.uncaughtCrash.call(ctx, error),
-		recordCrash: vi.fn(() => true),
-		getCrashExtensionHint: () => undefined,
-		crashReportInstructions: () => "",
-		ui: { stop: vi.fn() },
-	};
+	const ctx = createHandlerContext(async () => {
+		await emitSessionShutdownEvent(harness.session.extensionRunner, {
+			type: "session_shutdown",
+			reason: "quit",
+		});
+	});
 	context = ctx;
 	proto.registerSignalHandlers.call(ctx);
 	return { ctx, exit };
