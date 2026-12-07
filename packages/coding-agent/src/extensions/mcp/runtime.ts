@@ -52,6 +52,9 @@ const DEFAULT_TIMEOUT_SECONDS = 60;
 const STDERR_TAIL_CHARS = 2_000;
 /** Delays between attempts to connect to an HTTP server that failed with a transient error. */
 const CONNECT_RETRY_DELAYS_MS = [250, 1_000];
+/** A hold re-arms the idle clock at this many times the idle interval, never longer than this. */
+const HOLD_INTERVAL_FACTOR = 4;
+const MAX_HOLD_INTERVAL_MS = 5 * 60_000;
 
 /**
  * `disconnected`: the connection dropped (for example the stdio server exited); the next call
@@ -301,13 +304,39 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		this.idleTimer.unref();
 	}
 
+	/**
+	 * A hold re-arms the idle clock at a longer interval (F13): the hold is a decision to look again
+	 * later, not a decision to stop watching. Without it a hold ends the watch for the whole session.
+	 */
+	private rearmIdle(): void {
+		if (this.idleMs === undefined || this.closed) return;
+		clearTimeout(this.idleTimer);
+		const interval = Math.min(this.idleMs * HOLD_INTERVAL_FACTOR, MAX_HOLD_INTERVAL_MS);
+		this.idleTimer = setTimeout(() => void this.closeIfIdle(), interval);
+		this.idleTimer.unref();
+	}
+
 	private async closeIfIdle(): Promise<void> {
+		if (this.closed) return;
 		const client = this.client;
-		if (!client || this.closed || this.opening) return;
+		// No client: nothing to close, and the next connect arms the clock again.
+		if (!client) return;
+		if (this.opening) {
+			// A connect in progress owns the next check.
+			this.rearmIdle();
+			return;
+		}
 		const optedIn = this.entry.closeWhenIdle === true;
-		if (optedIn && (!this.ownershipKnown || this.uncertainEffects || this.memoryRelease)) return;
+		if (optedIn && (!this.ownershipKnown || this.uncertainEffects || this.memoryRelease)) {
+			this.rearmIdle();
+			return;
+		}
 		const settled = optedIn ? this.isSessionSettled?.() : true;
-		if (settled === undefined) return;
+		if (settled === undefined) {
+			// The session's state is unavailable: hold, and look again later.
+			this.rearmIdle();
+			return;
+		}
 		if (!settled || this.inflight > 0 || this.pendingClosures.size > 0 || (optedIn && this.memoryOwners.size !== 1)) {
 			this.touchIdle();
 			return;
