@@ -1056,6 +1056,21 @@ export class SessionManager {
 	 * on demand from their offsets.
 	 */
 	private unloaded: SessionIndex | null = null;
+	/**
+	 * Ids of the active branch for the indexed state, root to leaf, with a lookup from a file position
+	 * to a branch position. Rebuilt when the index, the number of appended entries or the leaf
+	 * changes, so that scrolling a long session does not walk the whole branch once per page. The
+	 * lookup is one Int32Array over the file positions the index already knows, not a second map.
+	 */
+	private branchCache: {
+		index: SessionIndex;
+		indexSize: number;
+		appended: number;
+		leafId: string | null;
+		ids: string[];
+		/** Branch position of the entry at a file position, -1 when it is not on the branch. */
+		positionByFile: Int32Array;
+	} | null = null;
 
 	private constructor(
 		cwd: string,
@@ -1139,6 +1154,7 @@ export class SessionManager {
 	/** Adopt an index: header, leaf and labels are known; the entries stay on disk. */
 	private _openIndexed(header: SessionHeader, index: SessionIndex): void {
 		this.unloaded = index;
+		this.branchCache = null;
 		this.fileEntries = [header];
 		this.sessionId = header.id;
 		this.byId.clear();
@@ -1167,6 +1183,7 @@ export class SessionManager {
 			throw new Error(`Session file changed since it was opened: ${file}`);
 		}
 		this.unloaded = null;
+		this.branchCache = null;
 		this.fileEntries = entries;
 		this._buildIndex();
 		this.leafId = leafId;
@@ -1192,6 +1209,7 @@ export class SessionManager {
 		};
 		this.fileEntries = [header];
 		this.unloaded = null;
+		this.branchCache = null;
 		this.byId.clear();
 		this.labelsById.clear();
 		this.labelTimestampsById.clear();
@@ -1207,6 +1225,7 @@ export class SessionManager {
 
 	private _loadEntries(entries: FileEntry[], options?: NewSessionOptions): void {
 		this.unloaded = null;
+		this.branchCache = null;
 		const header = entries.find((e) => e.type === "session") as SessionHeader | undefined;
 
 		if (header) {
@@ -1707,6 +1726,60 @@ export class SessionManager {
 	getBranchIds(): string[] {
 		const index = this.unloaded;
 		if (!index) return this.getBranch().map((entry) => entry.id);
+		return this._activeBranchIds(index).ids.slice();
+	}
+
+	/**
+	 * Ids of the active branch of the indexed state, root to leaf, with a position lookup. The list is
+	 * kept until the index, the appended entries or the leaf change; a caller must not mutate it.
+	 */
+	private _activeBranchIds(index: SessionIndex): { ids: string[]; positionByFile: Int32Array } {
+		const cache = this.branchCache;
+		if (
+			cache &&
+			cache.index === index &&
+			cache.indexSize === index.size &&
+			cache.appended === this.byId.size &&
+			cache.leafId === this.leafId
+		) {
+			return cache;
+		}
+		const ids = this._walkBranchIds(index);
+		const positionByFile = new Int32Array(index.size).fill(-1);
+		for (let at = 0; at < ids.length; at++) {
+			const fileAt = index.indexOf(ids[at]);
+			// An entry appended since the open is not in the index: the appended tail is walked on demand.
+			if (fileAt >= 0) positionByFile[fileAt] = at;
+		}
+		this.branchCache = {
+			index,
+			indexSize: index.size,
+			appended: this.byId.size,
+			leafId: this.leafId,
+			ids,
+			positionByFile,
+		};
+		return this.branchCache;
+	}
+
+	/** Position of `id` on the active branch of the indexed state, or -1 when it is not on it. */
+	private _branchPosition(branch: { ids: string[]; positionByFile: Int32Array }, id: string): number {
+		const index = this.unloaded!;
+		const fileAt = index.indexOf(id);
+		if (fileAt >= 0) return branch.positionByFile[fileAt];
+		// Entries appended since the open are the tail of the branch, newest last.
+		let at = branch.ids.length - 1;
+		for (
+			let current = this.leafId;
+			current && this.byId.has(current);
+			current = this.byId.get(current)!.parentId, at--
+		) {
+			if (current === id) return at;
+		}
+		return -1;
+	}
+
+	private _walkBranchIds(index: SessionIndex): string[] {
 		const appended = this.byId;
 		const ids: string[] = [];
 		const seen = new Set<string>();
@@ -1738,10 +1811,12 @@ export class SessionManager {
 		if (count <= 0) return [];
 		const endId = endingAtId === undefined ? this.leafId : endingAtId;
 		if (endId === null) return [];
-		const branch = this.getBranchIds();
-		const end = branch.indexOf(endId);
+		const index = this.unloaded;
+		const branch = index ? this._activeBranchIds(index) : null;
+		const ids = branch ? branch.ids : this.getBranchIds();
+		const end = branch ? this._branchPosition(branch, endId) : ids.indexOf(endId);
 		if (end < 0) throw new Error(`Entry ${endId} is not on the active branch`);
-		return this._readByIds(branch.slice(Math.max(0, end - count + 1), end + 1));
+		return this._readByIds(ids.slice(Math.max(0, end - count + 1), end + 1));
 	}
 
 	/**

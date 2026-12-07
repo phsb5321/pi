@@ -11,7 +11,8 @@ import {
 } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { SessionIndex } from "../../src/core/session-index.ts";
 import { type SessionEntry, SessionManager } from "../../src/core/session-manager.ts";
 import { SessionWriterCustody } from "../../src/core/session-writer-custody.ts";
 import { testFlockPath } from "../flock-fixture.ts";
@@ -167,6 +168,56 @@ describe("SessionManager indexed open", () => {
 		expect(reopened.getLeafId()).toBe(label);
 		expect(reopened.getLabel(all[1].id)).toBe("late");
 		expect(readSessionFileRoles(file).slice(-2)).toEqual(["user", "label"]);
+	});
+
+	it("walks the branch once for a whole scroll, not once per page", () => {
+		const { file } = writeBranchedSession(tempDir);
+		const lazy = SessionManager.open(file, tempDir);
+		const branch = SessionManager.open(file, tempDir).getBranch();
+		const walks = vi.spyOn(SessionIndex.prototype, "branchIndices");
+
+		// 15 entries on the active branch, in pages of 2: eight pages, one walk.
+		const pages = scrollBack(lazy, 2);
+		expect(pages.flat()).toHaveLength(15);
+		expect(pages.reverse().flat()).toEqual(branch);
+		expect(walks.mock.calls.length).toBe(1);
+
+		// A jump that is not the next page reuses the same list.
+		const branchIds = lazy.getBranchIds();
+		expect(lazy.readBranchPage(branchIds[3], 2)).toEqual(branch.slice(2, 4));
+		expect(walks.mock.calls.length).toBe(1);
+		expect(isUnloaded(lazy)).toBe(true);
+		walks.mockRestore();
+	});
+
+	it("rebuilds the branch list when the leaf, the appended entries or the file change", () => {
+		const { file } = writeBranchedSession(tempDir);
+		const lazy = SessionManager.open(file, tempDir);
+		const all = SessionManager.open(file, tempDir).getEntries();
+
+		// A branch move changes the leaf: the list and the pages follow it.
+		lazy.branch(all[5].id);
+		expect(lazy.getBranchIds()).toEqual(ids(all.slice(0, 6)));
+		expect(lazy.readBranchPage()).toEqual(all.slice(0, 6));
+
+		// An append after the move extends the same branch.
+		const appended = lazy.appendMessage(userMsg("after the move"));
+		const moved = [...all.slice(0, 6), lazy.getEntry(appended)!];
+		expect(lazy.getBranchIds()).toEqual(ids(moved));
+		expect(lazy.readBranchPage()).toEqual(moved);
+		expect(lazy.readBranchPage(appended, 2)).toEqual(moved.slice(-2));
+
+		// A leaf reset empties the branch without loading the file.
+		lazy.resetLeaf();
+		expect(lazy.getBranchIds()).toEqual([]);
+		expect(lazy.readBranchPage()).toEqual([]);
+		expect(isUnloaded(lazy)).toBe(true);
+
+		// The next open starts from the leaf the file holds, not from the list this manager cached.
+		const reopened = SessionManager.open(file, tempDir);
+		expect(reopened.getBranchIds()).toEqual(ids(moved));
+		expect(scrollBack(reopened, 4).reverse().flat()).toEqual(moved);
+		expect(isUnloaded(reopened)).toBe(true);
 	});
 
 	it("forgets an append that could not be written, loaded or not", () => {
