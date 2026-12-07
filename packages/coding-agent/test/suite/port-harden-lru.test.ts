@@ -64,11 +64,12 @@ describe("shared host idle eviction: close, lazy replay and reload custody", () 
 			maxLive: options.maxLive ?? 2,
 			async load(sessionFile, context) {
 				await options.gate;
-				const harness: Harness = await createHarness({
+				const open: Parameters<typeof createHarness>[0] = {
 					cwd: context.cwd,
 					sessionManager: SessionManager.open(sessionFile),
 					settings: { compaction: { enabled: false } },
-				});
+				};
+				const harness: Harness = await createHarness(open);
 				harness.setResponses([fauxAssistantMessage("ok")]);
 				const dispose = vi.spyOn(harness.session, "dispose");
 				const release = vi.fn(() => harness.cleanup());
