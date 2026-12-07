@@ -100,7 +100,8 @@ describe("shared pilot host: pi shared-host", () => {
 		const run = pi(hostArgs(seat, { faux: true }), seat.env({}), seat.cwd);
 		expect(run.code).toBe(70);
 		expect(run.stderr).toContain("exited 1 before it listened");
-		expect(readFileSync(join(seat.socketDir, "host.log"), "utf8")).toContain(`locked by host pid ${process.pid}`);
+		// The accepted PORT-HARDEN lock (F10) names the path and the pid that holds it.
+		expect(readFileSync(join(seat.socketDir, "host.log"), "utf8")).toContain(`is held by pid ${process.pid}`);
 		expect(existsSync(join(seat.socketDir, "host.sock"))).toBe(false);
 		// The lock of the live owner is untouched.
 		expect(readFileSync(join(seat.socketDir, "host.sock.lock"), "utf8")).toBe(String(process.pid));

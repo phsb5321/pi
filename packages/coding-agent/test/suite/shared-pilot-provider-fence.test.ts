@@ -137,6 +137,8 @@ function seat(name: string, resolver: (identity: PilotSeatIdentity) => PilotSeat
 		cwd,
 		env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
 		spawnHook: (spawn) => spawn,
+		// No pane is attached in this suite: an extension that asks the pane is refused.
+		requestUI: () => Promise.reject(new Error("no pane is attached")),
 	};
 	return { deps, runtimes, root, sessionFile, context };
 }
