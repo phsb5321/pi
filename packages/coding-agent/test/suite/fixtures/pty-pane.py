@@ -25,7 +25,13 @@ set_size(master, int(os.environ.get("PANE_COLS", "80")), int(os.environ.get("PAN
 pid = os.fork()
 if pid == 0:
     os.close(master)
-    os.login_tty(slave)
+    # os.login_tty needs Python 3.11; the CI image ships 3.10. Its three steps, spelled out.
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    for fd in (0, 1, 2):
+        os.dup2(slave, fd)
+    if slave > 2:
+        os.close(slave)
     os.execvp(sys.argv[1], sys.argv[1:])
 os.close(slave)
 
