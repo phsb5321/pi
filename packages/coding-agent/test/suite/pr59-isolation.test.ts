@@ -3,9 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AgentSessionEvent } from "../../src/core/agent-session.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
-import { SharedSessionHost } from "../../src/core/shared-session-host.ts";
+import { type SharedAttachmentEvent, SharedSessionHost } from "../../src/core/shared-session-host.ts";
 import { createBashTool } from "../../src/core/tools/bash.ts";
 import { createHarness, getMessageText, getToolResult, type Harness } from "./harness.ts";
 
@@ -111,7 +110,7 @@ describe("PR59 independent isolation checks with the faux provider", () => {
 			release.resolve();
 			await running;
 		}
-		const events: AgentSessionEvent[] = [];
+		const events: SharedAttachmentEvent[] = [];
 		next.subscribe((event) => events.push(event));
 		expect(JSON.stringify(a.session.messages)).toContain("reply between attach and subscribe");
 		expect(JSON.stringify([next.missed, events])).toContain("reply between attach and subscribe");

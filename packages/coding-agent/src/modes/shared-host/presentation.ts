@@ -22,7 +22,7 @@ import {
 	Text,
 	TuiMainScreen,
 } from "@earendil-works/pi-tui";
-import type { SharedAttachment } from "../../core/shared-session-host.ts";
+import type { SharedAttachment, SharedUiAnswer, SharedUiRequest } from "../../core/shared-session-host.ts";
 import { AssistantMessageComponent } from "../interactive/components/assistant-message.ts";
 import { UserMessageComponent } from "../interactive/components/user-message.ts";
 import { getEditorTheme } from "../interactive/theme/theme.ts";
@@ -123,8 +123,35 @@ export class RemoteTerminal implements Terminal {
 /** Chat components kept on a pane's screen. */
 const CHAT_LIMIT = 20;
 
+/** The key that stops the running turn in a relay pane. */
+const ABORT_KEY = "\x03";
+
+/** The question a host asks its pane, as the pane shows it. */
+function questionText(request: SharedUiRequest): string {
+	if (request.method === "confirm") return `? ${request.title}: ${request.message ?? "confirm?"} (y/n)`;
+	if (request.method === "select") return `? ${request.title}: ${request.options.join(", ")} (number)`;
+	return `? ${request.title} (text)`;
+}
+
+/** The pane's answer to a question. An unreadable answer is a refusal. */
+function answerOf(request: SharedUiRequest, text: string): SharedUiAnswer {
+	if (request.method === "confirm") {
+		const yes = /^(y|yes|true)$/i.test(text);
+		return { confirmed: yes };
+	}
+	if (request.method === "select") {
+		const index = Number.parseInt(text, 10);
+		if (Number.isInteger(index) && index >= 1 && index <= request.options.length) return { index: index - 1 };
+		const found = request.options.findIndex((option) => option.toLowerCase() === text.toLowerCase());
+		return { index: found >= 0 ? found : -1 };
+	}
+	return { text };
+}
+
 export interface SharedPresentation {
 	stop(): void;
+	/** Repaint the whole screen, for a transport that dropped frames while its relay was not reading. */
+	redraw(): void;
 }
 
 /** Draw `attachment` on `terminal` until `stop()`. Requires an initialized theme (`initTheme`). */
@@ -138,6 +165,10 @@ export function presentSharedSession(attachment: SharedAttachment, terminal: Ter
 	ui.setFocus(editor);
 
 	let streaming: AssistantMessageComponent | undefined;
+	/** The tool rows of the running turn, by tool call id. */
+	const toolRows = new Map<string, Text>();
+	/** The question the host asked, waiting for the pane's answer. */
+	let pendingQuestion: { request: SharedUiRequest; row: Text; text: string } | undefined;
 	const add = (component: Component) => {
 		chat.addChild(component);
 		// A pane shows its recent turns; the transcript stays in the session, not in the screen.
@@ -171,24 +202,66 @@ export function presentSharedSession(attachment: SharedAttachment, terminal: Ter
 			} else {
 				addMessage(event.message);
 			}
+		} else if (event.type === "tool_execution_start") {
+			// A tool row, so the pane shows what the host is running (F8).
+			const row = new Text(`> ${event.toolName}`);
+			toolRows.set(event.toolCallId, row);
+			add(row);
+		} else if (event.type === "tool_execution_end") {
+			const row = toolRows.get(event.toolCallId);
+			if (row) row.setText(`${event.isError ? "x" : "v"} ${event.toolName}`);
+		} else if (event.type === "ui_request") {
+			// A question from the host: the pane answers it in the editor (F8).
+			const text = questionText(event.request);
+			const row = new Text(text);
+			pendingQuestion = { request: event.request, row, text };
+			add(row);
 		}
 		ui.requestRender();
 	});
 
 	editor.onSubmit = (text) => {
-		if (!text.trim()) return;
+		const submitted = text.trim();
+		if (pendingQuestion) {
+			// The editor answers the host's question until it is answered (F8).
+			const question = pendingQuestion;
+			pendingQuestion = undefined;
+			editor.setText("");
+			question.row.setText(`${question.text} -> ${submitted}`);
+			attachment.answer(question.request.id, answerOf(question.request, submitted));
+			ui.requestRender();
+			return;
+		}
+		if (!submitted) return;
 		editor.setText("");
-		attachment.prompt(text).catch((error: unknown) => {
+		// A command line reaches the host; everything else is a prompt (F8).
+		const run = submitted.startsWith("/") ? attachment.command(submitted) : attachment.prompt(submitted);
+		run.catch((error: unknown) => {
 			add(new Text(`error: ${error instanceof Error ? error.message : String(error)}`));
 			ui.requestRender();
 		});
 	};
 
+	// The abort key stops the running turn in the host (F8).
+	const removeInputListener = ui.addInputListener((data) => {
+		if (data !== ABORT_KEY) return undefined;
+		attachment.abort().catch((error: unknown) => {
+			add(new Text(`error: ${error instanceof Error ? error.message : String(error)}`));
+			ui.requestRender();
+		});
+		return { consume: true };
+	});
+
 	ui.start();
 	return {
 		stop() {
+			removeInputListener();
 			unsubscribe();
 			ui.stop();
+		},
+		redraw() {
+			// A forced render resets the diff against the last frame, which the relay did not receive.
+			ui.requestRender(true);
 		},
 	};
 }

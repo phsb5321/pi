@@ -7,9 +7,12 @@ import { runInNewContext } from "node:vm";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import type { FauxResponseStep } from "@earendil-works/pi-ai/compat";
 import { afterEach, describe, expect, it } from "vitest";
-import type { AgentSessionEvent } from "../../src/core/agent-session.ts";
 import { type SessionEntry, SessionManager } from "../../src/core/session-manager.ts";
-import { type SharedAttachment, SharedSessionHost } from "../../src/core/shared-session-host.ts";
+import {
+	type SharedAttachment,
+	type SharedAttachmentEvent,
+	SharedSessionHost,
+} from "../../src/core/shared-session-host.ts";
 import { SessionLru } from "../../src/core/shared-session-lru.ts";
 import { createHarness, getMessageText } from "./harness.ts";
 
@@ -150,7 +153,7 @@ describe("shared session host: idle sessions are evicted and reload losslessly",
 		// Input to one pane: it answers, and its transcript is what it was before eviction.
 		const k = 137;
 		answers.set(files[k], [fauxAssistantMessage("answer after reload")]);
-		const events: AgentSessionEvent[] = [];
+		const events: SharedAttachmentEvent[] = [];
 		attachments[k].subscribe((event) => events.push(event));
 		await attachments[k].prompt("are you there");
 		expect(lru.liveCount).toBe(1);
