@@ -26,17 +26,20 @@
  * Reload custody (PORT-HARDEN F7): the file's size and mtime are recorded at eviction. A reload of a file
  * that changed since then is refused: another process may hold it, and loading it would be a second writer.
  *
- * ponytail: the stand-in implements only the AgentSession members SharedSessionHost uses
+ * ponytail: the stand-in implements the AgentSession members SharedSessionHost uses
  * (sessionId, sessionManager.getSessionId/getCwd/getEntries, subscribe, prompt, waitForIdle,
- * dispose), and is cast to AgentSession. A structural `SharedHostedSession` type for
+ * dispose, messages, getCommands, prepareCommand, setSessionName, getAvailableThinkingLevels,
+ * setThinkingLevel, abort), and is cast to AgentSession. A structural `SharedHostedSession` type for
  * `register.open` in shared-session-host.ts removes the cast; that change is requested from the
  * host owner. Entry reads of a cold session load the file transiently.
  */
 import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
+import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { AgentSession, AgentSessionEvent, AgentSessionEventListener } from "./agent-session.ts";
 import { SessionIndex } from "./session-index.ts";
 import type { SessionEntry, SessionHeader } from "./session-manager.ts";
 import type { SharedClientContext, SharedHostedSession } from "./shared-session-host.ts";
+import type { SlashCommandInfo } from "./slash-commands.ts";
 
 export interface SessionLruLoad {
 	/** A session whose SessionManager was opened on the given file. */
@@ -229,6 +232,57 @@ class LruSession {
 	subscribe(listener: AgentSessionEventListener): () => void {
 		this.listeners.add(listener);
 		return () => this.listeners.delete(listener);
+	}
+
+	/**
+	 * PORT-HARDEN F8: the members a host command uses.
+	 *
+	 * Cold semantics are explicit, because a stand-in must stay cold to keep the live bound:
+	 * - `messages` and `getCommands()` are reads: a cold stand-in answers `[]` and loads nothing. A cold
+	 *   pane therefore lists the host's own commands; the session's commands appear once it is loaded.
+	 * - `prepareCommand()` loads the session. The host calls it before a command runs, because a command
+	 *   can mutate the session (`/name` appends to the transcript).
+	 * - the mutating members and the levels a mutation validates against require a loaded session and say
+	 *   so when they are called cold.
+	 * - `abort()` loads only when something can be running.
+	 */
+	get messages(): AgentMessage[] {
+		return this.live ? this.live.session.messages : [];
+	}
+
+	getCommands(): SlashCommandInfo[] {
+		return this.live ? this.live.session.getCommands() : [];
+	}
+
+	async prepareCommand(): Promise<void> {
+		await this.ensureLive();
+	}
+
+	setSessionName(name: string): void {
+		this.requireLive("setSessionName").session.setSessionName(name);
+	}
+
+	getAvailableThinkingLevels(): ThinkingLevel[] {
+		return this.requireLive("getAvailableThinkingLevels").session.getAvailableThinkingLevels();
+	}
+
+	setThinkingLevel(level: ThinkingLevel, options?: Parameters<AgentSession["setThinkingLevel"]>[1]): void {
+		this.requireLive("setThinkingLevel").session.setThinkingLevel(level, options);
+	}
+
+	async abort(): Promise<void> {
+		// A cold stand-in cannot have a running turn: eviction needs an idle session, and a prompt in
+		// flight keeps `busy` above zero or a load pending. Loading a session to abort nothing would
+		// break the live bound.
+		if (!this.live && this.busy === 0 && !this.loading) return;
+		const live = await this.ensureLive();
+		await live.session.abort();
+	}
+
+	/** The loaded session, or a named error: a mutation on a cold stand-in is never silently dropped. */
+	private requireLive(what: string): Live {
+		if (!this.live) throw new Error(`Session ${this.sessionId} is cold: prepareCommand() loads it before ${what}`);
+		return this.live;
 	}
 
 	prompt(text: string): Promise<void> {

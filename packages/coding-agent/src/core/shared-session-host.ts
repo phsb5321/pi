@@ -70,6 +70,11 @@ export type SharedAttachmentEvent = AgentSessionEvent | { type: "ui_request"; re
 export type SharedHostedSession = Omit<AgentSession, "dispose"> & {
 	dispose(): void | Promise<void>;
 	/**
+	 * Load whatever a command needs before it runs (F8). A direct session needs nothing; an idle-evicted
+	 * stand-in loads the real session here, so a command that mutates it is persisted by its own manager.
+	 */
+	readonly prepareCommand?: () => Promise<void>;
+	/**
 	 * True while the session appends entries only through an attachment's `prompt` (an idle-evicted stand-in).
 	 * The host then reads no entry at attach unless a cursor is given: the end of the replay window is read
 	 * when `missed` is first read or the first prompt starts, and the tail comes from `getEntryTail`.
@@ -397,6 +402,8 @@ export class SharedSessionHost {
 				// A command can append to the session (a name change is an entry).
 				boundary();
 				if (this.closed || !attached()) throw new Error("Shared client is detached");
+				// A command can mutate the session: a stand-in loads it before the command runs (F8).
+				await session.prepareCommand?.();
 				await runHostCommand(session, text);
 			},
 			abort: async () => {
