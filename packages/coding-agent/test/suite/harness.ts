@@ -112,7 +112,8 @@ export interface HarnessOptions {
 	provider?: string;
 	models?: FauxModelDefinition[];
 	settings?: Partial<Settings>;
-	tools?: AgentTool[];
+	/** Tools to expose to the session. `AgentTool<any>` accepts schema-backed tools such as the TypeBox tools from `src/core/tools`. */
+	tools?: AgentTool<any>[];
 	initialActiveToolNames?: string[];
 	allowedToolNames?: string[];
 	excludedToolNames?: string[];
