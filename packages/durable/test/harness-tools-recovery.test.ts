@@ -86,7 +86,7 @@ async function toolTaskId(harness: Harness): Promise<TaskId> {
  * `started` resolves once the output is committed; a close stores it.
  */
 function blockingTool(name: string, extra: Partial<ToolRegistration> = {}) {
-	const started = deferred();
+	const started = deferred<TaskId>();
 	const state = { runs: 0, blocking: 1 };
 	const registration = tool(
 		name,
@@ -95,7 +95,7 @@ function blockingTool(name: string, extra: Partial<ToolRegistration> = {}) {
 			api.output(`run ${state.runs}\n`);
 			await api.details({ run: state.runs }, callContext);
 			if (state.runs <= state.blocking) {
-				started.resolve();
+				started.resolve(api.taskId);
 				await aborted(callContext.abortSignal!);
 			}
 			return {};
@@ -114,14 +114,14 @@ describe("tool recovery", () => {
 		setup.faux.setResponses([call("work"), DONE]);
 		let opened = await open(path, setup);
 		const id = (await opened.root.submit({ type: "input", content: "go" }, context)).id;
-		await started.promise;
-		const taskId = await toolTaskId(opened.harness);
+		const taskId = await started.promise;
 		await opened.harness.close(context);
 
-		opened = await open(path, setup);
+		opened = await openChat(await openNodeSqliteStorage(path), setup);
 		expect((await opened.harness.getTask(taskId, context))?.state).toMatchObject({
 			checkpoint: { phase: "execute", arguments: {}, replay: "unsafe" },
 		});
+		opened.harness.resume();
 		expect((await (await opened.harness.submission(id, context))!.wait(context)).status).toBe("done");
 		expect(state.runs).toBe(1);
 		const [result] = results(await allEntries(opened.root));
