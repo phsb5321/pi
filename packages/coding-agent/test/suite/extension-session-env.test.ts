@@ -1,4 +1,5 @@
-import { fauxAssistantMessage, fauxToolCall, Type } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionContext, InlineExtension } from "../../src/core/extensions/index.ts";
 import { createTestExtensionsResult, createTestResourceLoader } from "../utilities.ts";
