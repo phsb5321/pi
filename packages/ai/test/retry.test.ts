@@ -18,7 +18,66 @@ const azurePeakLoadError =
 const codexConnectionLimitError =
 	"Codex error: Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue.";
 
+const miniMaxUsageLimitErrors = [
+	'429 {"type":"error","error":{"type":"rate_limit_error","message":"Token Plan usage limit reached: Upgrade your Token Plan or purchase Credits for more usage. (2056)"}}',
+	'429 {"type":"error","error":{"type":"rate_limit_error","message":"Usage limit reached and credit auto-consumption is disabled. (2067)"}}',
+	'429 {"base_resp":{"status_code":2056,"status_msg":"Usage limit reached"}}',
+	'429 {"error":{"code":"2067","message":"Usage limit reached"}}',
+	'429 {"error":{"code":2067,"message":"Usage limit reached"}}',
+	'429 {"base_resp":{"status_code":"2056","status_msg":"Usage limit reached"}}',
+	'429 {"error":{"message":"使用量已达上限 (2056)"}}',
+	"429 Token Plan usage limit reached. (2056)",
+	"429 Usage limit reached. (2067)",
+];
+const miniMaxTransientErrors = [
+	'429 {"type":"error","error":{"type":"rate_limit_error","message":"rate limit exceeded(TPM) (1039)"}}',
+	'429 {"type":"error","error":{"type":"rate_limit_error","message":"M Plan rate limit exceeded (2062)"}}',
+];
+
 describe("provider retry classification", () => {
+	it.each(["minimax", "minimax-cn"] as const)("keeps %s usage limits terminal", (provider) => {
+		// PIM12: account allowance exhaustion must not follow the generic 429 retry path.
+		for (const errorMessage of miniMaxUsageLimitErrors) {
+			expect(
+				isRetryableAssistantError({ ...fauxAssistantMessage("", { stopReason: "error", errorMessage }), provider }),
+			).toBe(false);
+		}
+	});
+
+	it.each(["minimax", "minimax-cn"] as const)("keeps %s transient throttles retryable", (provider) => {
+		for (const errorMessage of miniMaxTransientErrors) {
+			expect(
+				isRetryableAssistantError({ ...fauxAssistantMessage("", { stopReason: "error", errorMessage }), provider }),
+			).toBe(true);
+		}
+	});
+
+	it.each(["anthropic", "openai"] as const)("does not apply MiniMax quota codes to %s", (provider) => {
+		for (const errorMessage of miniMaxUsageLimitErrors) {
+			expect(
+				isRetryableAssistantError({ ...fauxAssistantMessage("", { stopReason: "error", errorMessage }), provider }),
+			).toBe(true);
+		}
+	});
+
+	it.each([
+		'429 {"error":{"message":"rate limit exceeded (1039)"},"request_id":"req_(2056)"}',
+		'429 {"error":{"message":"rate limit exceeded (1039)"},"request_id":"2067"}',
+		'429 {"error":{"code":"20560","message":"rate limit"}}',
+		'429 {"error":{"code":20670,"message":"rate limit"}}',
+		'429 {"error":{"code":"2056-extra","message":"rate limit"}}',
+		'429 {"error":{"message":"rate limit (20560)"}}',
+		'429 {"error":{"message":"Request 2067 hit rate limit"}}',
+		'429 {"error":{"message":"Request (2056) hit rate limit (1039)"}}',
+	])("does not treat unrelated numbers as MiniMax quota codes: %s", (errorMessage) => {
+		expect(
+			isRetryableAssistantError({
+				...fauxAssistantMessage("", { stopReason: "error", errorMessage }),
+				provider: "minimax",
+			}),
+		).toBe(true);
+	});
+
 	// Regression for #12124: the Codex WebSocket lifetime limit is recoverable on a fresh connection.
 	it.each([codexConnectionLimitError, "Codex error: websocket_connection_limit_reached"])(
 		"matches the Codex websocket connection lifetime limit: %s",
@@ -286,6 +345,67 @@ describe("retryDelayMs", () => {
 describe("retryAssistantCall", () => {
 	const disabled: RetryPolicy = { enabled: false, maxRetries: 3, baseDelayMs: 0 };
 	const enabled: RetryPolicy = { enabled: true, maxRetries: 3, baseDelayMs: 0 };
+
+	it.each(["minimax", "minimax-cn"] as const)(
+		"returns %s quota failures unchanged without retrying",
+		async (provider) => {
+			for (const errorMessage of miniMaxUsageLimitErrors.slice(0, 2)) {
+				const response = {
+					...fauxAssistantMessage("retained partial response", { stopReason: "error", errorMessage }),
+					provider,
+				};
+				const produce = vi.fn(async () => response);
+				const onRetryScheduled = vi.fn();
+				const onRetryFinished = vi.fn();
+
+				const result = await retryAssistantCall(produce, enabled, undefined, { onRetryScheduled, onRetryFinished });
+
+				expect(result).toBe(response);
+				expect(produce).toHaveBeenCalledTimes(1);
+				expect(onRetryScheduled).not.toHaveBeenCalled();
+				expect(onRetryFinished).not.toHaveBeenCalled();
+			}
+		},
+	);
+
+	it.each(miniMaxTransientErrors)("keeps MiniMax transient retries bounded: %s", async (errorMessage) => {
+		const response = { ...fauxAssistantMessage("", { stopReason: "error", errorMessage }), provider: "minimax" };
+		const produce = vi.fn(async () => response);
+		const onRetryScheduled = vi.fn();
+		const onRetryFinished = vi.fn();
+		const policy: RetryPolicy = { enabled: true, maxRetries: 2, baseDelayMs: 0 };
+
+		const result = await retryAssistantCall(produce, policy, undefined, { onRetryScheduled, onRetryFinished });
+
+		expect(result).toBe(response);
+		expect(produce).toHaveBeenCalledTimes(3);
+		expect(onRetryScheduled).toHaveBeenCalledTimes(2);
+		expect(onRetryFinished).toHaveBeenCalledWith(false, 2, errorMessage);
+	});
+
+	it("stops a MiniMax transient retry when the next response exhausts the allowance", async () => {
+		const throttle = {
+			...fauxAssistantMessage("", { stopReason: "error", errorMessage: miniMaxTransientErrors[0] }),
+			provider: "minimax",
+		};
+		const quota = {
+			...fauxAssistantMessage("retained partial response", {
+				stopReason: "error",
+				errorMessage: miniMaxUsageLimitErrors[0],
+			}),
+			provider: "minimax",
+		};
+		const produce = vi.fn().mockResolvedValueOnce(throttle).mockResolvedValue(quota);
+		const onRetryScheduled = vi.fn();
+		const onRetryFinished = vi.fn();
+
+		const result = await retryAssistantCall(produce, enabled, undefined, { onRetryScheduled, onRetryFinished });
+
+		expect(result).toBe(quota);
+		expect(produce).toHaveBeenCalledTimes(2);
+		expect(onRetryScheduled).toHaveBeenCalledTimes(1);
+		expect(onRetryFinished).toHaveBeenCalledWith(false, 1, quota.errorMessage);
+	});
 
 	it("returns a successful response immediately without retrying", async () => {
 		const produce = vi.fn(async () => fauxAssistantMessage("ok"));
