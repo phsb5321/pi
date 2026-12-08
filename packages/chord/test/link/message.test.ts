@@ -1040,9 +1040,16 @@ describe("the binary codec's medium strings", () => {
 			medium.push(encode(4_095));
 			long.push(encode(4_096));
 		}
+		// The medians sort in place, so the samples are kept as measured, for a failure's message only.
+		const mediumSamples = [...medium];
+		const longSamples = [...long];
 		const median = (list: number[]) => list.sort((a, b) => a - b)[5]!;
+		const mediumMedian = median(medium);
+		const longMedian = median(long);
+		// Collected outside every timed section, so a failure can tell cost from scheduling.
+		const diagnostics = `node ${process.version}; medium (4,095) samples ms [${mediumSamples.join(", ")}]; long (4,096) samples ms [${longSamples.join(", ")}]; medians ${mediumMedian} / ${longMedian} = ${mediumMedian / longMedian}; each sample encodes 2,000 messages; 10 warm-up pairs then 11 measured pairs, medium first`;
 		// Unit by unit (a loop over the text) this was 3 times as long; with an encoded copy 1.3 times.
-		expect(median(medium) / median(long)).toBeLessThan(2);
+		expect(mediumMedian / longMedian, diagnostics).toBeLessThan(2);
 	});
 });
 

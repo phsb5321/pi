@@ -791,11 +791,15 @@ describe("durable code mode", () => {
 	it("delivers a result only after its journal commit", async () => {
 		const storage = new ControlledStorage();
 		const seen: string[] = [];
+		// The first call's arrival is an event, not a polling budget: `reached` is resolved in the same
+		// synchronous turn that records the marker, before `failNextCommit` is armed.
+		const firstCall = { reached: deferred() };
 		const chat = codemodeChat([
 			{
 				name: "first",
 				execute: async () => {
 					seen.push("first");
+					firstCall.reached.resolve();
 					// The next commit is this result's journal commit: it never lands.
 					storage.failNextCommit(new Error("lost"));
 					return 1;
@@ -812,11 +816,14 @@ describe("durable code mode", () => {
 		chat.holds.block = false;
 		chat.setup.faux.setResponses([script(`await first(); await second();`), DONE]);
 		const { harness, root } = await openChat(storage, chat.setup);
-		await root.submit({ type: "input", content: "go" }, context);
-		await eventually(() => seen.includes("first"));
-		await new Promise((resolve) => setTimeout(resolve, 100));
-		expect(seen).toEqual(["first"]);
-		await harness.close(context).catch(() => {});
+		try {
+			await root.submit({ type: "input", content: "go" }, context);
+			await firstCall.reached.promise;
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			expect(seen).toEqual(["first"]);
+		} finally {
+			await harness.close(context).catch(() => {});
+		}
 	});
 
 	it("refuses to resume when the sandbox's fingerprint or the code mode version changed", async () => {
