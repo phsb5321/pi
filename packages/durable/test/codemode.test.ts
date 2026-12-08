@@ -15,7 +15,7 @@ import {
 	type ToolTaskInput,
 } from "@earendil-works/pi-durable";
 import { bool, num, obj, opt, str } from "@earendil-works/pi-schema";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished } from "vitest";
 import {
 	type CodemodeGlobal,
 	CodemodeJournalDoc,
@@ -816,13 +816,22 @@ describe("durable code mode", () => {
 		chat.holds.block = false;
 		chat.setup.faux.setResponses([script(`await first(); await second();`), DONE]);
 		const { harness, root } = await openChat(storage, chat.setup);
+		// The runner rejects its timeout wrapper without settling this test's own await, so `finally` cannot
+		// run when the first call never arrives. Close once from the test lifecycle as well.
+		let closed = false;
+		const closeOnce = async () => {
+			if (closed) return;
+			closed = true;
+			await harness.close(context).catch(() => {});
+		};
+		onTestFinished(closeOnce);
 		try {
 			await root.submit({ type: "input", content: "go" }, context);
 			await firstCall.reached.promise;
 			await new Promise((resolve) => setTimeout(resolve, 100));
 			expect(seen).toEqual(["first"]);
 		} finally {
-			await harness.close(context).catch(() => {});
+			await closeOnce();
 		}
 	});
 
