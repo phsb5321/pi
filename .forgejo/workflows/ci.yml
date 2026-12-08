@@ -130,7 +130,7 @@ jobs:
           GH_REPO: phsb5321/pi
           GH_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           LOG_TITLE: "forgejo build-check-test failed"
-          LOG_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          LOG_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_number }}
         run: bash scripts/forgejo-gh-failure-log.sh
 
   generate:
