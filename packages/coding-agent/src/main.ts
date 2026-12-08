@@ -603,6 +603,11 @@ export interface MainOptions {
 	extensionFactories?: InlineExtension[];
 }
 
+// Loaded only when a shared-host door is asked for: a standalone pi never loads the host code.
+function loadSharedHostCommand() {
+	return import("./modes/shared-host/cli.ts");
+}
+
 export async function main(cliArgs: string[], options?: MainOptions) {
 	resetTimings();
 	// First, before anything reads the agent dir, and before subcommands are recognized so the flag works with them.
@@ -624,6 +629,12 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	if (offlineMode) {
 		process.env.PI_OFFLINE = "1";
 		process.env.PI_SKIP_VERSION_CHECK = "1";
+	}
+	// Shared host (opt-in): `pi shared-host` starts the host, `pi --shared-host <socket> --session <file>`
+	// makes this pane a relay of it. The door is loaded only here, so a standalone pi never loads the host.
+	if (args[0] === "shared-host" || args.includes("--shared-host")) {
+		const { runSharedHostCommand } = await loadSharedHostCommand();
+		process.exit(await runSharedHostCommand(args));
 	}
 
 	if (await runAuthCommand(args)) {

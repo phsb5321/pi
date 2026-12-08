@@ -25,7 +25,7 @@ describe("shared host thin client: relays in ptys", () => {
 		const wrongFile = join(root, "wrong.grant");
 		writeFileSync(wrongFile, "0".repeat(64));
 		const wrong = pane(wrongFile);
-		expect(await wrong.exited).toBe(0);
+		expect(await wrong.exited).toBe(77);
 		expect(wrong.text()).toContain("grant refused");
 
 		const attached = pane(grantFile);
@@ -35,12 +35,12 @@ describe("shared host thin client: relays in ptys", () => {
 		const reusedFile = join(root, "reused.grant");
 		writeFileSync(reusedFile, token);
 		const reused = pane(reusedFile);
-		expect(await reused.exited).toBe(0);
+		expect(await reused.exited).toBe(77);
 		expect(reused.text()).toContain("grant refused");
 
 		// A valid second grant for an attached client is refused by the host, not by the grant.
 		const second = pane(grant("a"));
-		expect(await second.exited).toBe(0);
+		expect(await second.exited).toBe(77);
 		expect(second.text()).toContain("already attached");
 		expect(server.size("a")).toEqual({ columns: 80, rows: 24 });
 	});

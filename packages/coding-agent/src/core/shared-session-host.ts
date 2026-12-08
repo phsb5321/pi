@@ -227,7 +227,8 @@ export class SharedSessionHost {
 		this.options = options;
 	}
 
-	async register(registration: SharedClientRegistration): Promise<void> {
+	/** Registers a client and opens its session. Resolves to the session id. */
+	async register(registration: SharedClientRegistration): Promise<string> {
 		const { clientId, secret, cwd } = registration;
 		if (this.closed) throw new Error("Shared host is closed");
 		if (!clientId || !secret || !cwd) throw new Error("Shared client registration needs clientId, secret and cwd");
@@ -237,14 +238,14 @@ export class SharedSessionHost {
 		const running = this.registerNow(registration);
 		this.pending.add(running);
 		try {
-			await running;
+			return await running;
 		} finally {
 			this.pending.delete(running);
 			this.registering.delete(clientId);
 		}
 	}
 
-	private async registerNow(registration: SharedClientRegistration): Promise<void> {
+	private async registerNow(registration: SharedClientRegistration): Promise<string> {
 		const { clientId, secret, cwd } = registration;
 		const env: Record<string, string> = {};
 		for (const [key, value] of Object.entries(registration.env)) if (value !== undefined) env[key] = value;
@@ -287,6 +288,12 @@ export class SharedSessionHost {
 			pendingUI: new Map(),
 		};
 		this.clients.set(clientId, hosted);
+		return session.sessionManager.getSessionId();
+	}
+
+	/** Whether a client currently has an attachment. */
+	isAttached(clientId: string): boolean {
+		return this.clients.get(clientId)?.current !== undefined;
 	}
 
 	private deliver(hosted: HostedClient, event: SharedAttachmentEvent): void {

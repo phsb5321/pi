@@ -6,6 +6,11 @@
  * token's SHA-256. The relay sends "<token> <cols> <rows>\n" first. The grant is consumed before anything
  * else happens; an unknown, reused or expired token gets the same refusal.
  *
+ * Seating: a pane that has no grant yet sends "open <json>\n". The host answers "ok <grant-file>\n" or
+ * "refused <reason>\n" and closes; the pane then attaches with that grant. "status\n" answers one JSON
+ * line. Both are admitted by the socket's owner-only permissions, like the grant files. A control line
+ * carries the pane's environment, so it is bounded by MAX_FIRST_LINE_BYTES; a hello line stays short.
+ *
  * After admission the relay sends frames [type u8][len u16 BE][payload]: 'd' input bytes, 'r' resize
  * (cols u16, rows u16). The host sends raw terminal output. Closing the socket (relay exit or kill)
  * detaches; the session keeps running in the host.
@@ -31,7 +36,11 @@ import { presentSharedSession, RemoteTerminal, type SharedPresentation } from ".
 
 const HELLO = /^([0-9a-f]{64}) (\d{1,4}) (\d{1,4})$/;
 const MAX_HELLO_BYTES = 128;
+/** The first line is a hello (short) or an open request, which carries the pane's environment. */
+const MAX_FIRST_LINE_BYTES = 4 * 1024 * 1024;
 const HELLO_TIMEOUT_MS = 5000;
+const OPEN = "open ";
+const STATUS = "status";
 /** Most the host queues for one relay. Past it, output is dropped until the relay reads again (F3). */
 export const MAX_QUEUED_BYTES = 256 * 1024;
 /** Largest pane a relay can ask for: the host draws TUI buffers of that size for every attachment (F4). */
@@ -48,6 +57,14 @@ export interface SharedSocketServerOptions {
 	grantDir?: string;
 	/** Grant lifetime. Default: 60 s. */
 	grantTtlMs?: number;
+	/** Seats the pane that sent this open request. Throws to refuse; the message reaches the pane. */
+	open?: (request: unknown) => Promise<{ readonly grantFile: string }>;
+	/** Answers a `status` request with one JSON line. */
+	status?: () => unknown;
+	/** A grant was used: the pane attached, or the host refused the attach. */
+	onAttach?: (clientId: string, outcome: "attached" | "refused") => void;
+	/** A grant expired unused. */
+	onGrantExpired?: (clientId: string) => void;
 }
 
 /** Output state of an attached client, for probes. */
@@ -221,7 +238,7 @@ export class SharedSocketServer {
 		const key = digest(token);
 		const file = join(this.grantDir, `${credentials.clientId}.${key.slice(0, 12)}.grant`);
 		writeFileSync(file, token, { mode: 0o600, flag: "wx" });
-		const expiry = setTimeout(() => this.revoke(key), this.options.grantTtlMs ?? 60_000);
+		const expiry = setTimeout(() => this.expire(key), this.options.grantTtlMs ?? 60_000);
 		expiry.unref();
 		this.grants.set(key, { credentials, file, expiry });
 		return file;
@@ -247,6 +264,12 @@ export class SharedSocketServer {
 		await new Promise<void>((resolve) => this.server.close(() => resolve()));
 		rmSync(this.options.socketPath, { force: true });
 		releaseLock(this.lock);
+	}
+
+	/** A grant that was never used: the seat stops claiming it. */
+	private expire(key: string): void {
+		const grant = this.revoke(key);
+		if (grant) this.options.onGrantExpired?.(grant.credentials.clientId);
 	}
 
 	private revoke(key: string): Grant | undefined {
@@ -279,6 +302,32 @@ export class SharedSocketServer {
 		}
 	}
 
+	/** One control line: a pane asks for a seat, or a probe asks for the status. */
+	private control(socket: Socket, line: string): void {
+		const reply = (text: string) => {
+			if (!socket.destroyed) socket.end(`${text}\n`);
+		};
+		if (line === STATUS) {
+			socket.end(`${JSON.stringify(this.options.status?.() ?? { seats: [] })}\n`);
+			return;
+		}
+		if (!this.options.open) {
+			reply("refused this host does not seat panes");
+			return;
+		}
+		let request: unknown;
+		try {
+			request = JSON.parse(line.slice(OPEN.length));
+		} catch {
+			reply("refused malformed open request");
+			return;
+		}
+		this.options.open(request).then(
+			({ grantFile }) => reply(`ok ${grantFile}`),
+			(error: unknown) => reply(`refused ${error instanceof Error ? error.message : "open failed"}`),
+		);
+	}
+
 	private accept(socket: Socket): void {
 		this.sockets.add(socket);
 		let refused = false;
@@ -301,12 +350,30 @@ export class SharedSocketServer {
 			// Consume before any other work: a refused or failed attach is not replayable.
 			const grant = match ? this.revoke(digest(match[1])) : undefined;
 			if (!match || !grant) throw new Error("grant refused");
-			const attachment = await this.attachWhenFree(grant.credentials);
+			const clientId = grant.credentials.clientId;
+			// A consumed grant gets exactly one terminal notification. A second one would release a claim
+			// that a newer owner has taken since.
+			let notified = false;
+			const notify = (outcome: "attached" | "refused") => {
+				if (notified) return;
+				notified = true;
+				this.options.onAttach?.(clientId, outcome);
+			};
+			let attachment: SharedAttachment;
+			try {
+				attachment = await this.attachWhenFree(grant.credentials);
+			} catch (error) {
+				notify("refused");
+				throw error;
+			}
+			// The pane went away while its attach was awaited: it holds nothing, so the host attachment is
+			// released and the grant's owner is told once. Without that the seat claim would never be freed
+			// and every later open would be refused.
 			if (socket.destroyed) {
 				attachment.detach();
+				notify("refused");
 				return;
 			}
-			const clientId = grant.credentials.clientId;
 			let remote: RemoteTerminal;
 			output = new BoundedOutput(socket, () => presentation?.redraw());
 			this.outputs.set(clientId, output);
@@ -326,6 +393,7 @@ export class SharedSocketServer {
 				if (this.terminals.get(clientId) === remote) this.terminals.delete(clientId);
 				if (this.outputs.get(clientId) === output) this.outputs.delete(clientId);
 			};
+			notify("attached");
 		};
 
 		const drainFrames = () => {
@@ -352,12 +420,21 @@ export class SharedSocketServer {
 				if (admitting) return;
 				const end = pending.indexOf(10);
 				if (end < 0) {
-					if (pending.length > MAX_HELLO_BYTES) refuse("grant refused");
+					// A control line carries the pane's environment; a hello line stays short.
+					if (pending.length > MAX_FIRST_LINE_BYTES) refuse("grant refused");
 					return;
 				}
 				clearTimeout(helloTimer);
-				const line = pending.subarray(0, end).toString("latin1");
+				const line = pending.subarray(0, end).toString("utf8");
 				pending = pending.subarray(end + 1);
+				if (line.startsWith(OPEN) || line === STATUS) {
+					this.control(socket, line);
+					return;
+				}
+				if (line.length > MAX_HELLO_BYTES) {
+					refuse("grant refused");
+					return;
+				}
 				admitting = true;
 				admit(line).then(
 					() => {
