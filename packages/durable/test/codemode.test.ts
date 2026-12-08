@@ -817,12 +817,12 @@ describe("durable code mode", () => {
 		chat.setup.faux.setResponses([script(`await first(); await second();`), DONE]);
 		const { harness, root } = await openChat(storage, chat.setup);
 		// The runner rejects its timeout wrapper without settling this test's own await, so `finally` cannot
-		// run when the first call never arrives. Close once from the test lifecycle as well.
-		let closed = false;
-		const closeOnce = async () => {
-			if (closed) return;
-			closed = true;
-			await harness.close(context).catch(() => {});
+		// run when the first call never arrives. Close once from the test lifecycle as well: both callers get
+		// the same pending operation, so the hook awaits the close `finally` already started.
+		let closing: Promise<void> | undefined;
+		const closeOnce = () => {
+			closing ??= harness.close(context).catch(() => {});
+			return closing;
 		};
 		onTestFinished(closeOnce);
 		try {
