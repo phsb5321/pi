@@ -300,6 +300,11 @@ class LruSession {
 		await this.requireLive("reload").session.reload(options);
 	}
 
+	/** The session's own compaction, for the host's `/compact` command. Same pin as every mutation. */
+	async compact(customInstructions?: string): Promise<Awaited<ReturnType<AgentSession["compact"]>>> {
+		return await this.requireLive("compact").session.compact(customInstructions);
+	}
+
 	async abort(): Promise<void> {
 		// A cold stand-in cannot have a running turn: eviction needs an idle session, and a prompt in
 		// flight keeps `busy` above zero or a load pending. Loading a session to abort nothing would

@@ -21,6 +21,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AgentSession, AgentSessionEvent } from "./agent-session.ts";
 import type { SessionEntry } from "./session-manager.ts";
+import { BUILTIN_SLASH_COMMANDS } from "./slash-commands.ts";
 import type { BashSpawnHook } from "./tools/bash.ts";
 
 /** Session metadata the bash tool derives from the session itself; kept over the snapshot. */
@@ -163,7 +164,39 @@ const HOST_COMMANDS: readonly SharedCommand[] = [
 	// The session's own /reload: settings (keybindings included), API providers, the resource loader
 	// (extensions, skills, prompts, themes, context files) and the extension runner restart in place.
 	{ name: "reload", description: "Reload keybindings, extensions, skills, prompts, themes, and context files" },
+	{ name: "compact", description: "Compact the session context", argumentHint: "[instructions]" },
 ];
+
+/**
+ * Why a built-in of the interactive pane cannot run in a hosted session. A pane gets this refusal
+ * instead of the model receiving the command as text: a selector, a new session, a credential flow, an
+ * external write, or the pane's own TUI is what the command needs.
+ */
+const REFUSED_BUILTINS: Readonly<Record<string, string>> = {
+	settings: "it needs the settings selector",
+	model: "it needs the model selector",
+	tree: "it needs the session tree selector",
+	"scoped-models": "it needs the models selector",
+	export: "it writes a file and reports a path the host cannot show a pane",
+	import: "it replaces the session, which would break this attachment",
+	share: "it publishes a session artifact",
+	bug: "it files an issue with the Pi developers",
+	copy: "it copies to the pane's own clipboard",
+	session: "it shows session info the host cannot show a pane",
+	changelog: "it shows changelog text the host cannot show a pane",
+	hotkeys: "it lists the pane's own keybindings",
+	fork: "it creates a new session",
+	clone: "it creates a new session",
+	trust: "it needs the trust selector",
+	login: "it runs a credential flow",
+	logout: "it runs a credential flow",
+	new: "it starts a new session, which would break this attachment",
+	resume: "it resumes another session, which would break this attachment",
+	quit: "it quits the pane, not the shared session",
+};
+
+const HOST_COMMAND_NAMES: ReadonlySet<string> = new Set(HOST_COMMANDS.map((command) => command.name));
+const BUILTIN_COMMAND_NAMES: ReadonlySet<string> = new Set(BUILTIN_SLASH_COMMANDS.map((command) => command.name));
 
 /** The name and the arguments of a command line ("/name relay"). */
 function parseCommand(text: string): { name: string; args: string } {
@@ -199,8 +232,19 @@ async function runHostCommand(session: SharedHostedSession, text: string): Promi
 			// refused while a turn streams or compaction runs surfaces here as the session's own error.
 			await session.reload();
 			return;
-		default:
+		case "compact":
+			// The session's own compaction. Its events reach the pane through the attachment's subscription.
+			await session.compact(args || undefined);
+			return;
+		default: {
+			// A built-in the host does not run is refused, never prompted: the model must not receive a
+			// command as text. An extension, skill or template command is still dispatched by the session.
+			if (BUILTIN_COMMAND_NAMES.has(name) && !HOST_COMMAND_NAMES.has(name)) {
+				const reason = REFUSED_BUILTINS[name] ?? "it is a built-in of the interactive pane";
+				throw new Error(`/${name} is not available in a hosted session: ${reason}`);
+			}
 			await session.prompt(text.trim());
+		}
 	}
 }
 

@@ -79,6 +79,7 @@ describe("shared session host: /reload", () => {
 			"thinking",
 			"abort",
 			"reload",
+			"compact",
 		]);
 		expect(pane.loads).toHaveLength(0);
 		expect(pane.lru.liveCount).toBe(0);
