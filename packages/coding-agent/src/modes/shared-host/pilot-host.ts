@@ -286,6 +286,13 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 				// The same bash tool, with the seat's environment for everything it spawns.
 				customTools: [createBashToolDefinition(cwd, { spawnHook: context.spawnHook }) as ToolDefinition],
 			});
+			// Extensions bind here: `bindExtensions()` is the only place AgentSession emits its
+			// `sessionStartEvent`, so without this call `_extensionsBound` stays false, no extension in a
+			// hosted session ever sees `session_start`, and `reload()` never restarts extensions. It runs
+			// inside `create()`, before the pane can attach and prompt, and a session refused earlier
+			// never reaches this line. The host has no in-process UI, so the bindings are empty: the
+			// runner keeps its no-op UI context and "print" mode.
+			await session.bindExtensions({});
 			return session;
 		},
 	};

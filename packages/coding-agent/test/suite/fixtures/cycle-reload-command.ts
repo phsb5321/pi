@@ -18,7 +18,8 @@ export default function (pi: ExtensionAPI) {
 	const record = (reason: string) => {
 		if (receipt) appendFileSync(receipt, `${reason}\n`);
 	};
-	pi.on("session_start", (event) => record(event.reason));
+	// `event:<reason>` is the host's own session_start; `cmd:reload` is this command's receipt.
+	pi.on("session_start", (event) => record(`event:${event.reason}`));
 	pi.registerCommand("reload", {
 		description: "Reload extensions, skills, prompts, themes and context files (test fixture)",
 		handler: async (_args, ctx) => {
@@ -27,10 +28,9 @@ export default function (pi: ExtensionAPI) {
 			for (let attempt = 0; attempt < 40; attempt++) {
 				try {
 					await ctx.reload();
-					// The host's session does not bind extensions through the interactive path, so
-					// AgentSession.reload() may skip its `session_start` emit. The command itself is the
-					// reload receipt.
-					record("reload");
+					// The command itself is the reload receipt, independent of whether the host emits
+					// its own session_start for the reload.
+					record("cmd:reload");
 					return;
 				} catch (error) {
 					if (!String(error).includes("Wait for the current response")) throw error;

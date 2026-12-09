@@ -403,9 +403,8 @@ describe("shared pilot attach cycles: attach, turn, reload and detach retain not
 		const receiptPath = join(root, "session-start-receipts.txt");
 		const host = await startCycleHost(seat, { RAM29_RECEIPT: receiptPath });
 		cleanups.push(() => host.stop());
-		// The host emits `session_start` with reason "reload" only when extensions are bound through
-		// the interactive path, which the pilot host does not use; the fixture records the reload from
-		// its own command handler, so the file appears with the first reload.
+		// The fixture records `cmd:reload` from its own command handler and `event:<reason>` from the
+		// host's session_start, so the two are counted separately.
 		const receipts = () =>
 			(existsSync(receiptPath) ? readFileSync(receiptPath, "utf8") : "")
 				.split("\n")
@@ -447,12 +446,12 @@ describe("shared pilot attach cycles: attach, turn, reload and detach retain not
 			);
 
 			// The reload: a pane command, executed by the host session.
-			const reloadsBefore = receipts().filter((reason) => reason === "reload").length;
+			const reloadsBefore = receipts().filter((reason) => reason === "cmd:reload").length;
 			await sleep(300);
 			await pane.type("/reload");
 			try {
 				await waitUntil(
-					() => receipts().filter((reason) => reason === "reload").length === reloadsBefore + 1,
+					() => receipts().filter((reason) => reason === "cmd:reload").length === reloadsBefore + 1,
 					`reload receipt ${cycle}`,
 					60_000,
 				);
@@ -567,8 +566,8 @@ describe("shared pilot attach cycles: attach, turn, reload and detach retain not
 			}
 		}
 
-		// One reload per cycle.
-		expect(receipts().filter((reason) => reason === "reload")).toHaveLength(CYCLES);
+		// One reload per cycle, counted from the command receipts.
+		expect(receipts().filter((reason) => reason === "cmd:reload")).toHaveLength(CYCLES);
 		// No host child and no relay process survives a cycle.
 		for (const [index, children] of hostChildrenAfter.entries()) {
 			expect(children, `host children after cycle ${index + 1}`).toEqual([]);
