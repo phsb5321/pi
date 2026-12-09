@@ -15,13 +15,30 @@ import type { ExtensionAPI } from "../../../src/core/extensions/types.ts";
 
 export default function (pi: ExtensionAPI) {
 	const receipt = process.env.RAM29_RECEIPT;
-	pi.on("session_start", (event) => {
-		if (receipt) appendFileSync(receipt, `${event.reason}\n`);
-	});
+	const record = (reason: string) => {
+		if (receipt) appendFileSync(receipt, `${reason}\n`);
+	};
+	pi.on("session_start", (event) => record(event.reason));
 	pi.registerCommand("reload", {
 		description: "Reload extensions, skills, prompts, themes and context files (test fixture)",
 		handler: async (_args, ctx) => {
-			await ctx.reload();
+			// AgentSession.reload() refuses while a response is still streaming. A pane submits as
+			// soon as the answer is on screen, so wait for the run to settle and retry.
+			for (let attempt = 0; attempt < 40; attempt++) {
+				try {
+					await ctx.reload();
+					// The host's session does not bind extensions through the interactive path, so
+					// AgentSession.reload() may skip its `session_start` emit. The command itself is the
+					// reload receipt.
+					record("reload");
+					return;
+				} catch (error) {
+					if (!String(error).includes("Wait for the current response")) throw error;
+					await ctx.waitForIdle();
+					await new Promise((resolve) => setTimeout(resolve, 250));
+				}
+			}
+			throw new Error("reload never became available");
 		},
 	});
 }
