@@ -78,7 +78,7 @@ describe("shared session host: commands and abort on an evicted session", () => 
 	it("lists the host commands while cold and the session's own commands once loaded", async () => {
 		const { attachment, lru, loads } = await setup();
 		const cold = attachment.commands().map((command) => command.name);
-		expect(cold).toEqual(["name", "thinking", "abort"]);
+		expect(cold).toEqual(["name", "thinking", "abort", "reload"]);
 		// A listing must not load a session: that would break the live bound.
 		expect(loads).toHaveLength(0);
 		expect(lru.liveCount).toBe(0);

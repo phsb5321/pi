@@ -160,6 +160,9 @@ const HOST_COMMANDS: readonly SharedCommand[] = [
 	{ name: "name", description: "Set the session name", argumentHint: "<name>" },
 	{ name: "thinking", description: "Set the thinking level", argumentHint: "<level>" },
 	{ name: "abort", description: "Stop the running turn" },
+	// The session's own /reload: settings (keybindings included), API providers, the resource loader
+	// (extensions, skills, prompts, themes, context files) and the extension runner restart in place.
+	{ name: "reload", description: "Reload keybindings, extensions, skills, prompts, themes, and context files" },
 ];
 
 /** The name and the arguments of a command line ("/name relay"). */
@@ -190,6 +193,11 @@ async function runHostCommand(session: SharedHostedSession, text: string): Promi
 		}
 		case "abort":
 			await session.abort();
+			return;
+		case "reload":
+			// In place: the session id, the transcript and the session's writer are untouched. A reload
+			// refused while a turn streams or compaction runs surfaces here as the session's own error.
+			await session.reload();
 			return;
 		default:
 			await session.prompt(text.trim());

@@ -292,6 +292,14 @@ class LruSession {
 		this.requireLive("setThinkingLevel").session.setThinkingLevel(level, options);
 	}
 
+	/**
+	 * The session's own `/reload`, for a host command. It needs a loaded session like every other
+	 * mutation: the host's `command()` calls `prepareCommand()` first, so the pin is already held.
+	 */
+	async reload(options?: Parameters<AgentSession["reload"]>[0]): Promise<void> {
+		await this.requireLive("reload").session.reload(options);
+	}
+
 	async abort(): Promise<void> {
 		// A cold stand-in cannot have a running turn: eviction needs an idle session, and a prompt in
 		// flight keeps `busy` above zero or a load pending. Loading a session to abort nothing would
