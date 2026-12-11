@@ -78,7 +78,7 @@ describe("shared session host: commands and abort on an evicted session", () => 
 	it("lists the host commands while cold and the session's own commands once loaded", async () => {
 		const { attachment, lru, loads } = await setup();
 		const cold = attachment.commands().map((command) => command.name);
-		expect(cold).toEqual(["name", "thinking", "abort", "reload"]);
+		expect(cold).toEqual(["name", "thinking", "abort", "reload", "compact"]);
 		// A legacy host must not clear the process registry, even when a pane explicitly asks.
 		await expect(attachment.command("/reload")).rejects.toThrow("isolated provider registry");
 		// A listing must not load a session: that would break the live bound.

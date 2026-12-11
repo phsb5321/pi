@@ -292,6 +292,19 @@ class LruSession {
 		this.requireLive("setThinkingLevel").session.setThinkingLevel(level, options);
 	}
 
+	/**
+	 * The session's own `/reload`, for a host command. It needs a loaded session like every other
+	 * mutation: the host's `command()` calls `prepareCommand()` first, so the pin is already held.
+	 */
+	async reload(options?: Parameters<AgentSession["reload"]>[0]): Promise<void> {
+		await this.requireLive("reload").session.reload(options);
+	}
+
+	/** The session's own compaction, for the host's `/compact` command. Same pin as every mutation. */
+	async compact(customInstructions?: string): Promise<Awaited<ReturnType<AgentSession["compact"]>>> {
+		return await this.requireLive("compact").session.compact(customInstructions);
+	}
+
 	async abort(): Promise<void> {
 		// A cold stand-in cannot have a running turn: eviction needs an idle session, and a prompt in
 		// flight keeps `busy` above zero or a load pending. Loading a session to abort nothing would
