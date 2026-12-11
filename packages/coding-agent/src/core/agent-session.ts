@@ -54,8 +54,8 @@ import {
 	isRetryableAssistantError,
 	modelsAreEqual,
 	type RetryCallbacks,
-	resetApiProviders,
 	streamSimple,
+	withReloadedApiProviders,
 } from "@earendil-works/pi-ai/compat";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
@@ -3862,26 +3862,29 @@ export class AgentSession {
 		const previousDefaultTools = new Set(getDefaultTools());
 		await this.settingsManager.reload();
 		this.syncQueueModesFromSettings();
-		resetApiProviders();
-		await this._resourceLoader.reload();
-		// Activate tools newly added to defaultTools. Removed ones stay active, and tools disabled
-		// during the session stay disabled unless the setting newly adds them.
-		const addedDefaultTools = getDefaultTools().filter((name) => !previousDefaultTools.has(name));
-		// Tools the new extensions register later, such as MCP tools, are pending until then.
-		for (const name of this.getActiveToolNames()) this._pendingToolNames.add(name);
-		this._restoredToolNames = new Set(this.getActiveToolNames());
-		this._buildRuntime({
-			activeToolNames: [...this.getActiveToolNames(), ...addedDefaultTools],
-			flagValues: previousFlagValues,
-			includeAllExtensionTools: true,
-		});
+		await withReloadedApiProviders(async (hosted) => {
+			if (hosted) await this._modelRuntime.resetHostedProviders();
+			await this._resourceLoader.reload();
+			// Activate tools newly added to defaultTools. Removed ones stay active, and tools disabled
+			// during the session stay disabled unless the setting newly adds them.
+			const addedDefaultTools = getDefaultTools().filter((name) => !previousDefaultTools.has(name));
+			// Tools the new extensions register later, such as MCP tools, are pending until then.
+			for (const name of this.getActiveToolNames()) this._pendingToolNames.add(name);
+			this._restoredToolNames = new Set(this.getActiveToolNames());
+			this._buildRuntime({
+				activeToolNames: [...this.getActiveToolNames(), ...addedDefaultTools],
+				flagValues: previousFlagValues,
+				includeAllExtensionTools: true,
+			});
 
-		if (this._extensionsBound) {
-			await options?.beforeSessionStart?.();
-			await this._extensionRunner.emit({ type: "session_start", reason: "reload" });
-			this._extensionRunner.reportUnhandledMcpServers();
-			await this.extendResourcesFromExtensions("reload");
-		}
+			if (hosted) this._refreshCurrentModelFromRegistry();
+			if (this._extensionsBound) {
+				await options?.beforeSessionStart?.();
+				await this._extensionRunner.emit({ type: "session_start", reason: "reload" });
+				this._extensionRunner.reportUnhandledMcpServers();
+				await this.extendResourcesFromExtensions("reload");
+			}
+		});
 	}
 
 	// =========================================================================

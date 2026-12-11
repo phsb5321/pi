@@ -324,7 +324,7 @@ describe("bounded message search copies", () => {
 	}
 
 	it("does not retain oversized copies across queries but reuses them within a multi-token query", () => {
-		const text = "CACHE ALPHÉ BETA\n".repeat(65536) + "é";
+		const text = `${"CACHE ALPHÉ BETA\n".repeat(65536)}é`;
 		const session = makeSession({ id: "big", modified: new Date(0), allMessagesText: text });
 		countLowering([text], (counts) => {
 			expect(filterAndSortSessions([session], 'alphé "beta cache"', "recent")).toEqual([session]);
@@ -335,9 +335,9 @@ describe("bounded message search copies", () => {
 	});
 
 	it("evicts older copies across live sessions while retaining the recent entry", () => {
-		const texts = Array.from({ length: 12 }, (_, i) => ("CACHE ALPHÉ BETA " + i + "\n").repeat(10000) + "é");
+		const texts = Array.from({ length: 12 }, (_, i) => `${`CACHE ALPHÉ BETA ${i}\n`.repeat(10000)}é`);
 		const sessions = texts.map((text, i) =>
-			makeSession({ id: "bounded-" + i, modified: new Date(0), allMessagesText: text }),
+			makeSession({ id: `bounded-${i}`, modified: new Date(0), allMessagesText: text }),
 		);
 		countLowering(texts, (counts) => {
 			for (const session of sessions) {
@@ -386,7 +386,7 @@ describe("allocation-free ASCII and normalized phrase matching", () => {
 		const texts = [
 			"  CACHE\tALPHA\nBETA [LITERAL]+  ",
 			"  OS\tΟΣ İ\u00a0[ALPHA]+ \u2028BETA  ",
-			"CACHE ALPHA\nBETA " + "A ".repeat(400),
+			`CACHE ALPHA\nBETA ${"A ".repeat(400)}`,
 			"CACHE  ALPHA\nBETA [LITERAL]+ ".repeat(4000),
 			"ΟΣ İ  CACHE\nBETA ".repeat(5000),
 		];
@@ -409,7 +409,7 @@ describe("allocation-free ASCII and normalized phrase matching", () => {
 					.replace(/\s+/g, " ")
 					.trim()
 					.includes(phrase.toLowerCase().replace(/\s+/g, " ").trim());
-				expect(filterAndSortSessions([session], '"' + phrase + '"', "recent").length).toBe(expected ? 1 : 0);
+				expect(filterAndSortSessions([session], `"${phrase}"`, "recent").length).toBe(expected ? 1 : 0);
 			}
 		}
 	});
@@ -460,7 +460,7 @@ describe("mixed Unicode ASCII search", () => {
 			"a.b",
 		];
 		for (const part of parts) {
-			const text = ("Ω " + part + " Ω ").repeat(16000);
+			const text = `Ω ${part} Ω `.repeat(16000);
 			const session = makeSession({ id: "000", cwd: "/000", modified: new Date(0), allMessagesText: text });
 			const normalized = text.toLowerCase().replace(/\s+/g, " ").trim();
 			for (const q of queries) {

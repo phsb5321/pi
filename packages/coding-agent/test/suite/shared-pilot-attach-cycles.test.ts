@@ -36,9 +36,9 @@ import {
 	relayArgs,
 	running,
 	type Seat,
+	type Status,
 	sessionFileFor,
 	sleep,
-	type Status,
 	waitUntil,
 } from "./fixtures/shared-pilot-fixture.ts";
 
@@ -103,8 +103,7 @@ class HeapSnapshot {
 		const nodesText = text.slice(nodesKeyAt + 9, nodesEnd);
 		const nodeNumbers: number[] = [];
 		const number = /-?\d+/g;
-		let match: RegExpExecArray | null;
-		while ((match = number.exec(nodesText)) !== null) nodeNumbers.push(Number(match[0]));
+		for (const match of nodesText.matchAll(number)) nodeNumbers.push(Number(match[0]));
 		this.nodeCount = nodeNumbers.length / per;
 		this.nodeNames = new Int32Array(this.nodeCount);
 		this.nodeTypes = new Uint8Array(this.nodeCount);
@@ -131,8 +130,7 @@ class HeapSnapshot {
 		let index = 0;
 		let type = 0;
 		let name = 0;
-		number.lastIndex = 0;
-		while ((match = number.exec(edgeText)) !== null) {
+		for (const match of edgeText.matchAll(number)) {
 			const value = Number(match[0]);
 			if (field === 0) type = value;
 			else if (field === 1) name = value;
@@ -195,9 +193,7 @@ class HeapSnapshot {
 					const edge = parentEdge[current];
 					const from = this.ownerOfEdge(edge);
 					const label =
-						this.edgeType[edge] === 2
-							? `[${this.edgeName[edge]}]`
-							: (this.strings[this.edgeName[edge]] ?? "?");
+						this.edgeType[edge] === 2 ? `[${this.edgeName[edge]}]` : (this.strings[this.edgeName[edge]] ?? "?");
 					steps.unshift(`${this.name(from)} --${label}--> ${this.name(current)}`);
 					current = from;
 				}
@@ -440,28 +436,29 @@ describe("shared pilot attach cycles: attach, turn, reload and detach retain not
 
 			await pane.type(`cycle ${cycle}`);
 			await pane.waitFor(`echo: cycle ${cycle}`);
-			await waitUntil(
-				() => readFileSync(file, "utf8").includes(`echo: cycle ${cycle}`),
-				`turn ${cycle} on disk`,
-			);
+			await waitUntil(() => readFileSync(file, "utf8").includes(`echo: cycle ${cycle}`), `turn ${cycle} on disk`);
 
 			// The reload: a pane command, executed by the host session.
-			const reloadsBefore = receipts().filter((reason) => reason === "cmd:reload").length;
+			const reloadsBefore = receipts().filter((reason) => reason === "event:reload").length;
 			await sleep(300);
-			await pane.type("/reload");
-			try {
-				await waitUntil(
-					() => receipts().filter((reason) => reason === "cmd:reload").length === reloadsBefore + 1,
-					`reload receipt ${cycle}`,
-					60_000,
+			// A reload while a response is still streaming is refused, so the pane retries.
+			for (let attempt = 0; attempt < 6; attempt++) {
+				await pane.type("/reload");
+				const reloaded = await waitUntil(
+					() => receipts().filter((reason) => reason === "event:reload").length === reloadsBefore + 1,
+					`reload receipt ${cycle} attempt ${attempt + 1}`,
+					15_000,
+				).then(
+					() => true,
+					() => false,
 				);
-			} catch (error) {
-				// The pane screen and the host log say whether the command ran, errored or was sent
-				// as a prompt.
-				const log = readFileSync(join(seat.socketDir, "host.log"), "utf8");
-				throw new Error(
-					`${(error as Error).message}\n--- pane screen ---\n${pane.text()}\n--- host log tail ---\n${log.slice(-3000)}`,
-				);
+				if (reloaded) break;
+				if (attempt === 5) {
+					const log = readFileSync(join(seat.socketDir, "host.log"), "utf8");
+					throw new Error(
+						`no reload receipt in cycle ${cycle}\n--- pane screen ---\n${pane.text()}\n--- host log tail ---\n${log.slice(-3000)}`,
+					);
+				}
 			}
 
 			// The detach: the relay is killed, the session stays in the host.
@@ -566,8 +563,9 @@ describe("shared pilot attach cycles: attach, turn, reload and detach retain not
 			}
 		}
 
-		// One reload per cycle, counted from the command receipts.
-		expect(receipts().filter((reason) => reason === "cmd:reload")).toHaveLength(CYCLES);
+		// One real reload per cycle, and one startup event for the seat.
+		expect(receipts().filter((reason) => reason === "event:reload")).toHaveLength(CYCLES);
+		expect(receipts().filter((reason) => reason === "event:startup")).toHaveLength(1);
 		// No host child and no relay process survives a cycle.
 		for (const [index, children] of hostChildrenAfter.entries()) {
 			expect(children, `host children after cycle ${index + 1}`).toEqual([]);

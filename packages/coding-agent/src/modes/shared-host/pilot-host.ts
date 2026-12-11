@@ -215,16 +215,6 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 		cwd,
 		async create(context) {
 			const settingsManager = SettingsManager.create(cwd, deps.agentDir);
-			const loader = new DefaultResourceLoader({
-				cwd,
-				agentDir: deps.agentDir,
-				settingsManager,
-				extensionFactories: builtInExtensions,
-				noExtensions: true,
-				additionalExtensionPaths: deps.extensions === "builtin" ? [] : [...deps.extensionPaths],
-			});
-			await loader.reload();
-			loader.getExtensions().runtime.sessionEnv = context.env;
 			// The trusted owner decides what this seat may use; the caller never does.
 			const binding = await deps.resolveSeatBinding({
 				sessionFile: request.sessionFile,
@@ -272,6 +262,20 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 				) !== true
 			)
 				throw new Error("Shared provider invocation refused by current owner");
+			context.keepHostProviders?.();
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir: deps.agentDir,
+				settingsManager,
+				extensionFactories: builtInExtensions,
+				noExtensions: true,
+				additionalExtensionPaths: deps.extensions === "builtin" ? [] : [...deps.extensionPaths],
+				extensionsOverride: (result) => {
+					result.runtime.sessionEnv = context.env;
+					return result;
+				},
+			});
+			await loader.reload();
 			const { session } = await createAgentSession({
 				cwd,
 				agentDir: deps.agentDir,
@@ -355,7 +359,7 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 		extensionPaths: [...(options.extensionPaths ?? [])],
 	};
 	const plan = options.plan ?? planPilotSession;
-	const host = new SharedSessionHost();
+	const host = new SharedSessionHost({ isolateApiProviders: true });
 	const opener = new PilotOpener(
 		{
 			sessionsDir: options.sessionsDir,

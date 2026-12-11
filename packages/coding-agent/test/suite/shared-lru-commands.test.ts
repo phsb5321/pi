@@ -78,7 +78,9 @@ describe("shared session host: commands and abort on an evicted session", () => 
 	it("lists the host commands while cold and the session's own commands once loaded", async () => {
 		const { attachment, lru, loads } = await setup();
 		const cold = attachment.commands().map((command) => command.name);
-		expect(cold).toEqual(["name", "thinking", "abort"]);
+		expect(cold).toEqual(["name", "thinking", "abort", "reload"]);
+		// A legacy host must not clear the process registry, even when a pane explicitly asks.
+		await expect(attachment.command("/reload")).rejects.toThrow("isolated provider registry");
 		// A listing must not load a session: that would break the live bound.
 		expect(loads).toHaveLength(0);
 		expect(lru.liveCount).toBe(0);
@@ -87,6 +89,43 @@ describe("shared session host: commands and abort on an evicted session", () => 
 		const loaded = attachment.commands().map((command) => command.name);
 		expect(loaded).toContain("local-only");
 		expect(loads).toHaveLength(1);
+	});
+
+	it("refuses input during reload and after a failed reload until an explicit retry succeeds", async () => {
+		const harness = await createHarness();
+		cleanups.push(() => harness.cleanup());
+		const host = new SharedSessionHost({ isolateApiProviders: true });
+		cleanups.push(() => host.close());
+		const credentials = { clientId: "a", secret: "reload-secret" };
+		await host.register({
+			...credentials,
+			cwd: harness.session.sessionManager.getCwd(),
+			env: {},
+			open: async () => harness.session,
+		});
+		const pane = host.attach(credentials);
+		const gate = Promise.withResolvers<void>();
+		const started = Promise.withResolvers<void>();
+		vi.spyOn(harness.session, "reload")
+			.mockImplementationOnce(async () => {
+				started.resolve();
+				await gate.promise;
+				throw new Error("Reload fixture failure");
+			})
+			.mockResolvedValueOnce(undefined);
+		const reload = pane.command("/reload");
+		await started.promise;
+		try {
+			await expect(pane.prompt("too early")).rejects.toThrow("reload in progress");
+			await expect(pane.command("/reload")).rejects.toThrow("reload in progress");
+		} finally {
+			gate.resolve();
+		}
+		await expect(reload).rejects.toThrow("fixture failure");
+		await expect(pane.prompt("still too early")).rejects.toThrow("retry /reload");
+		await pane.command("/reload");
+		await pane.command("/name recovered");
+		expect(harness.session.sessionManager.getSessionName()).toBe("recovered");
 	});
 
 	it("runs /name on a cold session and persists it in the transcript", async () => {
