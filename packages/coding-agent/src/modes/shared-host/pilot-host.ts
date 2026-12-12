@@ -215,16 +215,6 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 		cwd,
 		async create(context) {
 			const settingsManager = SettingsManager.create(cwd, deps.agentDir);
-			const loader = new DefaultResourceLoader({
-				cwd,
-				agentDir: deps.agentDir,
-				settingsManager,
-				extensionFactories: builtInExtensions,
-				noExtensions: true,
-				additionalExtensionPaths: deps.extensions === "builtin" ? [] : [...deps.extensionPaths],
-			});
-			await loader.reload();
-			loader.getExtensions().runtime.sessionEnv = context.env;
 			// The trusted owner decides what this seat may use; the caller never does.
 			const binding = await deps.resolveSeatBinding({
 				sessionFile: request.sessionFile,
@@ -272,6 +262,20 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 				) !== true
 			)
 				throw new Error("Shared provider invocation refused by current owner");
+			context.keepHostProviders?.();
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir: deps.agentDir,
+				settingsManager,
+				extensionFactories: builtInExtensions,
+				noExtensions: true,
+				additionalExtensionPaths: deps.extensions === "builtin" ? [] : [...deps.extensionPaths],
+				extensionsOverride: (result) => {
+					result.runtime.sessionEnv = context.env;
+					return result;
+				},
+			});
+			await loader.reload();
 			const { session } = await createAgentSession({
 				cwd,
 				agentDir: deps.agentDir,
@@ -286,6 +290,13 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 				// The same bash tool, with the seat's environment for everything it spawns.
 				customTools: [createBashToolDefinition(cwd, { spawnHook: context.spawnHook }) as ToolDefinition],
 			});
+			// Extensions bind here: `bindExtensions()` is the only place AgentSession emits its
+			// `sessionStartEvent`, so without this call `_extensionsBound` stays false, no extension in a
+			// hosted session ever sees `session_start`, and `reload()` never restarts extensions. It runs
+			// inside `create()`, before the pane can attach and prompt, and a session refused earlier
+			// never reaches this line. The host has no in-process UI, so the bindings are empty: the
+			// runner keeps its no-op UI context and "print" mode.
+			await session.bindExtensions({});
 			return session;
 		},
 	};
@@ -348,7 +359,7 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 		extensionPaths: [...(options.extensionPaths ?? [])],
 	};
 	const plan = options.plan ?? planPilotSession;
-	const host = new SharedSessionHost();
+	const host = new SharedSessionHost({ isolateApiProviders: true });
 	const opener = new PilotOpener(
 		{
 			sessionsDir: options.sessionsDir,

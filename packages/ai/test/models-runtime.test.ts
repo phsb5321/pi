@@ -643,10 +643,16 @@ describe("Models runtime", () => {
 			}),
 		);
 
-		const result = await models.refresh();
-		expect(result.aborted).toBe(false);
-		expect(receivedSignal).toBeInstanceOf(AbortSignal);
-		expect(receivedSignal?.aborted).toBe(false);
+		const compose = vi.spyOn(AbortSignal, "any");
+		try {
+			const result = await models.refresh();
+			expect(result.aborted).toBe(false);
+			expect(receivedSignal).toBeInstanceOf(AbortSignal);
+			expect(receivedSignal?.aborted).toBe(false);
+			expect(compose).not.toHaveBeenCalled();
+		} finally {
+			compose.mockRestore();
+		}
 	});
 
 	it("binds model-store waits to the provider refresh signal", async () => {

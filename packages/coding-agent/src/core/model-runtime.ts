@@ -201,14 +201,15 @@ export class ModelRuntime implements Models {
 	private readonly credentials: RuntimeCredentials;
 	private readonly defaultBuiltins: ReadonlyMap<string, Provider>;
 	private readonly builtins = new Map<string, Provider>();
-	private readonly nativeExtensionProviders = new Map<string, Provider>();
-	private readonly extensionProviders = new Map<string, ProviderConfigInput>();
+	private nativeExtensionProviders = new Map<string, Provider>();
+	private extensionProviders = new Map<string, ProviderConfigInput>();
 	/** Virtual models by provider id, then model id. */
-	private readonly virtualModels = new Map<string, Map<string, RegisteredVirtualModel>>();
+	private virtualModels = new Map<string, Map<string, RegisteredVirtualModel>>();
 	private readonly compositionErrors = new Map<string, string>();
 	private readonly modelsPath: string | undefined;
 	private readonly modelNetworkEnabled: boolean;
 	private readonly configScope?: ScopedConfigValueOptions;
+	private restoreHostRegistrations?: () => void;
 	private sharedInvocationFence?: {
 		readonly expected: Readonly<Pick<AnyModel, "provider" | "id" | "api">>;
 		readonly authorize: SharedProviderAuthority;
@@ -753,10 +754,27 @@ export class ModelRuntime implements Models {
 		if (this.sharedInvocationFence) throw new Error("Shared provider invocation fence already bound");
 		if (typeof authorize !== "function" || !expected.provider || !expected.id || !expected.api)
 			throw new Error("Shared provider invocation requires exact owner authority");
+		// Only the trusted seat factory has registered providers at this point. Restoring these
+		// maps drops removed extension providers (including native and virtual models) on reload.
+		const native = new Map(this.nativeExtensionProviders);
+		const configured = new Map(this.extensionProviders);
+		const virtual = [...this.virtualModels].map(([id, models]) => [id, new Map(models)] as const);
+		this.restoreHostRegistrations = () => {
+			this.nativeExtensionProviders = new Map(native);
+			this.extensionProviders = new Map(configured);
+			this.virtualModels = new Map(virtual.map(([id, models]) => [id, new Map(models)]));
+		};
 		this.sharedInvocationFence = {
 			expected: Object.freeze({ provider: expected.provider, id: expected.id, api: expected.api }),
 			authorize,
 		};
+	}
+
+	/** Reset the hosted catalog, never its credentials, owner, or invocation fence. */
+	async resetHostedProviders(): Promise<void> {
+		if (!this.restoreHostRegistrations) return;
+		this.restoreHostRegistrations();
+		await this.refresh({ allowNetwork: false });
 	}
 
 	private assertSharedInvocation(

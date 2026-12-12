@@ -4,7 +4,7 @@
  * and the control socket. Faux provider only; synthetic sessions only.
  */
 import { type ChildProcessWithoutNullStreams, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -166,9 +166,13 @@ export function hostArgs(seat: Seat, options: HostOptions = {}): string[] {
 }
 
 /** `pi shared-host` for this seat; the host keeps running after the command returns. */
-export async function startHost(seat: Seat, options: HostOptions = {}): Promise<Host> {
+export async function startHost(
+	seat: Seat,
+	options: HostOptions = {},
+	env: Record<string, string> = {},
+): Promise<Host> {
 	const socketPath = join(seat.socketDir, "host.sock");
-	const start = pi(hostArgs(seat, options), seat.env({}), seat.cwd);
+	const start = pi(hostArgs(seat, options), seat.env(env), seat.cwd);
 	if (start.code !== 0)
 		throw new Error(
 			`pi shared-host exited ${start.code}:\n${start.stdout}${start.stderr}${hostLog(join(seat.socketDir, "host.sock"))}`,
@@ -196,6 +200,50 @@ export async function startHost(seat: Seat, options: HostOptions = {}): Promise<
 			await waitUntil(() => !running(ownerPid), `host ${ownerPid} to exit`);
 		},
 	};
+}
+
+export function readProbeRows(path: string): string[][] {
+	if (!existsSync(path)) return [];
+	return readFileSync(path, "utf8")
+		.trimEnd()
+		.split("\n")
+		.filter(Boolean)
+		.map((line) => line.split("\t"));
+}
+
+/** Two real panes with distinct cwd/env, one synthetic host, and a file of extension receipts. */
+export async function openProbePanes(
+	onFinish: (cleanup: () => void | Promise<void>) => void,
+	extension: string,
+	receiptVariable: string,
+) {
+	const root = makeRoot();
+	onFinish(() => rmSync(root, { recursive: true, force: true }));
+	const receiptPath = join(root, "receipts.txt");
+	const seat = makeSeat(root, "a");
+	const cwdB = join(root, "b-cwd");
+	mkdirSync(cwdB);
+	const host = await startHost(
+		seat,
+		{
+			faux: true,
+			extensions: "launcher",
+			extensionPaths: [join(PACKAGE_ROOT, "test", "suite", "fixtures", extension)],
+		},
+		{ [receiptVariable]: receiptPath },
+	);
+	onFinish(host.stop);
+	const attach = async (name: string, id: string, cwd: string) => {
+		const pane = new Pane(relayArgs(host.socketPath, sessionFileFor(seat, id)), seat.env({ RAM29_SEAT: name }), {
+			cwd,
+		});
+		onFinish(() => pane.close());
+		await pane.waitFor("shared session");
+		return pane;
+	};
+	const paneA = await attach("a", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", seat.cwd);
+	const paneB = await attach("b", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", cwdB);
+	return { root, receiptPath, seat, cwdB, host, paneA, paneB };
 }
 
 export function relayArgs(socketPath: string, sessionFile: string, model = "faux/echo"): string[] {
