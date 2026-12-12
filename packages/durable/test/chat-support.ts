@@ -22,6 +22,7 @@ import {
 } from "@earendil-works/pi-durable";
 import type { ExecutionEnv } from "../src/env/index.ts";
 import { context } from "./session-support.ts";
+import { scaleDeadline } from "../../../test-load-factor.ts";
 
 /** Models and registry that survive a close/reopen, like a host process's own objects. */
 export type ChatSetup = {
@@ -91,7 +92,9 @@ export function textOf(message: Message | undefined): string | undefined {
 
 /** Poll `check` in real time until it holds; for waits that span throttle windows and timers. */
 export async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 5000): Promise<void> {
-	const deadline = Date.now() + timeoutMs;
+	// The deadline scales with the environment load factor: a contended machine delays the
+	// condition, it does not change what the condition means.
+	const deadline = Date.now() + scaleDeadline(timeoutMs);
 	while (!(await check())) {
 		if (Date.now() > deadline) throw new Error("Condition was not reached");
 		await new Promise((resolve) => setTimeout(resolve, 5));

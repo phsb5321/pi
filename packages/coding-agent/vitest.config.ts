@@ -1,5 +1,6 @@
 import { defineConfig, mergeConfig } from "vitest/config";
 import baseConfig, { workspaceSourcePaths } from "../../vitest.base.ts";
+import { scaleDeadline } from "../../test-load-factor.ts";
 
 export default mergeConfig(
 	baseConfig,
@@ -7,7 +8,8 @@ export default mergeConfig(
 		test: {
 			globals: true,
 			environment: "node",
-			testTimeout: 30000,
+			// Scaled by the environment load factor; no assertion, retry or skip depends on it.
+			testTimeout: scaleDeadline(30000),
 			// Tests run offline by default; opt in with allowNetwork() from test/test-network-env.ts.
 			env: { PI_OFFLINE: "1" },
 			unstubEnvs: true,

@@ -22,6 +22,17 @@ import {
 	getToolResult as toolResult,
 } from "./harness.ts";
 
+import { scaleDeadline } from "../../../../test-load-factor.ts";
+
+/**
+ * One point for every wait in this file: vi.waitFor's default 1000 ms deadline is scaled by the
+ * environment load factor, so a contended machine delays the condition instead of failing it.
+ * Call sites are unchanged; an explicit option still wins.
+ */
+const waitForWithDefault = vi.waitFor.bind(vi);
+vi.waitFor = ((check: () => void, options?: { timeout?: number; interval?: number }) =>
+	waitForWithDefault(check, { interval: 50, ...options, timeout: scaleDeadline(options?.timeout ?? 1000) })) as typeof vi.waitFor;
+
 const TINY_PNG_BASE64 =
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
 

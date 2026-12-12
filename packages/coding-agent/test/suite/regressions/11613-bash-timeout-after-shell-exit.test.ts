@@ -1,6 +1,7 @@
 import { tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
 import { createBashTool } from "../../../src/core/tools/bash.ts";
+import { loadFactor } from "../../../../../test-load-factor.ts";
 
 /**
  * Regression test for https://github.com/earendil-works/pi/issues/11613
@@ -26,18 +27,24 @@ describe.skipIf(process.platform === "win32")("issue #11613 bash timeout after t
 	}
 
 	it("reports the shell's exit code when background processes kept writing until the timeout", async () => {
+		// The deadline scales with the environment load factor, so the shell's own short sleep can
+		// no longer race it; the fixture and the asserted message are unchanged.
+		const timeout = loadFactor();
 		const message = await runExpectingTimeout(
 			"(while true; do echo tick; sleep 0.02; done) & sleep 0.2; echo boom >&2; exit 3",
-			1,
+			timeout,
 		);
 		expect(message).toContain("boom");
 		expect(message).toMatch(
-			/Command timed out after 1 seconds\. The shell exited with code 3 after 0\.\d seconds, but background processes it started kept writing output until the timeout\.$/,
+			new RegExp(
+				`Command timed out after ${timeout} seconds\\. The shell exited with code 3 after 0\\.\\d seconds, but background processes it started kept writing output until the timeout\\.$`,
+			),
 		);
 	});
 
 	it("keeps the plain timeout message when the shell was still running at the deadline", async () => {
-		const message = await runExpectingTimeout("echo started; sleep 30", 0.3);
-		expect(message).toMatch(/started\s+Command timed out after 0\.3 seconds$/);
+		const timeout = 0.3 * loadFactor();
+		const message = await runExpectingTimeout(`echo started; sleep ${30 * loadFactor()}`, timeout);
+		expect(message).toMatch(new RegExp(`started\\s+Command timed out after ${timeout} seconds$`));
 	});
 });

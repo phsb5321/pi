@@ -37,7 +37,9 @@ const context = BACKGROUND_CONTEXT;
 let directory: string | undefined;
 
 afterEach(async () => {
-	if (directory !== undefined) await rm(directory, { recursive: true, force: true });
+	// A store's background writer can still create a file while the directory is removed; the
+	// documented removal retries bound that race without touching any assertion.
+	if (directory !== undefined) await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 	directory = undefined;
 });
 
