@@ -44,6 +44,7 @@ import {
 } from "@earendil-works/pi-ai/compat";
 import { getAgentDir } from "../../config.ts";
 import type { ToolDefinition } from "../../core/extensions/index.ts";
+import { shareExtensionModulesAcrossDirectories } from "../../core/extensions/loader.ts";
 import { ModelRuntime, type SharedProviderAuthority } from "../../core/model-runtime.ts";
 import { DefaultResourceLoader } from "../../core/resource-loader.ts";
 import { createAgentSession } from "../../core/sdk.ts";
@@ -326,6 +327,8 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 	const log = options.log ?? (() => {});
 	// The host renders every pane's screen; the theme is host-wide, like InteractiveMode's.
 	initTheme("dark");
+	// Sessions differ in directory, not in extension code: one evaluation of a module serves them all.
+	shareExtensionModulesAcrossDirectories();
 	const runtimeDir = process.env.XDG_RUNTIME_DIR;
 	const socketDir = options.socketDir ?? (runtimeDir ? join(runtimeDir, "pi-shared-host") : undefined);
 	if (!socketDir) throw new Error("The shared pilot host needs socketDir or XDG_RUNTIME_DIR");

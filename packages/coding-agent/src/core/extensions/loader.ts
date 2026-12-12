@@ -136,10 +136,20 @@ type HandlerFn = (...args: unknown[]) => Promise<unknown>;
 let extensionCacheCwd: string | undefined;
 let extensionCacheGeneration = 0;
 const extensionCache = new Map<string, ExtensionFactory>();
+/**
+ * A shared host serves sessions in many directories from one process. Its extension modules are
+ * definitions that every session shares; a session's state is what a factory call creates. A
+ * standalone process keeps the modules of one directory and drops them when the directory changes.
+ */
+let extensionModulesShared = false;
 
 interface ExtensionCacheToken {
 	cwd: string;
 	generation: number;
+}
+
+export function shareExtensionModulesAcrossDirectories(): void {
+	extensionModulesShared = true;
 }
 
 export function clearExtensionCache(): void {
@@ -150,10 +160,12 @@ export function clearExtensionCache(): void {
 
 function useExtensionCacheCwd(cwd: string): ExtensionCacheToken {
 	const resolvedCwd = resolvePath(cwd);
-	if (extensionCacheCwd !== undefined && !pathsEqual(extensionCacheCwd, resolvedCwd)) {
-		clearExtensionCache();
+	if (!extensionModulesShared) {
+		if (extensionCacheCwd !== undefined && !pathsEqual(extensionCacheCwd, resolvedCwd)) {
+			clearExtensionCache();
+		}
+		extensionCacheCwd = resolvedCwd;
 	}
-	extensionCacheCwd = resolvedCwd;
 	return { cwd: resolvedCwd, generation: extensionCacheGeneration };
 }
 
@@ -583,7 +595,7 @@ function createExtensionAPI(
 function isCurrentCacheToken(cacheToken: ExtensionCacheToken | undefined): cacheToken is ExtensionCacheToken {
 	return (
 		cacheToken !== undefined &&
-		extensionCacheCwd === cacheToken.cwd &&
+		(extensionModulesShared || extensionCacheCwd === cacheToken.cwd) &&
 		extensionCacheGeneration === cacheToken.generation
 	);
 }
