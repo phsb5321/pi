@@ -576,6 +576,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			ensureDiscoveryActive(ctx);
 		};
 
+		let resolveMcpConfig: (() => LoadedMcpConfig) | undefined;
 		/** Create the server's connection, loading the MCP runtime on first use. */
 		const createConnection = async (
 			server: McpServer,
@@ -583,8 +584,33 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		): Promise<McpServerConnection | undefined> => {
 			const runtime = await loadMcpRuntime();
 			if (!isCurrent()) return undefined;
+			const { entry } = server;
+			const { config } = entry;
+			const load = resolveMcpConfig;
+			const resolveSpawnEntry =
+				load && entry.scope === "global" && runtime.isStdioConfig(config) && isLazy(entry)
+					? () => {
+							const fresh = load().servers.find((candidate) => candidate.name === entry.name);
+							if (
+								!fresh ||
+								fresh.scope !== "global" ||
+								fresh.source !== entry.source ||
+								fresh.config.enabled === false ||
+								!runtime.isStdioConfig(fresh.config) ||
+								!fresh.config.lazy
+							) {
+								throw new Error(
+									`MCP server "${entry.name}" no longer has the same enabled global lazy stdio entry; reload required`,
+								);
+							}
+							// Only the launch command and arguments are live. Preserve the session's
+							// environment, working directory, exposure and lifecycle policy.
+							return { ...entry, config: { ...config, command: fresh.config.command, args: fresh.config.args } };
+						}
+					: undefined;
 			const connection = new runtime.McpServerConnection({
-				entry: server.entry,
+				entry,
+				resolveSpawnEntry,
 				lifecycleOwner: session.signal,
 				retainIdleConnections: options.retainIdleConnections,
 				isSessionSettled,
@@ -593,12 +619,12 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 				credentials: getCredentials(runtime),
 				providerToken: async (provider) => modelRegistry?.getApiKeyForProvider(provider),
 				log: getServerLog(runtime),
-				onTools: (connection) => {
+				onTools: (connection, launchedEntry) => {
 					if (!isCurrent()) return;
 					registerTools(connection);
-					// A connection's tool list is what a later session registers without starting the server.
-					if (connection.state === "connected" && isLazy(connection.entry)) {
-						getToolCache().set(connection.entry, connection.snapshot());
+					// Cache against what actually launched, not the session's original command.
+					if (launchedEntry && connection.state === "connected" && isLazy(launchedEntry)) {
+						getToolCache().set(launchedEntry, connection.snapshot());
 					}
 				},
 				onChange: (connection) => {
@@ -1159,7 +1185,8 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		pi.on("session_start", (_event, ctx) => {
 			// Duplicate delivery must not abandon live transports.
 			if (!session.signal.aborted) return;
-			const loaded = (options.loadConfig ?? defaultLoadConfig)(ctx);
+			resolveMcpConfig = () => (options.loadConfig ?? defaultLoadConfig)(ctx);
+			const loaded = resolveMcpConfig();
 			configErrors = loaded.errors;
 			projectConfig = loaded.projectConfig;
 			autoEnableCodemode = loaded.autoEnableCodemode ?? true;
