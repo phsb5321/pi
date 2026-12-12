@@ -136,13 +136,13 @@ test("writer readback and tombstone survive a new process; IDs and paths are not
 	assert.match(refused.stderr, /revoked/);
 });
 
-test("accepts only the package model/API/effort and the declared record schema", async (t) => {
+test("keeps exact catalog API and effort checks and validates the record schema", async (t) => {
 	const f = setup(t);
 	const a = record(f);
 	const authority = await loadSeatAuthority(hostEntry);
 	for (const input of [
-		{ ...a, provider: "faux" },
-		{ ...a, model: "missing" },
+		{ ...a, provider: "fixture-runtime", thinking: "maybe" },
+		{ ...a, provider: "fixture-runtime", api: " " },
 		{ ...a, model: "gpt-4.1", thinking: "high" },
 		{ ...a, api: "openai-completions" },
 		{ ...a, thinking: "maybe" },
@@ -160,6 +160,78 @@ test("accepts only the package model/API/effort and the declared record schema",
 	assert.equal(result.status, 0, result.stderr);
 	assert.deepEqual(JSON.parse(result.stdout), a);
 });
+
+const customProvider = "fixture-runtime";
+const customModel = "custom-chat";
+const customApi = "openai-completions";
+for (const [name, overrides, refusal] of [
+	["binds an assigned custom provider/model from models.json", {}, undefined],
+	[
+		"refuses an assigned unknown model at open",
+		{ provider: "openai", model: "missing-from-runtime" },
+		/not available in the shared host/,
+	],
+	[
+		"refuses an assigned custom model with the wrong API at open",
+		{ api: "openai-responses" },
+		/Seat assignment api mismatch/,
+	],
+]) {
+	test(name, async (t) => {
+		const f = setup(t);
+		const assignment = {
+			...record(f),
+			provider: customProvider,
+			model: customModel,
+			api: customApi,
+			thinking: "off",
+			...overrides,
+		};
+		const modelsPath = join(f.agentDir, "models.json");
+		writeFileSync(
+			modelsPath,
+			JSON.stringify({
+				providers: {
+					[customProvider]: {
+						baseUrl: "https://runtime.fixture.invalid/v1",
+						apiKey: "offline-test-only",
+						api: customApi,
+						models: [{ id: customModel }],
+					},
+				},
+			}),
+		);
+		write(assignment);
+		const { resolveSeatBinding } = await loadSeatAuthority(hostEntry);
+		const { planPilotSession } = await importPackage("dist/modes/shared-host/pilot-host.js");
+		const { ModelRuntime } = await importPackage("dist/core/model-runtime.js");
+		const env = { PATH: process.env.PATH };
+		const opened = planPilotSession(
+			{ sessionFile: assignment.sessionFile, cwd: f.cwd, env },
+			{
+				agentDir: f.agentDir,
+				resolveSeatBinding,
+				createModelRuntime: () => ModelRuntime.create({ authPath: join(f.agentDir, "auth.json"), modelsPath }),
+				assertSeatAvailable() {},
+				extensions: "builtin",
+				extensionPaths: [],
+			},
+		).create({ cwd: f.cwd, env, spawnHook: (input) => input });
+		if (refusal) {
+			await assert.rejects(opened, refusal);
+			return;
+		}
+		const session = await opened;
+		t.after(() => session.dispose());
+		assert.equal(session.model.provider, customProvider);
+		assert.equal(session.model.id, customModel);
+		assert.equal(session.model.api, customApi);
+		assert.equal(session.thinkingLevel, "off");
+		const binding = resolveSeatBinding(assignment);
+		assert.equal(binding.authorize(assignment), true);
+		assert.equal(binding.authorize({ ...assignment, api: "openai-responses" }), false);
+	});
+}
 
 test("missing, stale, premature, ambiguous, malformed and unsafe assignments fail closed", async (t) => {
 	const f = setup(t);

@@ -67,7 +67,7 @@ function parseRecord(value) {
 		!value ||
 		Object.keys(value).length !== fields.length ||
 		!fields.every((key) => Object.hasOwn(value, key)) ||
-		!textFields.every((key) => typeof value[key] === "string" && value[key].length > 0) ||
+		!textFields.every((key) => typeof value[key] === "string" && value[key].trim().length > 0) ||
 		!idPattern.test(value.id) ||
 		!isAbsolute(value.sessionFile) ||
 		normalize(value.sessionFile) !== value.sessionFile ||
@@ -155,14 +155,18 @@ function packageFile(entry, relativePath) {
 
 async function loadCatalogCheck(entry) {
 	const ai = "../node_modules/@earendil-works/pi-ai/dist";
-	const [{ MODELS }, { getSupportedThinkingLevels }] = await Promise.all([
+	const [{ MODELS }, { getSupportedThinkingLevels }, { MODEL_THINKING_LEVELS }] = await Promise.all([
 		import(packageFile(entry, `${ai}/models.generated.js`)),
 		import(packageFile(entry, `${ai}/models.js`)),
+		import(packageFile(entry, `${ai}/providers/model-schema.js`)),
 	]);
 	return (record) => {
 		const provider = Object.hasOwn(MODELS, record.provider) ? MODELS[record.provider] : undefined;
 		const model = provider && Object.hasOwn(provider, record.model) ? provider[record.model] : undefined;
-		return model?.api === record.api && getSupportedThinkingLevels(model).includes(record.thinking);
+		// A catalog miss can be a site model. The host must resolve it and match its API at open.
+		return model
+			? model.api === record.api && getSupportedThinkingLevels(model).includes(record.thinking)
+			: MODEL_THINKING_LEVELS.includes(record.thinking);
 	};
 }
 
