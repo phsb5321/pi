@@ -18,7 +18,7 @@ import {
 	type ScrollbarGeometry,
 } from "./layout.ts";
 import { getLayoutNode } from "./layout-node.ts";
-import { resolveSelectionSourceLines } from "./selection-window.ts";
+import { resolveScrollSourceLines, resolveSelectionSourceLines } from "./selection-window.ts";
 import type { Terminal } from "./terminal.ts";
 import {
 	deleteAllKittyImages,
@@ -528,7 +528,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private scrollToPrompt(direction: -1 | 1): void {
 		if (!this.currentLayout) return;
 		const scrollView = this.getPrimaryScrollView();
-		const lines = getScrollViewBox(this.currentLayout, scrollView)?.scrollContentLines;
+		const lines = resolveScrollSourceLines(this.currentLayout, scrollView);
 		if (!lines) return;
 
 		for (let row = scrollView.scrollTop + direction; row >= 0 && row < lines.length; row += direction) {
@@ -619,7 +619,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		if (!search) return false;
 		const scrollView = layout.primaryScrollView ?? this.implicitScrollView;
 		const box = getScrollViewBox(layout, scrollView);
-		const lines = box?.scrollContentLines;
+		const lines = box ? resolveScrollSourceLines(layout, scrollView) : undefined;
 		if (!lines || !search.query.trim()) {
 			search.matches = [];
 			search.selectedIndex = -1;
