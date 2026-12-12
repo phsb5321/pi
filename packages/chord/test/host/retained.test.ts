@@ -3,7 +3,6 @@
 // live queries, counts and lists are made and released, with ids and grants that differ from round to round. After
 // each round the heap returns to where it was after the warm-up, and what a round made is collected.
 
-import { getHeapSpaceStatistics } from "node:v8";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { BACKGROUND_CONTEXT as context } from "../../src/context/index.ts";
 import {
@@ -34,6 +33,7 @@ import { defineTable, eq, query } from "../../src/store/index.ts";
 import type { ChordStore } from "../../src/store/store.ts";
 import {
 	assertGranted,
+	collect,
 	expectCollected,
 	flagLabel,
 	flushed,
@@ -41,7 +41,6 @@ import {
 	memoryStore,
 	rejection,
 	Server,
-	settledHeap,
 	type TestPrincipal,
 	transported,
 } from "../support.ts";
@@ -270,14 +269,6 @@ const ROWS = 30;
 const WARM_UP = 20;
 const MEASURED = 6;
 
-/**
- * What the heap may grow by over the measured rounds. Measured on 1cbc0e094 (Node 26.11): a round holds 11.5-13 MiB
- * at its peak. When the measured rounds grant the warm-up's combinations too, the heap after them is 20-29 KiB above
- * the base (heap snapshots: compiled code's dependency lists, no JS object). With fresh grants it is 254-255 KiB
- * above it, ~42 KiB a round: `grantedMembers` keeps ~1 KiB per combination of granted members (the members and their
- * `memberOrder`), 34 new ones a round. The bound is above one round's leak and far below one round's work.
- */
-const TOLERANCE = 128 * 1024;
 
 type Hosts = {
 	readonly store: ChordStore;
@@ -338,26 +329,18 @@ describe("what a host retains after work came and went", () => {
 	// Found by this test (2026-11-26): `grantedMembers` kept one entry per combination of granted members ever seen
 	// for its contract version's life (fixed: its table holds its members weakly).
 	it("returns to the heap it had after the warm-up, round after round", async () => {
-		const heaps: number[] = [];
-		let peak = 0;
+		const retained: number[] = [];
 		const last = WARM_UP + MEASURED - 1;
 		for (let index = 0; index <= last; index++) {
-			// The heap while a round's work is all held, once: each reading collects garbage five times.
-			const held = async () => {
-				peak = await settledHeap();
-			};
-			await round(next++, hosts, index === last ? held : undefined);
-			heaps.push(await dataHeap());
+			const refs = await round(next++, hosts);
+			retained.push(await retainedOf(refs));
 		}
-		const base = heaps[WARM_UP - 1]!;
-		const kib = (bytes: number) => Math.round(bytes / 1024);
-		console.log(
-			`heap after warm-up ${kib(base)} KiB; after each round, from it: ${heaps.map((heap) => kib(heap - base)).join(" ")} KiB; a round's work at its peak: ${kib(peak - base)} KiB`,
-		);
+		// A count, not bytes: what a round made is either still held or it is not. V8's heap reading wanders with
+		// collection timing and with compiled code (run 620: 191,944 bytes against a 131,072 bound on a quiet guest),
+		// while this measure has no timing in it at all.
+		console.log(`objects of each round still held after collection, from the warm-up on: ${retained.join(" ")}`);
 		expect([hosts.errors.server, hosts.errors.client]).toEqual([[], []]);
-		// The smallest of the last three rounds: a single reading wanders by 150 KiB or so (+132, +179, +180 seen in
-		// middle rounds of a run ending at +33), a leak of a round's 42 KiB lifts all three (168 KiB and more).
-		expect(Math.min(...heaps.slice(-3)) - base).toBeLessThan(TOLERANCE);
+		expect(retained.slice(WARM_UP)).toEqual(new Array<number>(MEASURED).fill(0));
 	}, 60_000);
 
 	it("collects a round's server objects (with their attempts), decisions, served holds and lists", async () => {
@@ -478,11 +461,14 @@ function replicasOf(object: RemoteObject): object[] {
 	return [...members.state.keys()].filter((name) => !grantable.has(name)).map((name) => object.member(name));
 }
 
-/** `settledHeap()` without V8's code spaces: compiled code keeps growing over the rounds and is no host's memory. */
-async function dataHeap(): Promise<number> {
-	const heap = await settledHeap();
-	const code = getHeapSpaceStatistics().filter(({ space_name }) => space_name.startsWith("code_"));
-	return code.reduce((rest, space) => rest - space.space_used_size, heap);
+/** How many of a round's objects are still held once garbage is collected, repeatedly. */
+async function retainedOf(refs: RoundRefs): Promise<number> {
+	const all = [...refs.objects, ...refs.references, ...refs.granted, ...refs.members];
+	for (let attempt = 0; attempt < 10 && all.some((ref) => ref.deref() !== undefined); attempt++) {
+		await flushed();
+		collect();
+	}
+	return all.filter((ref) => ref.deref() !== undefined).length;
 }
 
 /** Clears what `tracked` recorded: its weak references are no round's memory. */

@@ -99,6 +99,11 @@ export async function counted(work: (context: Context) => void): Promise<Counts>
 setFlagsFromString("--expose-gc");
 const gc = runInNewContext("gc") as () => void;
 
+/** One forced collection, for a count of what is still held. */
+export function collect(): void {
+	gc();
+}
+
 /** Expects every referent to be collected once nothing else holds it. */
 export async function expectCollected(...refs: WeakRef<object>[]): Promise<void> {
 	for (let round = 0; round < 10 && refs.some((ref) => ref.deref() !== undefined); round++) {

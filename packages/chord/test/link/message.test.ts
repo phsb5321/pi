@@ -1030,26 +1030,27 @@ describe("the binary codec's medium strings", () => {
 		};
 		// Warmed up first: while the encoder is still being compiled the two paths tier up at different times, and the
 		// ratio then says when, not what they cost (2.0 to 2.2 cold, 1.1 warm).
-		for (let round = 0; round < 10; round++) {
+		for (let round = 0; round < 20; round++) {
 			encode(4_095);
 			encode(4_096);
 		}
 		const medium: number[] = [];
 		const long: number[] = [];
-		for (let round = 0; round < 11; round++) {
+		for (let round = 0; round < 41; round++) {
 			medium.push(encode(4_095));
 			long.push(encode(4_096));
 		}
-		// The medians sort in place, so the samples are kept as measured, for a failure's message only.
+		// The fastest sample of each size. A scheduler pause can only inflate a sample, never deflate it, so the
+		// minimum is the cost the encoder has; the median carried the machine's noise (run 623 on a quiet guest).
 		const mediumSamples = [...medium];
 		const longSamples = [...long];
-		const median = (list: number[]) => list.sort((a, b) => a - b)[5]!;
-		const mediumMedian = median(medium);
-		const longMedian = median(long);
+		const fastest = (list: number[]) => list.reduce((least, value) => Math.min(least, value), Number.POSITIVE_INFINITY);
+		const mediumFastest = fastest(medium);
+		const longFastest = fastest(long);
 		// Collected outside every timed section, so a failure can tell cost from scheduling.
-		const diagnostics = `node ${process.version}; medium (4,095) samples ms [${mediumSamples.join(", ")}]; long (4,096) samples ms [${longSamples.join(", ")}]; medians ${mediumMedian} / ${longMedian} = ${mediumMedian / longMedian}; each sample encodes 2,000 messages; 10 warm-up pairs then 11 measured pairs, medium first`;
+		const diagnostics = `node ${process.version}; medium (4,095) samples ms [${mediumSamples.join(", ")}]; long (4,096) samples ms [${longSamples.join(", ")}]; fastest ${mediumFastest} / ${longFastest} = ${mediumFastest / longFastest}; each sample encodes 2,000 messages; 20 warm-up pairs then 41 measured pairs, medium first`;
 		// Unit by unit (a loop over the text) this was 3 times as long; with an encoded copy 1.3 times.
-		expect(mediumMedian / longMedian, diagnostics).toBeLessThan(2);
+		expect(mediumFastest / longFastest, diagnostics).toBeLessThan(2);
 	});
 });
 
