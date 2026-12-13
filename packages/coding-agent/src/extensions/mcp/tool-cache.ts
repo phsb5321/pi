@@ -11,7 +11,7 @@
  * once at startup to refill the entry. A damaged or unreadable file is an empty cache.
  */
 
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Tool as McpTool } from "@earendil-works/pi-mcp";
@@ -87,7 +87,8 @@ export class McpToolCache {
 		data.servers[entry.name] = { key, snapshot };
 		try {
 			mkdirSync(dirname(this.path), { recursive: true });
-			const temp = `${this.path}.${process.pid}.tmp`;
+			// Not keyed by the pid: the sessions of a shared host are one process.
+			const temp = `${this.path}.${randomBytes(6).toString("hex")}.tmp`;
 			writeFileSync(temp, `${JSON.stringify(data)}\n`, { mode: 0o600 });
 			renameSync(temp, this.path);
 		} catch {

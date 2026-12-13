@@ -29,7 +29,17 @@
  * with `codemode` exposure connects. A project value overrides the global one.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	realpathSync,
+	renameSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { isMcpServerOverride, mcpNamespace } from "@earendil-works/pi-mcp";
 import { CONFIG_DIR_NAME } from "../../config.ts";
@@ -237,5 +247,21 @@ function editMcpServers(
 	if (!edit(servers, parsed)) return;
 	const indent = (text && /^([ \t]+)\S/m.exec(text)?.[1]) || "  ";
 	mkdirSync(dirname(path), { recursive: true });
-	writeFileSync(path, `${JSON.stringify(parsed, null, indent)}\n`);
+	writeFileAtomic(path, `${JSON.stringify(parsed, null, indent)}\n`);
+}
+
+/**
+ * Replace `path` through a temp file and a rename. Every session of a shared host reads this file, so an
+ * in-place write could show them a truncated one; a symlinked file keeps its link and its mode.
+ */
+function writeFileAtomic(path: string, text: string): void {
+	const target = existsSync(path) ? realpathSync(path) : path;
+	const temp = `${target}.${randomBytes(6).toString("hex")}.tmp`;
+	try {
+		writeFileSync(temp, text, existsSync(target) ? { mode: statSync(target).mode & 0o777 } : undefined);
+		renameSync(temp, target);
+	} catch (error) {
+		rmSync(temp, { force: true });
+		throw error;
+	}
 }
