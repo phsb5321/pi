@@ -368,8 +368,8 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 	const host = new SharedSessionHost({
 		isolateApiProviders: true,
 		seatScratchParent: join(socketDir, "scratch"),
-		onScratchDeferred: (clientId, root, reason) =>
-			log(`scratch root of ${clientId} left in place (${root}): ${reason}`),
+		onScratchLeft: (clientId, root, note) =>
+			log(`scratch root of ${clientId} left in place for the reaper (${root})${note ? `: ${note}` : ""}`),
 	});
 	const opener = new PilotOpener(
 		{

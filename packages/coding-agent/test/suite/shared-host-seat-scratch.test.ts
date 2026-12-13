@@ -5,17 +5,22 @@
  *
  * Claim: distinct roots and scoped cleanup. Not a security boundary: mode 0700 does not separate two seats of one OS user.
  */
-import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { findScratchHolder } from "../../src/core/seat-scratch.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { type SharedClientContext, SharedSessionHost } from "../../src/core/shared-session-host.ts";
 import { createBashTool } from "../../src/core/tools/bash.ts";
 import { createHarness, getMessageText, getToolResult, type Harness } from "./harness.ts";
+
+/** The parsed lines of the scratch ledger of a host. */
+const ledgerLines = (parent: string) =>
+	readFileSync(path.join(parent, "ledger.jsonl"), "utf8")
+		.trim()
+		.split("\n")
+		.map((line) => JSON.parse(line) as { state: string; root: string });
 
 const KEYS = ["TMPDIR", "PI_SCRATCH_DIR", "PI_ARTIFACT_ROOT"] as const;
 const grants = {
@@ -36,12 +41,12 @@ describe("shared host: per-seat scratch roots", () => {
 		cleanups.push(() => rmSync(root, { recursive: true, force: true }));
 		const parent = path.join(root, "host-owned", "scratch");
 		mkdirSync(path.join(root, "host-owned"), { mode: 0o700 });
-		const deferredLog: string[] = [];
+		const leftLog: string[] = [];
 		const host = new SharedSessionHost(
 			options.scratch
 				? {
 						seatScratchParent: parent,
-						onScratchDeferred: (id, root, reason) => deferredLog.push(`${id} ${root} ${reason}`),
+						onScratchLeft: (id, root, note) => leftLog.push(`${id} ${root}${note ? ` ${note}` : ""}`),
 					}
 				: {},
 		);
@@ -70,7 +75,7 @@ describe("shared host: per-seat scratch roots", () => {
 		};
 		await openSeat("a");
 		await openSeat("b");
-		return { root, parent, host, harnesses, contexts, deferredLog };
+		return { root, parent, host, harnesses, contexts, leftLog };
 	}
 
 	const probe = (who: string) =>
@@ -124,14 +129,14 @@ describe("shared host: per-seat scratch roots", () => {
 		for (const root of [a[0], b[0]]) expect(statSync(root).mode & 0o777).toBe(0o700);
 		// the host's own env was never written (no artifact roots created in the host env)
 		for (const key of KEYS) expect(process.env[key]).toBe(before[key]);
-		expect(readdirSync(parent).length).toBe(2);
+		expect(readdirSync(parent).filter((name) => name.startsWith("seat-")).length).toBe(2); // plus the ledger
 	});
 
-	it("removes only a released seat's root: a refused seat leaves the other seat's files, closing the host removes the rest", async () => {
+	it("a refused seat's root is left and recorded, the other seats' files stay, and closing the host removes nothing", async () => {
 		const { host, harnesses, parent } = await setup({ scratch: true });
 		const { a, b } = await runProbes(host, harnesses);
 
-		// a third registration is refused after its root was created: only its own root goes
+		// a third registration is refused after its root was created: its root is left and recorded like any other, A and B are untouched
 		await expect(
 			host.register({
 				clientId: "c",
@@ -143,56 +148,49 @@ describe("shared host: per-seat scratch roots", () => {
 				},
 			}),
 		).rejects.toThrow("open refused");
-		expect(readdirSync(parent).sort()).toEqual([a[0], b[0]].map((p) => p.slice(parent.length + 1)).sort());
+		const roots = readdirSync(parent).filter((name) => name.startsWith("seat-"));
+		expect(roots.length).toBe(3);
+		expect(roots).toEqual(expect.arrayContaining([a[0], b[0]].map((p) => p.slice(parent.length + 1))));
 		expect(readFileSync(path.join(a[0], "who.txt"), "utf8")).toBe("A");
 		expect(readFileSync(path.join(b[0], "who.txt"), "utf8")).toBe("B");
 
+		// RS7-A: closing the host removes NOTHING. Every root is left for an outside reaper, each is recorded, and the refused seat's root too.
 		await host.close();
-		expect(existsSync(a[0])).toBe(false);
-		expect(existsSync(b[0])).toBe(false);
-		expect(existsSync(parent)).toBe(true);
+		expect(existsSync(a[0])).toBe(true);
+		expect(existsSync(b[0])).toBe(true);
+		expect(readFileSync(path.join(a[0], "who.txt"), "utf8")).toBe("A");
+		const states = ledgerLines(parent);
+		const count = (root: string, state: string) => states.filter((l) => l.root === root && l.state === state).length;
+		expect([
+			count(a[0], "created"),
+			count(a[0], "released"),
+			count(b[0], "created"),
+			count(b[0], "released"),
+		]).toEqual([1, 1, 1, 1]);
+		expect(states.filter((l) => l.state === "released").length).toBe(3); // a, b and the refused third seat
 	});
 
-	// the seat env carries no PATH, so the detaching tool is named by path
-	const setsid = execFileSync("sh", ["-c", "command -v setsid"], { encoding: "utf8" }).trim();
-
-	it("unregister(a) removes only seat a's root, and leaves it while a detached child of seat a still holds it", async () => {
-		const { host, harnesses, deferredLog } = await setup({ scratch: true });
+	it("unregister(a) records the release of seat a only and removes nothing, even a root nothing holds", async () => {
+		const { host, harnesses, parent, leftLog } = await setup({ scratch: true });
 		const { a, b } = await runProbes(host, harnesses);
-		// seat A's own bash tool starts a detached process whose cwd is A's root, as an agent might leave behind
-		harnesses.get("a")?.setResponses([
-			fauxAssistantMessage(
-				fauxToolCall("bash", {
-					command: `cd "$TMPDIR" && (${setsid} ${process.execPath} -e "setInterval(() => {}, 1e6)" </dev/null >/dev/null 2>&1 &) ; echo started`,
-				}),
-				{ stopReason: "toolUse" },
-			),
-			fauxAssistantMessage("done"),
-		]);
-		const attachment = host.attach(grants.a);
-		await attachment.prompt("leave a child");
-		const holder = await findScratchHolder(a[0]);
-		const childPid = Number(/pid (\d+)/.exec(holder ?? "")?.[1]);
-		cleanups.push(() => {
-			try {
-				process.kill(childPid, "SIGKILL");
-			} catch {}
-		});
-		expect(childPid).toBeGreaterThan(0);
-
-		await expect(host.unregister("a")).rejects.toThrow("attached");
-		attachment.detach();
 		await host.unregister("a");
-		expect(deferredLog).toEqual([expect.stringContaining(`a ${a[0]} pid ${childPid}`)]);
-		expect(existsSync(a[0])).toBe(true); // left: the child still holds it
+		expect(leftLog).toEqual([`a ${a[0]}`]); // reported once, with no failure note
+		expect(existsSync(a[0])).toBe(true); // left: the host never removes a root
+		expect(existsSync(path.join(a[0], "who.txt"))).toBe(true);
 		expect(existsSync(path.join(b[0], "who.txt"))).toBe(true); // seat B untouched
+		const released = ledgerLines(parent).filter((l) => l.state === "released");
+		expect(released.map((l) => l.root)).toEqual([a[0]]);
 		await expect(host.unregister("a")).rejects.toThrow("not registered");
+		await host.close();
+		expect(existsSync(a[0])).toBe(true);
+		expect(existsSync(b[0])).toBe(true);
+	});
 
-		process.kill(childPid, "SIGKILL");
-		await new Promise((resolve) => setTimeout(resolve, 200));
-		await host.close(); // retries the deferred root; B goes with its session
-		expect(existsSync(a[0])).toBe(false);
-		expect(existsSync(b[0])).toBe(false);
+	it("no host source file can remove a directory tree: the removal was deleted, not bounded (RS7-A)", () => {
+		for (const file of ["../../src/core/seat-scratch.ts", "../../src/core/shared-session-host.ts"]) {
+			const text = readFileSync(new URL(file, import.meta.url), "utf8");
+			expect(text).not.toMatch(/\brmSync\b|\brm\(|recursive:\s*true|findScratchHolder|readlinkSync/);
+		}
 	});
 
 	// RS6-A item 2: RELEASING is set before any await.
@@ -209,9 +207,10 @@ describe("shared host: per-seat scratch roots", () => {
 		await Promise.all([first, second, closing]);
 
 		expect(dispose).toHaveBeenCalledTimes(1);
-		expect(existsSync(a[0])).toBe(false); // removed (once: a second removal would have found nothing and a double dispose would show above)
-		expect(existsSync(b[0])).toBe(false); // the close released the other seat
-		expect(readdirSync(parent)).toEqual([]);
+		expect(existsSync(a[0])).toBe(true); // left in place
+		expect(existsSync(b[0])).toBe(true); // the close released the other seat and left its root too
+		const released = ledgerLines(parent).filter((l) => l.state === "released");
+		expect(released.map((l) => l.root).sort()).toEqual([a[0], b[0]].sort()); // one release line per seat: the shared promise released once
 		await expect(host.unregister("a")).rejects.toThrow("not registered");
 	});
 

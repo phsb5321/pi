@@ -21,7 +21,12 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { createApiProviderScope } from "@earendil-works/pi-ai/compat";
 import type { AgentSession, AgentSessionEvent } from "./agent-session.ts";
-import { createSeatScratch, ensurePrivateDirectory, removeSeatScratch, SEAT_SCRATCH_ENV_KEYS } from "./seat-scratch.ts";
+import {
+	createRecordedSeatScratch,
+	ensurePrivateDirectory,
+	recordSeatScratch,
+	SEAT_SCRATCH_ENV_KEYS,
+} from "./seat-scratch.ts";
 import type { SessionEntry } from "./session-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "./slash-commands.ts";
 import type { BashSpawnHook } from "./tools/bash.ts";
@@ -143,7 +148,7 @@ interface HostedClient {
 	reloadState: "ready" | "reloading" | "failed";
 	readonly run: <T>(action: () => T) => T;
 	/** Removes this seat's private scratch root; a no-op when the host gives seats none. */
-	readonly releaseScratch: () => Promise<void>;
+	readonly releaseScratch: () => void;
 	/** Set, before any await, when the host starts releasing this client: from then on it can be neither attached nor released again. */
 	releasing?: Promise<void>;
 	readonly secretDigest: Buffer;
@@ -160,13 +165,13 @@ export interface SharedSessionHostOptions {
 	isolateApiProviders?: boolean;
 	/** A listener threw. Delivery to other listeners and the session's run continue. */
 	onListenerError?: (clientId: string, error: unknown) => void;
-	/** A seat's scratch root was LEFT in place because a process still holds it, or its identity changed. The root stays until a later release. */
-	onScratchDeferred?: (clientId: string, root: string, reason: string) => void;
+	/** A seat was released; its scratch root is LEFT in place (the host never removes one). `note` names a failure to record the release. */
+	onScratchLeft?: (clientId: string, root: string, note?: string) => void;
 	/**
 	 * Host-owned absolute directory (created 0700 if missing) under which every seat gets its own private scratch root. The root
 	 * is published as TMPDIR, PI_SCRATCH_DIR and PI_ARTIFACT_ROOT in that seat's env and in the env of the tools it spawns, and is
-	 * removed (only that root) when the seat's session is released. The host's own process.env is never written. Distinct roots and
-	 * scoped cleanup, not a security boundary: two seats of one OS user can still read each other's roots. Unset: seats keep the
+	 * recorded in `<parent>/ledger.jsonl` and NEVER removed by the host (marked "released" when the seat is released). The host's own
+	 * process.env is never written. Distinct roots, not a security boundary: two seats of one OS user can still read each other's roots. Unset: seats keep the
 	 * env their pane sent.
 	 */
 	seatScratchParent?: string;
@@ -295,8 +300,6 @@ export class SharedSessionHost {
 	private closing: Promise<void> | undefined;
 
 	private readonly scratchParent: string | undefined;
-	/** Roots left in place because something still held them: root path to a retry. Crash leftovers are NOT tracked (see seat-scratch.ts). */
-	private readonly deferredScratch = new Map<string, () => Promise<unknown>>();
 
 	constructor(options: SharedSessionHostOptions = {}) {
 		this.options = options;
@@ -326,19 +329,20 @@ export class SharedSessionHost {
 		const env: Record<string, string> = {};
 		for (const [key, value] of Object.entries(registration.env)) if (value !== undefined) env[key] = value;
 		const scratchParent = this.scratchParent;
-		const scratchRoot = scratchParent ? createSeatScratch(scratchParent, clientId) : undefined;
+		const scratchRoot = scratchParent ? createRecordedSeatScratch(scratchParent, clientId) : undefined;
 		// The seat's own root replaces whatever the pane sent: a pane's TMPDIR names the pane's machine, not this host.
 		if (scratchRoot) for (const key of SEAT_SCRATCH_ENV_KEYS) env[key] = scratchRoot.root;
 		Object.freeze(env);
-		// Leaves the root (and says why) while a process still holds it; a deferred root is tried again at host close.
-		const dropScratch = async (): Promise<void> => {
+		// The root is never removed here: the release is recorded and the root is left (a failure to record is reported, not fatal).
+		const dropScratch = (): void => {
 			if (!scratchParent || !scratchRoot) return;
-			const outcome = await removeSeatScratch(scratchParent, scratchRoot);
-			if (outcome.removed) this.deferredScratch.delete(scratchRoot.root);
-			else {
-				this.deferredScratch.set(scratchRoot.root, () => removeSeatScratch(scratchParent, scratchRoot));
-				this.options.onScratchDeferred?.(clientId, scratchRoot.root, outcome.reason);
+			let note: string | undefined;
+			try {
+				recordSeatScratch(scratchParent, scratchRoot, "released");
+			} catch (error) {
+				note = `release not recorded: ${(error as Error).message}`;
 			}
+			this.options.onScratchLeft?.(clientId, scratchRoot.root, note);
 		};
 		let sessionId: string | undefined;
 		const spawnHook: BashSpawnHook = (spawn) => {
@@ -363,7 +367,7 @@ export class SharedSessionHost {
 		try {
 			session = await run(() => registration.open(context));
 		} catch (error) {
-			await dropScratch();
+			dropScratch();
 			throw error;
 		}
 		sessionId = session.sessionManager.getSessionId();
@@ -379,7 +383,7 @@ export class SharedSessionHost {
 			try {
 				await run(() => session.dispose());
 			} finally {
-				await dropScratch();
+				dropScratch();
 			}
 			throw new Error(refusal);
 		}
@@ -608,7 +612,7 @@ export class SharedSessionHost {
 				await hosted.session.dispose();
 			});
 			// Only after the session is released: a tool of this seat may still have been writing into its root.
-			await hosted.releaseScratch();
+			hosted.releaseScratch();
 			this.clients.delete(clientId);
 		})();
 		return hosted.releasing;
@@ -629,7 +633,6 @@ export class SharedSessionHost {
 				failures.push(error);
 			}
 		}
-		for (const retry of [...this.deferredScratch.values()]) await retry(); // a root whose holder has since exited goes now
 		if (failures.length > 0) throw new AggregateError(failures, "Shared host release could not be confirmed");
 	}
 }
