@@ -44,6 +44,7 @@ import {
 } from "@earendil-works/pi-ai/compat";
 import { getAgentDir } from "../../config.ts";
 import type { ToolDefinition } from "../../core/extensions/index.ts";
+import { setExtensionTranspileCacheDir } from "../../core/extensions/loader.ts";
 import { ModelRuntime, type SharedProviderAuthority } from "../../core/model-runtime.ts";
 import { DefaultResourceLoader } from "../../core/resource-loader.ts";
 import { createAgentSession } from "../../core/sdk.ts";
@@ -363,6 +364,9 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 		extensionPaths: [...(options.extensionPaths ?? [])],
 	};
 	const plan = options.plan ?? planPilotSession;
+	// The extension transpile cache lives in the host's own 0700 directory, not wherever a seat's TMPDIR points.
+	const transpileCache = setExtensionTranspileCacheDir(join(socketDir, "jiti"));
+	if ("disabled" in transpileCache) log(`extension transpile cache disabled: ${transpileCache.disabled}`);
 	// Every seat gets a private scratch root under the host's own 0700 directory; the host's process.env is never written.
 	const host = new SharedSessionHost({ isolateApiProviders: true, seatScratchParent: join(socketDir, "scratch") });
 	const opener = new PilotOpener(

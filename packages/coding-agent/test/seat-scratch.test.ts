@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, wri
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createSeatScratch, ensureSeatScratchParent, removeSeatScratch } from "../src/core/seat-scratch.ts";
+import { createSeatScratch, ensurePrivateDirectory, removeSeatScratch } from "../src/core/seat-scratch.ts";
 
 describe("seat scratch roots", () => {
 	let base: string;
@@ -15,7 +15,7 @@ describe("seat scratch roots", () => {
 	});
 
 	it("creates the parent 0700 and each root exclusively, 0700, with distinct names", () => {
-		const parent = ensureSeatScratchParent(join(base, "scratch"));
+		const parent = ensurePrivateDirectory(join(base, "scratch"));
 		const one = createSeatScratch(parent, "client/one");
 		const two = createSeatScratch(parent, "client/one");
 		expect(one).not.toBe(two);
@@ -27,16 +27,16 @@ describe("seat scratch roots", () => {
 		const real = join(base, "real");
 		mkdirSync(real, { mode: 0o700 });
 		symlinkSync(real, join(base, "link"));
-		expect(() => ensureSeatScratchParent(join(base, "link"))).toThrow("not a plain directory");
+		expect(() => ensurePrivateDirectory(join(base, "link"))).toThrow("not a plain directory");
 		const open = join(base, "open");
 		mkdirSync(open);
 		chmodSync(open, 0o755);
-		expect(() => ensureSeatScratchParent(open)).toThrow("not mode 0700");
-		expect(() => ensureSeatScratchParent("relative/scratch")).toThrow("absolute");
+		expect(() => ensurePrivateDirectory(open)).toThrow("not mode 0700");
+		expect(() => ensurePrivateDirectory("relative/scratch")).toThrow("absolute");
 	});
 
 	it("removes exactly one root and refuses anything that is not a seat root under the parent", () => {
-		const parent = ensureSeatScratchParent(join(base, "scratch"));
+		const parent = ensurePrivateDirectory(join(base, "scratch"));
 		const one = createSeatScratch(parent, "a");
 		const two = createSeatScratch(parent, "b");
 		writeFileSync(join(one, "f"), "1");

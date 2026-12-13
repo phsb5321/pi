@@ -37,18 +37,18 @@ function assertPrivateDirectory(path: string, what: string): void {
 }
 
 /**
- * Creates (or re-validates) the host-owned parent of all seat roots. `parent` must be absolute and must live under a directory
+ * Creates (or re-validates) a host-owned private directory: the parent of all seat roots, or the transpile cache. `parent` must be absolute and must live under a directory
  * the host itself owns (the shared host passes a child of its 0700 socket directory); it is created 0700 if missing.
  */
-export function ensureSeatScratchParent(parent: string): string {
+export function ensurePrivateDirectory(parent: string): string {
 	const absolute = resolve(parent);
-	if (absolute !== parent) throw new Error(`seat scratch parent ${parent} must be an absolute, normalized path`);
+	if (absolute !== parent) throw new Error(`private directory ${parent} must be an absolute, normalized path`);
 	try {
 		lstatSync(absolute);
 	} catch {
 		mkdirSync(absolute, { mode: 0o700 });
 	}
-	assertPrivateDirectory(absolute, "seat scratch parent");
+	assertPrivateDirectory(absolute, "private directory");
 	return absolute;
 }
 

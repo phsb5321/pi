@@ -21,12 +21,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { createApiProviderScope } from "@earendil-works/pi-ai/compat";
 import type { AgentSession, AgentSessionEvent } from "./agent-session.ts";
-import {
-	createSeatScratch,
-	ensureSeatScratchParent,
-	removeSeatScratch,
-	SEAT_SCRATCH_ENV_KEYS,
-} from "./seat-scratch.ts";
+import { createSeatScratch, ensurePrivateDirectory, removeSeatScratch, SEAT_SCRATCH_ENV_KEYS } from "./seat-scratch.ts";
 import type { SessionEntry } from "./session-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "./slash-commands.ts";
 import type { BashSpawnHook } from "./tools/bash.ts";
@@ -299,7 +294,7 @@ export class SharedSessionHost {
 
 	constructor(options: SharedSessionHostOptions = {}) {
 		this.options = options;
-		this.scratchParent = options.seatScratchParent ? ensureSeatScratchParent(options.seatScratchParent) : undefined;
+		this.scratchParent = options.seatScratchParent ? ensurePrivateDirectory(options.seatScratchParent) : undefined;
 	}
 
 	/** Registers a client and opens its session. Resolves to the session id. */
