@@ -58,7 +58,7 @@ async function seatRuntime(agentDir: string): Promise<ModelRuntime> {
 		modelsPath: join(agentDir, "models.json"),
 	});
 	for (const providerId of ["faux", "faux2"]) {
-		const faux = registerFauxProvider({ models: [{ id: "echo" }] });
+		const faux = registerFauxProvider({ models: [{ id: "echo", reasoning: providerId === "faux" }] });
 		const inner = getApiProvider(faux.api);
 		if (!inner) throw new Error("The faux api is not registered");
 		registerApiProvider(
@@ -221,6 +221,18 @@ describe("shared pilot provider fence: a seat reaches a provider only under its 
 		}));
 		await expect(planFor(s, "faux/echo").create(s.context)).rejects.toThrow("api mismatch");
 		expect(s.runtimes).toHaveLength(1);
+		expect(calls).toEqual([]);
+	});
+
+	it("refuses an owner-assigned thinking level the runtime model does not support", async () => {
+		const authorize = vi.fn(admit);
+		const s = tracked("b", () => ({ provider: "faux2", model: "echo", thinking: "high", authorize }));
+		const opening = planFor(s)
+			.create(s.context)
+			.then((session) => session.dispose());
+		await expect(opening).rejects.toThrow("Seat assignment thinking mismatch");
+		expect(s.runtimes).toHaveLength(1);
+		expect(authorize).not.toHaveBeenCalled();
 		expect(calls).toEqual([]);
 	});
 
