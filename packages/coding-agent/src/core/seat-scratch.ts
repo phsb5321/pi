@@ -76,61 +76,144 @@ const underRoot = (target: string, roots: readonly string[]): boolean => {
 	return roots.some((root) => path === root || path.startsWith(`${root}/`));
 };
 
+const SCAN_DEFAULTS = { maxProcesses: 10_000, maxFdsPerProcess: 20_000, maxMs: 5_000 } as const;
+const yieldToEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
+const vanished = (error: unknown) => {
+	const code = (error as NodeJS.ErrnoException).code;
+	return code === "ENOENT" || code === "ESRCH";
+};
+
+export interface HolderScanOptions {
+	/** Processes looked at before the scan gives up. */
+	maxProcesses?: number;
+	/** Open files looked at per process before the scan gives up. */
+	maxFdsPerProcess?: number;
+	/** Wall time before the scan gives up. */
+	maxMs?: number;
+	/** The pid to skip (default: this process). */
+	self?: number;
+	/** Test seam: the three reads of the scan, so a vanishing or unreadable file can be staged. Default: the real /proc. */
+	ops?: Partial<ProcOps>;
+}
+
+interface ProcOps {
+	readdir: (path: string) => string[];
+	readlink: (path: string) => string;
+	uidOf: (path: string) => number;
+}
+
 /**
- * Looks for a process of this user that still uses `root`: its cwd or any open file under it. A bounded, targeted scan (cwd and
- * fd links only: no environ, no cgroup, no status; at most `limit` processes). Returns a description of the first holder, or of why
- * the scan cannot say ("cannot inspect", "too many processes"), or undefined when nothing holds the root. Not atomic: a process
- * can start using the root after the scan, so this narrows the window, it does not close it.
+ * Looks for a process of this user that still uses `root`: its cwd or any open file under it. Targeted (cwd and fd links only: no
+ * environ, no cgroup, no status) and bounded in processes, files per process and wall time; it yields to the event loop between
+ * processes (and every 512 files), because a shared host serves every seat on that loop.
+ *
+ * Fails CLOSED. It returns a description of a holder, or of why it cannot say (a cap was hit, a link could not be read), and
+ * undefined only when every process and every file was looked at and none is under the root. A process or file that vanished
+ * mid-scan (ENOENT/ESRCH) is skipped alone: the rest of that process's files are still looked at. A holder found anywhere wins over
+ * an unreadable one. Not atomic: a process can start using the root after the scan; callers re-check the root's identity after it.
  */
-export function findScratchHolder(root: string, options: { limit?: number; self?: number } = {}): string | undefined {
+export async function findScratchHolder(root: string, options: HolderScanOptions = {}): Promise<string | undefined> {
 	const uid = effectiveUid();
 	if (uid === undefined) return "no POSIX uid: cannot scan";
 	const roots = [root, realpathSync(root)];
-	const limit = options.limit ?? 10_000;
+	const maxProcesses = options.maxProcesses ?? SCAN_DEFAULTS.maxProcesses;
+	const maxFds = options.maxFdsPerProcess ?? SCAN_DEFAULTS.maxFdsPerProcess;
+	const maxMs = options.maxMs ?? SCAN_DEFAULTS.maxMs;
 	const self = options.self ?? process.pid;
+	const ops: ProcOps = {
+		readdir: readdirSync,
+		readlink: readlinkSync,
+		uidOf: (path) => statSync(path).uid,
+		...options.ops,
+	};
+	const started = Date.now();
+	const overTime = () => Date.now() - started >= maxMs;
+	let unreadable: string | undefined;
 	let seen = 0;
-	for (const name of readdirSync("/proc")) {
+	for (const name of ops.readdir("/proc")) {
 		if (!/^[0-9]+$/.test(name) || Number(name) === self) continue;
-		if (++seen > limit) return `more than ${limit} processes: cannot scan`;
+		if (++seen > maxProcesses) return `more than ${maxProcesses} processes: cannot scan`;
+		if (overTime()) return `scan took longer than ${maxMs} ms: cannot scan`;
+		await yieldToEventLoop();
 		const base = `/proc/${name}`;
 		try {
-			if (statSync(base).uid !== uid) continue;
-			if (underRoot(readlinkSync(`${base}/cwd`), roots)) return `pid ${name} has its cwd in the root`;
-			for (const fd of readdirSync(`${base}/fd`)) {
-				if (underRoot(readlinkSync(`${base}/fd/${fd}`), roots)) return `pid ${name} holds fd ${fd} in the root`;
-			}
+			if (ops.uidOf(base) !== uid) continue;
 		} catch (error) {
-			const code = (error as NodeJS.ErrnoException).code;
-			if (code === "ENOENT" || code === "ESRCH") continue; // the process or the fd went away
-			return `cannot inspect pid ${name}: ${code ?? (error as Error).message}`;
+			if (vanished(error)) continue;
+			unreadable ??= `cannot inspect pid ${name}: ${(error as Error).message}`;
+			continue;
+		}
+		// Each link on its own: one that vanished or cannot be read must not hide the others.
+		const held = (link: string, what: string): string | undefined => {
+			try {
+				if (underRoot(ops.readlink(link), roots)) return `pid ${name} ${what} in the root`;
+			} catch (error) {
+				if (!vanished(error))
+					unreadable ??= `cannot inspect pid ${name} (${what}): ${(error as NodeJS.ErrnoException).code}`;
+			}
+			return undefined;
+		};
+		const cwd = held(`${base}/cwd`, "has its cwd");
+		if (cwd) return cwd;
+		let fds: string[] = [];
+		try {
+			fds = ops.readdir(`${base}/fd`);
+		} catch (error) {
+			if (!vanished(error))
+				unreadable ??= `cannot inspect pid ${name}: fd list ${(error as NodeJS.ErrnoException).code}`;
+		}
+		if (fds.length > maxFds) return `pid ${name} has more than ${maxFds} open files: cannot scan`;
+		let looked = 0;
+		for (const fd of fds) {
+			const hit = held(`${base}/fd/${fd}`, `holds fd ${fd}`);
+			if (hit) return hit;
+			if (++looked % 512 === 0) {
+				if (overTime()) return `scan took longer than ${maxMs} ms: cannot scan`;
+				await yieldToEventLoop();
+			}
 		}
 	}
-	return undefined;
+	return unreadable;
 }
 
 export type SeatScratchRelease = { readonly removed: true } | { readonly removed: false; readonly reason: string };
 
+const IDENTITY_CHANGED = "the root is not the directory that was created (identity changed)";
+
 /**
  * Removes ONE seat root, only when it is still the directory that was created (dev+inode), it is a plain directory owned by us
- * with mode 0700, and no process of this user holds it. Otherwise the root is LEFT and the reason returned. A root that is already
- * gone counts as removed. Never removes anything that is not a direct child of `parent` named like a seat root.
+ * with mode 0700, and no process of this user holds it. The identity is checked before the scan AND again after it, immediately
+ * before the removal (the scan yields to the event loop, so the directory can be swapped meanwhile). Otherwise the root is LEFT and the
+ * reason returned. A root that is already gone counts as removed. Never removes anything that is not a direct child of `parent` named
+ * like a seat root. `scan` is for tests.
  */
-export function removeSeatScratch(parent: string, scratch: SeatScratch): SeatScratchRelease {
+export async function removeSeatScratch(
+	parent: string,
+	scratch: SeatScratch,
+	scan: (root: string) => Promise<string | undefined> = findScratchHolder,
+): Promise<SeatScratchRelease> {
 	const { root } = scratch;
 	if (dirname(root) !== parent || !basename(root).startsWith("seat-")) {
 		throw new Error(`refusing to remove ${root}: not a seat root under ${parent}`);
 	}
-	let stat: ReturnType<typeof lstatSync>;
-	try {
-		stat = lstatSync(root);
-	} catch {
-		return { removed: true };
-	}
-	if (stat.dev !== scratch.dev || stat.ino !== scratch.ino)
-		return { removed: false, reason: "the root is not the directory that was created (identity changed)" };
+	const sameDirectory = (): "gone" | "same" | "changed" => {
+		let stat: ReturnType<typeof lstatSync>;
+		try {
+			stat = lstatSync(root);
+		} catch {
+			return "gone";
+		}
+		return stat.dev === scratch.dev && stat.ino === scratch.ino ? "same" : "changed";
+	};
+	const before = sameDirectory();
+	if (before === "gone") return { removed: true };
+	if (before === "changed") return { removed: false, reason: IDENTITY_CHANGED };
 	assertPrivateDirectory(root, "seat scratch root");
-	const holder = findScratchHolder(root);
+	const holder = await scan(root);
 	if (holder) return { removed: false, reason: holder };
+	const after = sameDirectory();
+	if (after === "gone") return { removed: true };
+	if (after === "changed") return { removed: false, reason: `${IDENTITY_CHANGED} during the holder scan` };
 	rmSync(root, { recursive: true, force: true });
 	return { removed: true };
 }

@@ -143,7 +143,9 @@ interface HostedClient {
 	reloadState: "ready" | "reloading" | "failed";
 	readonly run: <T>(action: () => T) => T;
 	/** Removes this seat's private scratch root; a no-op when the host gives seats none. */
-	readonly releaseScratch: () => void;
+	readonly releaseScratch: () => Promise<void>;
+	/** Set, before any await, when the host starts releasing this client: from then on it can be neither attached nor released again. */
+	releasing?: Promise<void>;
 	readonly secretDigest: Buffer;
 	readonly context: SharedClientContext;
 	readonly session: SharedHostedSession;
@@ -294,7 +296,7 @@ export class SharedSessionHost {
 
 	private readonly scratchParent: string | undefined;
 	/** Roots left in place because something still held them: root path to a retry. Crash leftovers are NOT tracked (see seat-scratch.ts). */
-	private readonly deferredScratch = new Map<string, () => unknown>();
+	private readonly deferredScratch = new Map<string, () => Promise<unknown>>();
 
 	constructor(options: SharedSessionHostOptions = {}) {
 		this.options = options;
@@ -329,9 +331,9 @@ export class SharedSessionHost {
 		if (scratchRoot) for (const key of SEAT_SCRATCH_ENV_KEYS) env[key] = scratchRoot.root;
 		Object.freeze(env);
 		// Leaves the root (and says why) while a process still holds it; a deferred root is tried again at host close.
-		const dropScratch = (): void => {
+		const dropScratch = async (): Promise<void> => {
 			if (!scratchParent || !scratchRoot) return;
-			const outcome = removeSeatScratch(scratchParent, scratchRoot);
+			const outcome = await removeSeatScratch(scratchParent, scratchRoot);
 			if (outcome.removed) this.deferredScratch.delete(scratchRoot.root);
 			else {
 				this.deferredScratch.set(scratchRoot.root, () => removeSeatScratch(scratchParent, scratchRoot));
@@ -361,7 +363,7 @@ export class SharedSessionHost {
 		try {
 			session = await run(() => registration.open(context));
 		} catch (error) {
-			dropScratch();
+			await dropScratch();
 			throw error;
 		}
 		sessionId = session.sessionManager.getSessionId();
@@ -377,7 +379,7 @@ export class SharedSessionHost {
 			try {
 				await run(() => session.dispose());
 			} finally {
-				dropScratch();
+				await dropScratch();
 			}
 			throw new Error(refusal);
 		}
@@ -451,6 +453,8 @@ export class SharedSessionHost {
 		const matches = timingSafeEqual(hosted?.secretDigest ?? UNKNOWN_CLIENT_DIGEST, digest(credentials.secret));
 		// Same refusal and the same work for an unknown client and a wrong secret.
 		if (!hosted || !matches) throw new Error("Shared client identity refused");
+		// A client that is being released can never be attached: its session is about to be disposed and its scratch root removed.
+		if (hosted.releasing) throw new Error(`Shared client ${credentials.clientId} is being released`);
 		if (hosted.current) throw new Error(`Shared client ${credentials.clientId} is already attached`);
 		const { session, context, run } = hosted;
 		// PORT-HARDEN F6: a session that appends only through an attachment's prompt (an evicted stand-in) is
@@ -585,20 +589,29 @@ export class SharedSessionHost {
 	async unregister(clientId: string): Promise<void> {
 		const hosted = this.clients.get(clientId);
 		if (!hosted) throw new Error(`Shared client ${clientId} is not registered`);
+		if (hosted.releasing) return hosted.releasing; // a release is under way: same outcome, not a second one
 		if (hosted.current) throw new Error(`Shared client ${clientId} is attached; detach it first`);
 		await this.releaseClient(clientId, hosted);
 	}
 
-	private async releaseClient(clientId: string, hosted: HostedClient): Promise<void> {
-		this.refusePendingUI(hosted, "Shared client is released");
-		await hosted.run(async () => {
-			hosted.unsubscribe();
-			await hosted.session.waitForIdle();
-			await hosted.session.dispose();
-		});
-		// Only after the session is released: a tool of this seat may still have been writing into its root.
-		hosted.releaseScratch();
-		this.clients.delete(clientId);
+	/**
+	 * The one release of a client. `releasing` is set synchronously, before the first await, so an attach or a second release that
+	 * arrives while this one waits sees it. The promise is kept when it rejects: the client stays RELEASING (never attachable
+	 * again) and every caller gets that same outcome. The host does not retry a failed release.
+	 */
+	private releaseClient(clientId: string, hosted: HostedClient): Promise<void> {
+		hosted.releasing ??= (async () => {
+			this.refusePendingUI(hosted, "Shared client is released");
+			await hosted.run(async () => {
+				hosted.unsubscribe();
+				await hosted.session.waitForIdle();
+				await hosted.session.dispose();
+			});
+			// Only after the session is released: a tool of this seat may still have been writing into its root.
+			await hosted.releaseScratch();
+			this.clients.delete(clientId);
+		})();
+		return hosted.releasing;
 	}
 
 	private async closeNow(): Promise<void> {
@@ -616,7 +629,7 @@ export class SharedSessionHost {
 				failures.push(error);
 			}
 		}
-		for (const retry of this.deferredScratch.values()) retry(); // a root whose holder has since exited goes now
+		for (const retry of [...this.deferredScratch.values()]) await retry(); // a root whose holder has since exited goes now
 		if (failures.length > 0) throw new AggregateError(failures, "Shared host release could not be confirmed");
 	}
 }

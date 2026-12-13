@@ -171,7 +171,7 @@ describe("shared host: per-seat scratch roots", () => {
 		]);
 		const attachment = host.attach(grants.a);
 		await attachment.prompt("leave a child");
-		const holder = findScratchHolder(a[0]);
+		const holder = await findScratchHolder(a[0]);
 		const childPid = Number(/pid (\d+)/.exec(holder ?? "")?.[1]);
 		cleanups.push(() => {
 			try {
@@ -193,6 +193,26 @@ describe("shared host: per-seat scratch roots", () => {
 		await host.close(); // retries the deferred root; B goes with its session
 		expect(existsSync(a[0])).toBe(false);
 		expect(existsSync(b[0])).toBe(false);
+	});
+
+	// RS6-A item 2: RELEASING is set before any await.
+	it("a seat that is being released cannot be attached, and concurrent unregister/close release it once", async () => {
+		const { host, harnesses, parent } = await setup({ scratch: true });
+		const { a, b } = await runProbes(host, harnesses);
+		const dispose = vi.spyOn(harnesses.get("a")!.session, "dispose");
+
+		const first = host.unregister("a");
+		// the release has started, nothing has been awaited yet: attach with the right secret is refused with a clear error
+		expect(() => host.attach(grants.a)).toThrow("being released");
+		const second = host.unregister("a"); // same release, same outcome
+		const closing = host.close(); // and a close that finds the seat already releasing
+		await Promise.all([first, second, closing]);
+
+		expect(dispose).toHaveBeenCalledTimes(1);
+		expect(existsSync(a[0])).toBe(false); // removed (once: a second removal would have found nothing and a double dispose would show above)
+		expect(existsSync(b[0])).toBe(false); // the close released the other seat
+		expect(readdirSync(parent)).toEqual([]);
+		await expect(host.unregister("a")).rejects.toThrow("not registered");
 	});
 
 	it("without the option the host keeps the pane's env as before (control)", async () => {
