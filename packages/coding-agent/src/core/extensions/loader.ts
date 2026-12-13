@@ -18,7 +18,6 @@ import type { ExecOptions } from "../exec.ts";
 import { execCommand } from "../exec.ts";
 import { type McpServerConfig, McpServerRegistry, validateMcpServerConfig } from "../mcp-servers.ts";
 import { readPiManifest } from "../pi-manifest.ts";
-import { ensurePrivateDirectory } from "../seat-scratch.ts";
 import { createSyntheticSourceInfo, getSyntheticPathSource, isSyntheticPath } from "../source-info.ts";
 import { time } from "../timings.ts";
 import type { ModelRouteRequest, VirtualModelDefinition } from "../virtual-models.ts";
@@ -43,48 +42,22 @@ import type {
 const require = createRequire(import.meta.url);
 
 /**
- * jiti's transpile cache. Left alone (the default of a standalone Pi), jiti chooses `os.tmpdir()/jiti` at every createJiti
- * call, and `os.tmpdir()` follows process.env.TMPDIR. A shared host runs many seats in one process and an extension may
- * re-point TMPDIR per seat, so a later load put the cache into an arbitrary seat's scratch root, and that seat's cleanup then
- * scanned all of /proc at every settle. A host that wants a stable cache calls `setExtensionTranspileCacheDir` once at start
- * with a directory it owns; the directory is created 0700 and validated (a real directory, owned by this user, mode 0700, not
- * a symlink). If validation fails the cache is DISABLED (extensions are transpiled on every load), never moved somewhere
- * unverified. An environment that disables jiti's cache (JITI_FS_CACHE or JITI_CACHE false) stays disabled.
- *
- * Trust: the cache holds executable code and its keys do not authenticate it. The directory must be owned by the host user and
- * not writable by anything that runs as a seat's tool; two processes of the same OS user are not separated by it, so this
- * defends against other users and stale entries, not against a hostile seat of the same user.
+ * jiti's transpile cache. A standalone Pi leaves it at jiti's default (`os.tmpdir()/jiti`, or off when JITI_FS_CACHE / JITI_CACHE say
+ * so). A SHARED HOST turns the disk cache OFF (`disableExtensionTranspileCache`, called once by the pilot host): jiti chooses the
+ * directory at every createJiti call from `os.tmpdir()`, which follows process.env.TMPDIR, and a shared host's seats run as one OS user
+ * with tools that can write anywhere that user can, so no cache directory could be trusted (the cache holds executable code and its keys
+ * do not authenticate it) nor kept out of a seat's scratch root. The price is that every seat transpiles its extensions again on each
+ * load; see RS5-A/RESULT.md for the measured cost.
  */
-let transpileCache: string | false | undefined;
+let transpileCacheOff = false;
 
-/** jiti's own reading of a boolean environment variable (JSON; an unparsable value means the default). */
-function jitiEnvBoolean(name: string, fallback: boolean): boolean {
-	const value = process.env[name];
-	if (value === undefined) return fallback;
-	try {
-		return Boolean(JSON.parse(value));
-	} catch {
-		return fallback;
-	}
+export function disableExtensionTranspileCache(): void {
+	transpileCacheOff = true;
 }
 
-/** Fixes the transpile cache directory for this process; returns what was set ("disabled" when validation failed). */
-export function setExtensionTranspileCacheDir(dir: string): { dir: string } | { disabled: string } {
-	try {
-		transpileCache = ensurePrivateDirectory(dir);
-		return { dir: transpileCache };
-	} catch (error) {
-		transpileCache = false;
-		return { disabled: error instanceof Error ? error.message : String(error) };
-	}
-}
-
-/** What to hand to jiti: nothing (its default), a validated directory, or false (cache off). */
-export function extensionTranspileCacheOption(): { fsCache: string | false } | Record<string, never> {
-	if (transpileCache === undefined) return {};
-	if (transpileCache === false || !jitiEnvBoolean("JITI_FS_CACHE", jitiEnvBoolean("JITI_CACHE", true)))
-		return { fsCache: false };
-	return { fsCache: transpileCache };
+/** What to hand to jiti: nothing (its default) or `fsCache: false`. */
+export function extensionTranspileCacheOption(): { fsCache: false } | Record<string, never> {
+	return transpileCacheOff ? { fsCache: false } : {};
 }
 
 const isNodeSeaBinary =
