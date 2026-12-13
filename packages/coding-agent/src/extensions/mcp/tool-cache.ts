@@ -15,7 +15,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Tool as McpTool } from "@earendil-works/pi-mcp";
-import { withFileLock, writeFileAtomic } from "./atomic-file.ts";
+import { writeFileAtomic } from "./atomic-file.ts";
 import type { McpServerEntry } from "./config.ts";
 import type { ServerSnapshot } from "./runtime.ts";
 
@@ -81,19 +81,17 @@ export class McpToolCache {
 	set(entry: McpServerEntry, snapshot: ServerSnapshot): void {
 		try {
 			mkdirSync(dirname(this.path), { recursive: true });
-			// Other sessions and hosts write this file too: read it again under the lock so their entries are kept.
-			withFileLock(this.path, () => {
-				this.data = undefined;
-				const data = this.load();
-				const key = startKey(entry);
-				const known = data.servers[entry.name];
-				if (known && known.key === key && JSON.stringify(known.snapshot) === JSON.stringify(snapshot)) return;
-				data.servers[entry.name] = { key, snapshot };
-				// Not keyed by the pid (the sessions of a shared host are one process); created exclusively and synced.
-				writeFileAtomic(this.path, `${JSON.stringify(data)}\n`);
-			});
+			// Other sessions write this file too: read it again right before the write so their entries are kept (a race can still lose one).
+			this.data = undefined;
+			const data = this.load();
+			const key = startKey(entry);
+			const known = data.servers[entry.name];
+			if (known && known.key === key && JSON.stringify(known.snapshot) === JSON.stringify(snapshot)) return;
+			data.servers[entry.name] = { key, snapshot };
+			// Not keyed by the pid (the sessions of a shared host are one process); created exclusively and synced.
+			writeFileAtomic(this.path, `${JSON.stringify(data)}\n`);
 		} catch {
-			// Not writable, or another writer holds the lock: the next session connects at startup again.
+			// Not writable: the next session connects at startup again.
 		}
 	}
 }

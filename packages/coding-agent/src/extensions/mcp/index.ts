@@ -200,6 +200,14 @@ export interface McpServerListing {
  * tools are reached and a one-line summary. The model learns of the servers from it, since neither
  * codemode nor tool_search lists them. Undefined when there are no such servers.
  */
+/** A shared host runs many seats in one process and gives each its own env; the MCP config is not edited from there (no lock, no lost updates). */
+export const HOSTED_CONFIG_READONLY =
+	"The MCP config is read-only in a shared host: edit mcp.json from a standalone Pi (a running seat keeps its servers until it reloads).";
+
+export function isHostedSession(sessionEnv: unknown, hostEnv: unknown = process.env): boolean {
+	return sessionEnv !== hostEnv;
+}
+
 export function renderServersSection(servers: readonly McpServerListing[]): string | undefined {
 	const listed = servers
 		.filter((server) => isEnabled(server) && hasIndirectTools(server.entry))
@@ -307,6 +315,8 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		/** Working directory of the session, for stdio servers. */
 		let sessionCwd = process.cwd();
 		let isSessionSettled: (() => boolean | undefined) | undefined;
+		/** A session of a shared host (its ctx.env is the seat's env, not process.env): the MCP config is read-only there. */
+		let hostedSession = false;
 		let credentials = options.credentials;
 		/** The session's model registry, which resolves `auth.provider` tokens. */
 		let modelRegistry: ModelRegistry | undefined;
@@ -719,6 +729,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		 * registered servers only apply to the current session. `inProject` adds a project override.
 		 */
 		const saveConfig = (server: McpServer, patch: McpServerConfigPatch, inProject = false): string | undefined => {
+			if (hostedSession) return HOSTED_CONFIG_READONLY;
 			const override = inProject ? projectConfig : server.entry.override;
 			const entry = override ? { ...server.entry, override } : server.entry;
 			if (entry.scope !== "extension") {
@@ -1193,6 +1204,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			warnedUnreachable = false;
 			waitedForStartup = false;
 			sessionCwd = ctx.cwd;
+			hostedSession = isHostedSession(ctx.env);
 			modelRegistry = ctx.modelRegistry;
 			session = new AbortController();
 			const { signal } = session;

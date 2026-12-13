@@ -29,13 +29,13 @@
  * with `codemode` exposure connects. A project value overrides the global one.
  */
 
-import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isMcpServerOverride, mcpNamespace } from "@earendil-works/pi-mcp";
 import { CONFIG_DIR_NAME } from "../../config.ts";
 import { type McpExposure, type McpServerConfig, validateMcpServerConfig } from "../../core/mcp-servers.ts";
 import { stripBom } from "../../utils/text.ts";
-import { withFileLock, writeFileAtomic } from "./atomic-file.ts";
+import { writeFileAtomic } from "./atomic-file.ts";
 
 export type {
 	McpExposure,
@@ -230,17 +230,13 @@ function editMcpServers(
 	edit: (servers: Record<string, unknown> | undefined, parsed: Record<string, unknown>) => boolean,
 ): void {
 	mkdirSync(dirname(path), { recursive: true });
-	// Read, edit and write under one lock: two processes updating different servers must both survive. The lock sits next
-	// to the file the path resolves to, so a symlinked mcp.json is serialized with writers that use the target path.
-	withFileLock(existsSync(path) ? realpathSync(path) : path, () => {
-		const text = existsSync(path) ? stripBom(readFileSync(path, "utf8")) : undefined;
-		const parsed: unknown = text === undefined ? {} : JSON.parse(text);
-		if (!isRecord(parsed) || (parsed.mcpServers !== undefined && !isRecord(parsed.mcpServers))) {
-			throw new Error(`${path}: expected an object with an "mcpServers" object`);
-		}
-		const servers = isRecord(parsed.mcpServers) ? parsed.mcpServers : undefined;
-		if (!edit(servers, parsed)) return;
-		const indent = (text && /^([ \t]+)\S/m.exec(text)?.[1]) || "  ";
-		writeFileAtomic(path, `${JSON.stringify(parsed, null, indent)}\n`);
-	});
+	const text = existsSync(path) ? stripBom(readFileSync(path, "utf8")) : undefined;
+	const parsed: unknown = text === undefined ? {} : JSON.parse(text);
+	if (!isRecord(parsed) || (parsed.mcpServers !== undefined && !isRecord(parsed.mcpServers))) {
+		throw new Error(`${path}: expected an object with an "mcpServers" object`);
+	}
+	const servers = isRecord(parsed.mcpServers) ? parsed.mcpServers : undefined;
+	if (!edit(servers, parsed)) return;
+	const indent = (text && /^([ \t]+)\S/m.exec(text)?.[1]) || "  ";
+	writeFileAtomic(path, `${JSON.stringify(parsed, null, indent)}\n`);
 }
