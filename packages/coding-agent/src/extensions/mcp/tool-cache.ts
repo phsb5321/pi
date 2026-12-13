@@ -11,10 +11,11 @@
  * once at startup to refill the entry. A damaged or unreadable file is an empty cache.
  */
 
-import { createHash, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Tool as McpTool } from "@earendil-works/pi-mcp";
+import { withFileLock, writeFileAtomic } from "./atomic-file.ts";
 import type { McpServerEntry } from "./config.ts";
 import type { ServerSnapshot } from "./runtime.ts";
 
@@ -78,21 +79,21 @@ export class McpToolCache {
 
 	/** Record a connection's tools. Never throws: the cache is an optimisation. */
 	set(entry: McpServerEntry, snapshot: ServerSnapshot): void {
-		// Other sessions write this file too: read it again so their entries are kept.
-		this.data = undefined;
-		const data = this.load();
-		const key = startKey(entry);
-		const known = data.servers[entry.name];
-		if (known && known.key === key && JSON.stringify(known.snapshot) === JSON.stringify(snapshot)) return;
-		data.servers[entry.name] = { key, snapshot };
 		try {
 			mkdirSync(dirname(this.path), { recursive: true });
-			// Not keyed by the pid: the sessions of a shared host are one process.
-			const temp = `${this.path}.${randomBytes(6).toString("hex")}.tmp`;
-			writeFileSync(temp, `${JSON.stringify(data)}\n`, { mode: 0o600 });
-			renameSync(temp, this.path);
+			// Other sessions and hosts write this file too: read it again under the lock so their entries are kept.
+			withFileLock(this.path, () => {
+				this.data = undefined;
+				const data = this.load();
+				const key = startKey(entry);
+				const known = data.servers[entry.name];
+				if (known && known.key === key && JSON.stringify(known.snapshot) === JSON.stringify(snapshot)) return;
+				data.servers[entry.name] = { key, snapshot };
+				// Not keyed by the pid (the sessions of a shared host are one process); created exclusively and synced.
+				writeFileAtomic(this.path, `${JSON.stringify(data)}\n`);
+			});
 		} catch {
-			// Not writable: the next session connects at startup again.
+			// Not writable, or another writer holds the lock: the next session connects at startup again.
 		}
 	}
 }

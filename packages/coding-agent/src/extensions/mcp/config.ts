@@ -29,22 +29,13 @@
  * with `codemode` exposure connects. A project value overrides the global one.
  */
 
-import { randomBytes } from "node:crypto";
-import {
-	existsSync,
-	mkdirSync,
-	readFileSync,
-	realpathSync,
-	renameSync,
-	rmSync,
-	statSync,
-	writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isMcpServerOverride, mcpNamespace } from "@earendil-works/pi-mcp";
 import { CONFIG_DIR_NAME } from "../../config.ts";
 import { type McpExposure, type McpServerConfig, validateMcpServerConfig } from "../../core/mcp-servers.ts";
 import { stripBom } from "../../utils/text.ts";
+import { withFileLock, writeFileAtomic } from "./atomic-file.ts";
 
 export type {
 	McpExposure,
@@ -238,30 +229,18 @@ function editMcpServers(
 	path: string,
 	edit: (servers: Record<string, unknown> | undefined, parsed: Record<string, unknown>) => boolean,
 ): void {
-	const text = existsSync(path) ? stripBom(readFileSync(path, "utf8")) : undefined;
-	const parsed: unknown = text === undefined ? {} : JSON.parse(text);
-	if (!isRecord(parsed) || (parsed.mcpServers !== undefined && !isRecord(parsed.mcpServers))) {
-		throw new Error(`${path}: expected an object with an "mcpServers" object`);
-	}
-	const servers = isRecord(parsed.mcpServers) ? parsed.mcpServers : undefined;
-	if (!edit(servers, parsed)) return;
-	const indent = (text && /^([ \t]+)\S/m.exec(text)?.[1]) || "  ";
 	mkdirSync(dirname(path), { recursive: true });
-	writeFileAtomic(path, `${JSON.stringify(parsed, null, indent)}\n`);
-}
-
-/**
- * Replace `path` through a temp file and a rename. Every session of a shared host reads this file, so an
- * in-place write could show them a truncated one; a symlinked file keeps its link and its mode.
- */
-function writeFileAtomic(path: string, text: string): void {
-	const target = existsSync(path) ? realpathSync(path) : path;
-	const temp = `${target}.${randomBytes(6).toString("hex")}.tmp`;
-	try {
-		writeFileSync(temp, text, existsSync(target) ? { mode: statSync(target).mode & 0o777 } : undefined);
-		renameSync(temp, target);
-	} catch (error) {
-		rmSync(temp, { force: true });
-		throw error;
-	}
+	// Read, edit and write under one lock: two processes updating different servers must both survive. The lock sits next
+	// to the file the path resolves to, so a symlinked mcp.json is serialized with writers that use the target path.
+	withFileLock(existsSync(path) ? realpathSync(path) : path, () => {
+		const text = existsSync(path) ? stripBom(readFileSync(path, "utf8")) : undefined;
+		const parsed: unknown = text === undefined ? {} : JSON.parse(text);
+		if (!isRecord(parsed) || (parsed.mcpServers !== undefined && !isRecord(parsed.mcpServers))) {
+			throw new Error(`${path}: expected an object with an "mcpServers" object`);
+		}
+		const servers = isRecord(parsed.mcpServers) ? parsed.mcpServers : undefined;
+		if (!edit(servers, parsed)) return;
+		const indent = (text && /^([ \t]+)\S/m.exec(text)?.[1]) || "  ";
+		writeFileAtomic(path, `${JSON.stringify(parsed, null, indent)}\n`);
+	});
 }
