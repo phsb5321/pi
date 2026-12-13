@@ -158,6 +158,8 @@ export interface SharedSessionHostOptions {
 	isolateApiProviders?: boolean;
 	/** A listener threw. Delivery to other listeners and the session's run continue. */
 	onListenerError?: (clientId: string, error: unknown) => void;
+	/** A seat's scratch root was LEFT in place because a process still holds it, or its identity changed. The root stays until a later release. */
+	onScratchDeferred?: (clientId: string, root: string, reason: string) => void;
 	/**
 	 * Host-owned absolute directory (created 0700 if missing) under which every seat gets its own private scratch root. The root
 	 * is published as TMPDIR, PI_SCRATCH_DIR and PI_ARTIFACT_ROOT in that seat's env and in the env of the tools it spawns, and is
@@ -291,6 +293,8 @@ export class SharedSessionHost {
 	private closing: Promise<void> | undefined;
 
 	private readonly scratchParent: string | undefined;
+	/** Roots left in place because something still held them: root path to a retry. Crash leftovers are NOT tracked (see seat-scratch.ts). */
+	private readonly deferredScratch = new Map<string, () => unknown>();
 
 	constructor(options: SharedSessionHostOptions = {}) {
 		this.options = options;
@@ -322,10 +326,17 @@ export class SharedSessionHost {
 		const scratchParent = this.scratchParent;
 		const scratchRoot = scratchParent ? createSeatScratch(scratchParent, clientId) : undefined;
 		// The seat's own root replaces whatever the pane sent: a pane's TMPDIR names the pane's machine, not this host.
-		if (scratchRoot) for (const key of SEAT_SCRATCH_ENV_KEYS) env[key] = scratchRoot;
+		if (scratchRoot) for (const key of SEAT_SCRATCH_ENV_KEYS) env[key] = scratchRoot.root;
 		Object.freeze(env);
-		const dropScratch = () => {
-			if (scratchParent && scratchRoot) removeSeatScratch(scratchParent, scratchRoot);
+		// Leaves the root (and says why) while a process still holds it; a deferred root is tried again at host close.
+		const dropScratch = (): void => {
+			if (!scratchParent || !scratchRoot) return;
+			const outcome = removeSeatScratch(scratchParent, scratchRoot);
+			if (outcome.removed) this.deferredScratch.delete(scratchRoot.root);
+			else {
+				this.deferredScratch.set(scratchRoot.root, () => removeSeatScratch(scratchParent, scratchRoot));
+				this.options.onScratchDeferred?.(clientId, scratchRoot.root, outcome.reason);
+			}
 		};
 		let sessionId: string | undefined;
 		const spawnHook: BashSpawnHook = (spawn) => {
@@ -567,6 +578,29 @@ export class SharedSessionHost {
 		return this.closing;
 	}
 
+	/**
+	 * Releases ONE client: its session is disposed and its scratch root removed (or left, with the reason, while a process holds it).
+	 * Nothing else is touched. Refused while a pane is attached.
+	 */
+	async unregister(clientId: string): Promise<void> {
+		const hosted = this.clients.get(clientId);
+		if (!hosted) throw new Error(`Shared client ${clientId} is not registered`);
+		if (hosted.current) throw new Error(`Shared client ${clientId} is attached; detach it first`);
+		await this.releaseClient(clientId, hosted);
+	}
+
+	private async releaseClient(clientId: string, hosted: HostedClient): Promise<void> {
+		this.refusePendingUI(hosted, "Shared client is released");
+		await hosted.run(async () => {
+			hosted.unsubscribe();
+			await hosted.session.waitForIdle();
+			await hosted.session.dispose();
+		});
+		// Only after the session is released: a tool of this seat may still have been writing into its root.
+		hosted.releaseScratch();
+		this.clients.delete(clientId);
+	}
+
 	private async closeNow(): Promise<void> {
 		await Promise.allSettled(this.pending);
 		const failures: unknown[] = [];
@@ -576,20 +610,13 @@ export class SharedSessionHost {
 					hosted.current.cursor = tailOf(hosted.session);
 					hosted.current = undefined;
 				}
-				this.refusePendingUI(hosted, "Shared host is closed");
-				await hosted.run(async () => {
-					hosted.unsubscribe();
-					await hosted.session.waitForIdle();
-					await hosted.session.dispose();
-				});
-				// Only after the session is released: a tool of this seat may still have been writing into its root.
-				hosted.releaseScratch();
-				this.clients.delete(clientId);
+				await this.releaseClient(clientId, hosted);
 			} catch (error) {
 				// Unknown release is not success. Still drain the other clients.
 				failures.push(error);
 			}
 		}
+		for (const retry of this.deferredScratch.values()) retry(); // a root whose holder has since exited goes now
 		if (failures.length > 0) throw new AggregateError(failures, "Shared host release could not be confirmed");
 	}
 }

@@ -11,7 +11,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { lstatSync, mkdirSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 
 /** The env keys a seat's scratch root is published under. */
@@ -52,29 +52,85 @@ export function ensurePrivateDirectory(parent: string): string {
 	return absolute;
 }
 
-/** Creates one seat's root: exclusive (a name that exists is an error), mode 0700, then validated again with lstat. */
-export function createSeatScratch(parent: string, clientId: string): string {
+/** A created seat root and the identity it was created with: removal re-checks both, so a swapped directory is never removed. */
+export interface SeatScratch {
+	readonly root: string;
+	readonly dev: number;
+	readonly ino: number;
+}
+
+/** Creates one seat's root: exclusive (a name that exists is an error), mode 0700, validated with lstat; its dev+inode are recorded. */
+export function createSeatScratch(parent: string, clientId: string): SeatScratch {
 	assertPrivateDirectory(parent, "seat scratch parent");
 	const label = clientId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 32);
 	const root = join(parent, `seat-${label}-${randomBytes(8).toString("hex")}`);
 	mkdirSync(root, { mode: 0o700 }); // non-recursive: EEXIST refuses an existing path
 	assertPrivateDirectory(root, "seat scratch root");
-	return root;
+	const stat = lstatSync(root);
+	return { root, dev: stat.dev, ino: stat.ino };
 }
 
+// /proc links are canonical paths, so the root is compared as given AND as resolved (the scratch parent may sit behind a symlink or a bind mount).
+const underRoot = (target: string, roots: readonly string[]): boolean => {
+	const path = target.endsWith(" (deleted)") ? target.slice(0, -" (deleted)".length) : target;
+	return roots.some((root) => path === root || path.startsWith(`${root}/`));
+};
+
 /**
- * Removes ONE seat root. Refuses anything that is not a direct child of `parent` named like a seat root, and re-validates
- * the directory first, so a swapped symlink or a foreign directory is left alone. Never throws for a missing root.
+ * Looks for a process of this user that still uses `root`: its cwd or any open file under it. A bounded, targeted scan (cwd and
+ * fd links only: no environ, no cgroup, no status; at most `limit` processes). Returns a description of the first holder, or of why
+ * the scan cannot say ("cannot inspect", "too many processes"), or undefined when nothing holds the root. Not atomic: a process
+ * can start using the root after the scan, so this narrows the window, it does not close it.
  */
-export function removeSeatScratch(parent: string, root: string): void {
+export function findScratchHolder(root: string, options: { limit?: number; self?: number } = {}): string | undefined {
+	const uid = effectiveUid();
+	if (uid === undefined) return "no POSIX uid: cannot scan";
+	const roots = [root, realpathSync(root)];
+	const limit = options.limit ?? 10_000;
+	const self = options.self ?? process.pid;
+	let seen = 0;
+	for (const name of readdirSync("/proc")) {
+		if (!/^[0-9]+$/.test(name) || Number(name) === self) continue;
+		if (++seen > limit) return `more than ${limit} processes: cannot scan`;
+		const base = `/proc/${name}`;
+		try {
+			if (statSync(base).uid !== uid) continue;
+			if (underRoot(readlinkSync(`${base}/cwd`), roots)) return `pid ${name} has its cwd in the root`;
+			for (const fd of readdirSync(`${base}/fd`)) {
+				if (underRoot(readlinkSync(`${base}/fd/${fd}`), roots)) return `pid ${name} holds fd ${fd} in the root`;
+			}
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT" || code === "ESRCH") continue; // the process or the fd went away
+			return `cannot inspect pid ${name}: ${code ?? (error as Error).message}`;
+		}
+	}
+	return undefined;
+}
+
+export type SeatScratchRelease = { readonly removed: true } | { readonly removed: false; readonly reason: string };
+
+/**
+ * Removes ONE seat root, only when it is still the directory that was created (dev+inode), it is a plain directory owned by us
+ * with mode 0700, and no process of this user holds it. Otherwise the root is LEFT and the reason returned. A root that is already
+ * gone counts as removed. Never removes anything that is not a direct child of `parent` named like a seat root.
+ */
+export function removeSeatScratch(parent: string, scratch: SeatScratch): SeatScratchRelease {
+	const { root } = scratch;
 	if (dirname(root) !== parent || !basename(root).startsWith("seat-")) {
 		throw new Error(`refusing to remove ${root}: not a seat root under ${parent}`);
 	}
+	let stat: ReturnType<typeof lstatSync>;
 	try {
-		lstatSync(root);
+		stat = lstatSync(root);
 	} catch {
-		return;
+		return { removed: true };
 	}
+	if (stat.dev !== scratch.dev || stat.ino !== scratch.ino)
+		return { removed: false, reason: "the root is not the directory that was created (identity changed)" };
 	assertPrivateDirectory(root, "seat scratch root");
+	const holder = findScratchHolder(root);
+	if (holder) return { removed: false, reason: holder };
 	rmSync(root, { recursive: true, force: true });
+	return { removed: true };
 }

@@ -5,11 +5,13 @@
  *
  * Claim: distinct roots and scoped cleanup. Not a security boundary: mode 0700 does not separate two seats of one OS user.
  */
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { findScratchHolder } from "../../src/core/seat-scratch.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { type SharedClientContext, SharedSessionHost } from "../../src/core/shared-session-host.ts";
 import { createBashTool } from "../../src/core/tools/bash.ts";
@@ -34,7 +36,15 @@ describe("shared host: per-seat scratch roots", () => {
 		cleanups.push(() => rmSync(root, { recursive: true, force: true }));
 		const parent = path.join(root, "host-owned", "scratch");
 		mkdirSync(path.join(root, "host-owned"), { mode: 0o700 });
-		const host = new SharedSessionHost(options.scratch ? { seatScratchParent: parent } : {});
+		const deferredLog: string[] = [];
+		const host = new SharedSessionHost(
+			options.scratch
+				? {
+						seatScratchParent: parent,
+						onScratchDeferred: (id, root, reason) => deferredLog.push(`${id} ${root} ${reason}`),
+					}
+				: {},
+		);
 		const harnesses = new Map<string, Harness>();
 		const contexts = new Map<string, SharedClientContext>();
 		const openSeat = async (id: keyof typeof grants) => {
@@ -60,7 +70,7 @@ describe("shared host: per-seat scratch roots", () => {
 		};
 		await openSeat("a");
 		await openSeat("b");
-		return { root, parent, host, harnesses, contexts };
+		return { root, parent, host, harnesses, contexts, deferredLog };
 	}
 
 	const probe = (who: string) =>
@@ -75,7 +85,9 @@ describe("shared host: per-seat scratch roots", () => {
 				fauxAssistantMessage("done"),
 			]);
 		}
-		await Promise.all([host.attach(grants.a).prompt("probe A"), host.attach(grants.b).prompt("probe B")]);
+		const panes = [host.attach(grants.a), host.attach(grants.b)];
+		await Promise.all([panes[0].prompt("probe A"), panes[1].prompt("probe B")]);
+		for (const pane of panes) pane.detach();
 		const seen = (id: string) =>
 			getMessageText(getToolResult(harnesses.get(id)!, "bash"))
 				.trim()
@@ -139,6 +151,48 @@ describe("shared host: per-seat scratch roots", () => {
 		expect(existsSync(a[0])).toBe(false);
 		expect(existsSync(b[0])).toBe(false);
 		expect(existsSync(parent)).toBe(true);
+	});
+
+	// the seat env carries no PATH, so the detaching tool is named by path
+	const setsid = execFileSync("sh", ["-c", "command -v setsid"], { encoding: "utf8" }).trim();
+
+	it("unregister(a) removes only seat a's root, and leaves it while a detached child of seat a still holds it", async () => {
+		const { host, harnesses, deferredLog } = await setup({ scratch: true });
+		const { a, b } = await runProbes(host, harnesses);
+		// seat A's own bash tool starts a detached process whose cwd is A's root, as an agent might leave behind
+		harnesses.get("a")?.setResponses([
+			fauxAssistantMessage(
+				fauxToolCall("bash", {
+					command: `cd "$TMPDIR" && (${setsid} ${process.execPath} -e "setInterval(() => {}, 1e6)" </dev/null >/dev/null 2>&1 &) ; echo started`,
+				}),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("done"),
+		]);
+		const attachment = host.attach(grants.a);
+		await attachment.prompt("leave a child");
+		const holder = findScratchHolder(a[0]);
+		const childPid = Number(/pid (\d+)/.exec(holder ?? "")?.[1]);
+		cleanups.push(() => {
+			try {
+				process.kill(childPid, "SIGKILL");
+			} catch {}
+		});
+		expect(childPid).toBeGreaterThan(0);
+
+		await expect(host.unregister("a")).rejects.toThrow("attached");
+		attachment.detach();
+		await host.unregister("a");
+		expect(deferredLog).toEqual([expect.stringContaining(`a ${a[0]} pid ${childPid}`)]);
+		expect(existsSync(a[0])).toBe(true); // left: the child still holds it
+		expect(existsSync(path.join(b[0], "who.txt"))).toBe(true); // seat B untouched
+		await expect(host.unregister("a")).rejects.toThrow("not registered");
+
+		process.kill(childPid, "SIGKILL");
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		await host.close(); // retries the deferred root; B goes with its session
+		expect(existsSync(a[0])).toBe(false);
+		expect(existsSync(b[0])).toBe(false);
 	});
 
 	it("without the option the host keeps the pane's env as before (control)", async () => {

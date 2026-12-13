@@ -368,7 +368,12 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 	const transpileCache = setExtensionTranspileCacheDir(join(socketDir, "jiti"));
 	if ("disabled" in transpileCache) log(`extension transpile cache disabled: ${transpileCache.disabled}`);
 	// Every seat gets a private scratch root under the host's own 0700 directory; the host's process.env is never written.
-	const host = new SharedSessionHost({ isolateApiProviders: true, seatScratchParent: join(socketDir, "scratch") });
+	const host = new SharedSessionHost({
+		isolateApiProviders: true,
+		seatScratchParent: join(socketDir, "scratch"),
+		onScratchDeferred: (clientId, root, reason) =>
+			log(`scratch root of ${clientId} left in place (${root}): ${reason}`),
+	});
 	const opener = new PilotOpener(
 		{
 			sessionsDir: options.sessionsDir,
