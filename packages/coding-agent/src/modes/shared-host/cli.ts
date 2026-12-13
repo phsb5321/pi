@@ -12,11 +12,12 @@
  * runs the relay directly, so a pane holds no Node process; this door is the portable path.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync } from "node:fs";
+import { closeSync, existsSync, openSync } from "node:fs";
 import { connect } from "node:net";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { getPackageDir } from "../../config.ts";
+import { prepareHostDirectory } from "../../core/trusted-directory.ts";
 
 const USAGE =
 	"usage: pi shared-host --sessions <dir> --authority <module> [--socket-dir <dir>] [--agent-dir <dir>] [--extensions launcher|builtin] [--extension <path>]... [--faux]\n" +
@@ -84,7 +85,13 @@ async function startHost(
 		out(`pi shared-host: already served ${socketPath}`);
 		return 0;
 	}
-	mkdirSync(socketDir, { recursive: true, mode: 0o700 });
+	// Never create or chmod a custom directory (or its parents): it must already be a trusted one, else nothing starts.
+	try {
+		prepareHostDirectory(flag(args, "--socket-dir"), process.env.XDG_RUNTIME_DIR, "pi-shared-host");
+	} catch (error) {
+		err(`pi shared-host: ${(error as Error).message}`);
+		return 64;
+	}
 	const logPath = join(socketDir, "host.log");
 	const log = openSync(logPath, "a", 0o600);
 	// The owner's module is preloaded: it imports this package's configurePilotHostAuthority and

@@ -31,7 +31,7 @@
  * ponytail: one bash tool per seat carries the spawn hook. MCP, skills and packages load as in a
  * standalone Pi. There is no transcript lock against a standalone Pi on the same file.
  */
-import { chmodSync, existsSync, mkdirSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
@@ -52,6 +52,7 @@ import { SessionManager } from "../../core/session-manager.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
 import { SharedSessionHost } from "../../core/shared-session-host.ts";
 import { createBashToolDefinition } from "../../core/tools/bash.ts";
+import { prepareHostDirectory } from "../../core/trusted-directory.ts";
 import { builtInExtensions } from "../../extensions/index.ts";
 import { initTheme } from "../interactive/theme/theme.ts";
 import { PilotOpener, type PilotOpenRequest, type PilotSessionPlan } from "./pilot-opener.ts";
@@ -331,11 +332,8 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 	const log = options.log ?? (() => {});
 	// The host renders every pane's screen; the theme is host-wide, like InteractiveMode's.
 	initTheme("dark");
-	const runtimeDir = process.env.XDG_RUNTIME_DIR;
-	const socketDir = options.socketDir ?? (runtimeDir ? join(runtimeDir, "pi-shared-host") : undefined);
-	if (!socketDir) throw new Error("The shared pilot host needs socketDir or XDG_RUNTIME_DIR");
-	mkdirSync(socketDir, { recursive: true, mode: 0o700 });
-	chmodSync(socketDir, 0o700);
+	// Fail closed BEFORE anything is created, chmod'ed or removed: a custom socketDir must already exist and be trusted.
+	const socketDir = prepareHostDirectory(options.socketDir, process.env.XDG_RUNTIME_DIR, "pi-shared-host");
 	const socketPath = join(socketDir, "host.sock");
 	const grantDir = join(socketDir, "grants");
 	const agentDir = resolve(options.agentDir ?? getAgentDir());
