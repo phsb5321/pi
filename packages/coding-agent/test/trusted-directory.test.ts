@@ -1,13 +1,36 @@
 /**
- * RS6-A item 3: the shared host's directory is validated BEFORE anything is created, chmod'ed or removed. A custom path is never created;
- * it must exist, be canonical, be ours with mode 0700, and sit under ancestors that are real directories owned by us or root and not
- * group/world-writable (a sticky world-writable ancestor such as /tmp is the one allowed exception).
+ * RS6-A item 3 and RS7-A item 2: the shared host's directory is validated BEFORE anything is probed, created, chmod'ed or removed. A custom
+ * path is never created; it must exist, be canonical, be ours with mode 0700, and sit under ancestors that are real directories owned by us
+ * or root and not group- or world-writable. There is NO sticky exception: an ordinary /tmp (mode 1777) is refused. The socket path, the log
+ * and the grants directory are checked without following a leftover link.
  */
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync } from "node:fs";
+import {
+	chmodSync,
+	closeSync,
+	existsSync,
+	linkSync,
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+	writeSync,
+} from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { assertTrustedDirectory, prepareHostDirectory } from "../src/core/trusted-directory.ts";
+import { SharedSessionHost } from "../src/core/shared-session-host.ts";
+import {
+	assertSocketPathSafe,
+	assertTrustedDirectory,
+	openHostLog,
+	prepareHostDirectory,
+} from "../src/core/trusted-directory.ts";
 import { startPilotHost } from "../src/modes/shared-host/pilot-host.ts";
+import { SharedSocketServer } from "../src/modes/shared-host/socket-server.ts";
 
 describe("trusted host directory", () => {
 	// a base whose ancestors are root-owned: the pi scratch directory of this desktop (/mnt/ssd/scratch) is owned by nobody, which this check refuses
@@ -87,6 +110,110 @@ describe("trusted host directory", () => {
 		chmodSync(runtime, 0o775);
 		expect(() => prepareHostDirectory(undefined, runtime, "pi-shared-host")).toThrow();
 		expect(existsSync(dir)).toBe(false); // nothing was created under the refused runtime dir
+	});
+
+	it("refuses an ordinary sticky world-writable ancestor (mode 1777, like /tmp): there is no sticky exception", () => {
+		const parent = join(base, "sticky");
+		mkdirSync(parent, { mode: 0o700 });
+		const dir = join(parent, "host");
+		mkdirSync(dir, { mode: 0o700 });
+		chmodSync(parent, 0o1777);
+		expect(() => prepareHostDirectory(dir, undefined, "pi-shared-host")).toThrow("group- or world-writable");
+		chmodSync(parent, 0o1702); // even a sticky bit with only other-write
+		expect(() => prepareHostDirectory(dir, undefined, "pi-shared-host")).toThrow("group- or world-writable");
+		chmodSync(parent, 0o700);
+		expect(prepareHostDirectory(dir, undefined, "pi-shared-host")).toBe(dir);
+	});
+
+	it("assertSocketPathSafe: absent, a stale file of ours and a socket are fine; a link and a directory are refused", () => {
+		const sock = join(base, "host.sock");
+		expect(() => assertSocketPathSafe(sock)).not.toThrow();
+		writeFileSync(sock, "stale");
+		expect(() => assertSocketPathSafe(sock)).not.toThrow();
+		rmSync(sock);
+		symlinkSync(join(base, "elsewhere.sock"), sock);
+		expect(() => assertSocketPathSafe(sock)).toThrow("link or a directory");
+		rmSync(sock);
+		mkdirSync(sock);
+		expect(() => assertSocketPathSafe(sock)).toThrow("link or a directory");
+	});
+
+	it("openHostLog: creates 0600, appends, and refuses a leaf link, a hard link and a directory without touching the target", () => {
+		const log = join(base, "host.log");
+		const fd = openHostLog(log);
+		writeSync(fd, "one\n");
+		closeSync(fd);
+		const again = openHostLog(log);
+		writeSync(again, "two\n");
+		closeSync(again);
+		expect(readFileSync(log, "utf8")).toBe("one\ntwo\n");
+		expect(mode(log)).toBe(0o600);
+		const victim = join(base, "victim.txt");
+		writeFileSync(victim, "untouched");
+		const link = join(base, "link.log");
+		symlinkSync(victim, link);
+		expect(() => openHostLog(link)).toThrow();
+		const hard = join(base, "hard.log");
+		linkSync(victim, hard);
+		expect(() => openHostLog(hard)).toThrow("one link");
+		mkdirSync(join(base, "dir.log"));
+		expect(() => openHostLog(join(base, "dir.log"))).toThrow();
+		expect(readFileSync(victim, "utf8")).toBe("untouched");
+	});
+
+	describe("SharedSocketServer.listen creates and changes nothing through a leftover link", () => {
+		const options = (dir: string) => ({
+			host: new SharedSessionHost(),
+			socketPath: join(dir, "host.sock"),
+			grantDir: join(dir, "grants"),
+		});
+
+		it("a grants link is refused: its target keeps its mode and content, nothing is created", async () => {
+			const dir = join(base, "host");
+			mkdirSync(dir, { mode: 0o700 });
+			const target = join(base, "target");
+			mkdirSync(target, { mode: 0o755 });
+			chmodSync(target, 0o755);
+			symlinkSync(target, join(dir, "grants"));
+			await expect(SharedSocketServer.listen(options(dir))).rejects.toThrow("not a plain directory");
+			expect(mode(target)).toBe(0o755);
+			expect(readdirSync(target)).toEqual([]);
+			expect(readdirSync(dir)).toEqual(["grants"]); // no lock, no socket
+		});
+
+		it("a grants directory that is not 0700 is refused and NOT chmod'ed; a missing parent is not created", async () => {
+			const dir = join(base, "host");
+			mkdirSync(dir, { mode: 0o700 });
+			mkdirSync(join(dir, "grants"), { mode: 0o755 });
+			chmodSync(join(dir, "grants"), 0o755);
+			await expect(SharedSocketServer.listen(options(dir))).rejects.toThrow("not mode 0700");
+			expect(mode(join(dir, "grants"))).toBe(0o755);
+			await expect(SharedSocketServer.listen(options(join(base, "absent", "deeper")))).rejects.toThrow();
+			expect(existsSync(join(base, "absent"))).toBe(false);
+		});
+
+		it("a host.sock link is refused before the lock, the grants directory or any removal", async () => {
+			const dir = join(base, "host");
+			mkdirSync(dir, { mode: 0o700 });
+			const target = join(base, "other.sock");
+			writeFileSync(target, "not ours to remove");
+			symlinkSync(target, join(dir, "host.sock"));
+			await expect(SharedSocketServer.listen(options(dir))).rejects.toThrow("link or a directory");
+			expect(lstatSync(join(dir, "host.sock")).isSymbolicLink()).toBe(true);
+			expect(readFileSync(target, "utf8")).toBe("not ours to remove");
+			expect(readdirSync(dir)).toEqual(["host.sock"]); // no grants directory, no lock file
+		});
+
+		it("an absent grants directory is created one level deep, 0700, and the server listens", async () => {
+			const dir = join(base, "host");
+			mkdirSync(dir, { mode: 0o700 });
+			const server = await SharedSocketServer.listen(options(dir));
+			try {
+				expect(mode(join(dir, "grants"))).toBe(0o700);
+			} finally {
+				await server.close();
+			}
+		});
 	});
 
 	it("startPilotHost fails closed before it creates, chmods or removes anything", async () => {

@@ -27,11 +27,13 @@
  * digest, consume before async work) follows them.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { ensurePrivateDirectory } from "../../core/seat-scratch.ts";
 import type { SharedAttachment, SharedClientCredentials, SharedSessionHost } from "../../core/shared-session-host.ts";
+import { assertSocketPathSafe } from "../../core/trusted-directory.ts";
 import { presentSharedSession, RemoteTerminal, type SharedPresentation } from "./presentation.ts";
 
 const HELLO = /^([0-9a-f]{64}) (\d{1,4}) (\d{1,4})$/;
@@ -207,8 +209,10 @@ export class SharedSocketServer {
 		const runtimeDir = process.env.XDG_RUNTIME_DIR;
 		const grantDir = options.grantDir ?? (runtimeDir ? join(runtimeDir, "pi-shared-host") : undefined);
 		if (!grantDir) throw new Error("Shared socket server needs grantDir or XDG_RUNTIME_DIR");
-		mkdirSync(grantDir, { recursive: true, mode: 0o700 });
-		chmodSync(grantDir, 0o700);
+		// Nothing is created or changed through a leftover link: the socket path is checked first, the grants directory is created
+		// (one level, never recursive, never chmod'ed) only when absent and is then lstat-validated: real directory, ours, mode 0700.
+		assertSocketPathSafe(options.socketPath);
+		ensurePrivateDirectory(grantDir);
 		const lock = `${options.socketPath}.lock`;
 		claimLock(lock, options.socketPath);
 		let instance: SharedSocketServer | undefined;

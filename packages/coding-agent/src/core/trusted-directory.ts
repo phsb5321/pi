@@ -5,17 +5,14 @@
  * Required of the directory: absolute and canonical (`realpath` equals the path, so no link anywhere in it), a real directory, owned by
  * the effective uid, mode exactly 0700. Required of every ancestor up to `/`: a real directory (not a link), owned by that uid or by
  * root (the owner of `/`: uid 0 on a normal system; in a user namespace that does not map root it is the overflow uid, and trusting it
- * is no weaker than trusting `/` itself), and neither group- nor world-writable. A world-writable ancestor is accepted only when it is sticky (`/tmp`): there another
- * user can neither rename nor remove our entry. That is the one deviation from "no world-writable ancestor"; without it nothing under
- * `/tmp` could host.
+ * is no weaker than trusting `/` itself), and neither group- nor world-writable. There is NO exception for the sticky bit: an
+ * ordinary `/tmp` (mode 1777) is group- and world-writable, so a host directory under it is REFUSED; use `$XDG_RUNTIME_DIR` or a private tree.
  *
  * Checks are lstat-based and not atomic: a user who can already write as this uid, or root, can still race them. This stops a
  * different user's planted link or directory, and a mode or owner mistake; it is not a defence against the same uid.
  */
-import { lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-
-const STICKY = 0o1000;
 
 function uidOrThrow(what: string): number {
 	if (typeof process.geteuid !== "function") throw new Error(`${what}: the shared host needs a POSIX host`);
@@ -30,9 +27,7 @@ function assertAncestorsTrusted(path: string, what: string, uid: number): void {
 			throw new Error(`${what}: ancestor ${dir} is not a plain directory`);
 		if (stat.uid !== uid && stat.uid !== rootUid)
 			throw new Error(`${what}: ancestor ${dir} is owned by uid ${stat.uid}`);
-		const writable = stat.mode & 0o022;
-		if (writable && !(writable === 0o002 && stat.mode & STICKY))
-			throw new Error(`${what}: ancestor ${dir} is group- or world-writable`);
+		if (stat.mode & 0o022) throw new Error(`${what}: ancestor ${dir} is group- or world-writable`);
 		if (dir === dirname(dir)) return;
 	}
 }
@@ -81,4 +76,41 @@ export function prepareHostDirectory(
 	}
 	assertTrustedDirectory(dir, "shared host directory");
 	return dir;
+}
+
+/**
+ * Refuses a `host.sock` path that is not safe to probe, replace or remove: a symlink (connect would follow it to a socket somewhere
+ * else, and a probe that "answers" would report a host that is not ours), a directory, or an entry of another user. Absent is fine; a
+ * stale socket or plain file of ours is a leftover the host replaces (unlinking never follows a link). Call BEFORE any probe.
+ */
+export function assertSocketPathSafe(socketPath: string): void {
+	const uid = uidOrThrow("socket path");
+	let stat: ReturnType<typeof lstatSync>;
+	try {
+		stat = lstatSync(socketPath);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw new Error(`socket path ${socketPath} is not readable: ${(error as Error).message}`);
+	}
+	if (stat.isSymbolicLink() || stat.isDirectory())
+		throw new Error(`socket path ${socketPath} is a link or a directory`);
+	if (stat.uid !== uid) throw new Error(`socket path ${socketPath} is not owned by the host user`);
+}
+
+/**
+ * Opens the host log for append without following a link: `O_NOFOLLOW` refuses a leaf symlink, and the opened file must be a regular
+ * file of ours with a single link (a hard link to someone else's file is refused). Created 0600 when absent. The caller closes the fd.
+ */
+export function openHostLog(path: string): number {
+	const uid = uidOrThrow("host log");
+	const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+	try {
+		const stat = fstatSync(fd);
+		if (!stat.isFile() || stat.uid !== uid || stat.nlink !== 1)
+			throw new Error(`host log ${path} is not a plain file of the host user with one link`);
+		return fd;
+	} catch (error) {
+		closeSync(fd);
+		throw error;
+	}
 }

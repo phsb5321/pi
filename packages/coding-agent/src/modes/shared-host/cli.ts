@@ -12,12 +12,12 @@
  * runs the relay directly, so a pane holds no Node process; this door is the portable path.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { closeSync, existsSync, openSync } from "node:fs";
+import { closeSync, existsSync } from "node:fs";
 import { connect } from "node:net";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { getPackageDir } from "../../config.ts";
-import { prepareHostDirectory } from "../../core/trusted-directory.ts";
+import { assertSocketPathSafe, openHostLog, prepareHostDirectory } from "../../core/trusted-directory.ts";
 
 const USAGE =
 	"usage: pi shared-host --sessions <dir> --authority <module> [--socket-dir <dir>] [--agent-dir <dir>] [--extensions launcher|builtin] [--extension <path>]... [--faux]\n" +
@@ -73,27 +73,28 @@ async function startHost(
 		err(`pi shared-host: --authority <module> is required; this host mints no provider admission\n${USAGE}`);
 		return 64;
 	}
-	const socketDir =
-		flag(args, "--socket-dir") ??
-		(process.env.XDG_RUNTIME_DIR ? join(process.env.XDG_RUNTIME_DIR, "pi-shared-host") : undefined);
-	if (!socketDir) {
-		err("pi shared-host: needs --socket-dir or XDG_RUNTIME_DIR");
-		return 64;
-	}
-	const socketPath = join(socketDir, "host.sock");
-	if (await socketAnswers(socketPath)) {
-		out(`pi shared-host: already served ${socketPath}`);
-		return 0;
-	}
-	// Never create or chmod a custom directory (or its parents): it must already be a trusted one, else nothing starts.
+	// Validate FIRST: nothing below (a probe, a log, a spawn) touches a directory that has not been checked.
+	let socketDir: string;
 	try {
-		prepareHostDirectory(flag(args, "--socket-dir"), process.env.XDG_RUNTIME_DIR, "pi-shared-host");
+		socketDir = prepareHostDirectory(flag(args, "--socket-dir"), process.env.XDG_RUNTIME_DIR, "pi-shared-host");
 	} catch (error) {
 		err(`pi shared-host: ${(error as Error).message}`);
 		return 64;
 	}
+	const socketPath = join(socketDir, "host.sock");
 	const logPath = join(socketDir, "host.log");
-	const log = openSync(logPath, "a", 0o600);
+	let log: number;
+	try {
+		assertSocketPathSafe(socketPath);
+		if (await socketAnswers(socketPath)) {
+			out(`pi shared-host: already served ${socketPath}`);
+			return 0;
+		}
+		log = openHostLog(logPath);
+	} catch (error) {
+		err(`pi shared-host: ${(error as Error).message}`);
+		return 64;
+	}
 	// The owner's module is preloaded: it imports this package's configurePilotHostAuthority and
 	// configures it before the host entry runs. The host never loads an authority module itself.
 	const preload = pathToFileURL(resolve(authority)).href;
