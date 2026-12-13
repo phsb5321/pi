@@ -30,16 +30,18 @@ import { dirname } from "node:path";
  * Replaces `path` (or the file a symlink at `path` points to) with `text`: a temp file in the same directory, created
  * exclusively (`wx`) with the target's mode (set with fchmod, so the umask cannot narrow it), the target's owner when it differs
  * from ours and can be kept, fsync'd, renamed over the target; the directory is fsync'd best effort. The temp is removed on
- * any failure.
+ * any failure after this call created it (a name that already existed is never unlinked).
  */
 export function writeFileAtomic(path: string, text: string, tempSuffix = ".tmp"): void {
 	const target = existsSync(path) ? realpathSync(path) : path;
 	const existing = existsSync(target) ? statSync(target) : undefined;
 	const temp = `${target}.${randomBytes(6).toString("hex")}${tempSuffix}`;
 	let fd: number | undefined;
+	let created = false; // only a temp THIS call created may be unlinked: after a failed exclusive open the name belongs to someone else
 	try {
 		const mode = existing ? existing.mode & 0o777 : 0o600;
 		fd = openSync(temp, "wx", mode);
+		created = true;
 		fchmodSync(fd, mode); // the umask must not narrow it
 		if (existing) {
 			const now = fstatSync(fd);
@@ -52,7 +54,7 @@ export function writeFileAtomic(path: string, text: string, tempSuffix = ".tmp")
 		renameSync(temp, target);
 	} catch (error) {
 		if (fd !== undefined) closeSync(fd);
-		rmSync(temp, { force: true });
+		if (created) rmSync(temp, { force: true });
 		throw error;
 	}
 	try {

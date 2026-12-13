@@ -5,6 +5,7 @@
 import {
 	chmodSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
@@ -17,6 +18,7 @@ import {
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { writeFileAtomic } from "../src/extensions/mcp/atomic-file.ts";
 import type { McpServerEntry } from "../src/extensions/mcp/config.ts";
 import { addMcpServerConfig } from "../src/extensions/mcp/config.ts";
 import { McpToolCache } from "../src/extensions/mcp/tool-cache.ts";
@@ -72,6 +74,18 @@ describe("MCP config and tool cache: locked, mode-preserving, exclusive writes",
 		globalThis.__rs4FixedRandom = true;
 		new McpToolCache(dir).set(cacheEntry("a"), oneTool);
 		expect(readFileSync(victim, "utf8")).toBe("untouched");
+		expect(lstatSync(`${cachePath}.070707070707.tmp`).isSymbolicLink()).toBe(true); // and the planted name is still there
+	});
+
+	it("a failed exclusive open does not unlink the file that is already at the temp name (RS6-A item 4)", () => {
+		const dir = makeDir();
+		const target = path.join(dir, "mcp.json");
+		const planted = `${target}.070707070707.tmp`;
+		writeFileSync(planted, "someone else's file");
+		globalThis.__rs4FixedRandom = true;
+		expect(() => writeFileAtomic(target, "{}\n")).toThrow(/EEXIST/);
+		expect(readFileSync(planted, "utf8")).toBe("someone else's file");
+		expect(existsSync(target)).toBe(false);
 	});
 
 	it("the tool cache removes its temp when the rename fails", () => {
