@@ -8,6 +8,7 @@ import { SessionManager } from "../../src/core/session-manager.ts";
 import { SharedSessionHost } from "../../src/core/shared-session-host.ts";
 import { initTheme } from "../../src/modes/interactive/theme/theme.ts";
 import { MAX_QUEUED_BYTES, SharedSocketServer } from "../../src/modes/shared-host/socket-server.ts";
+import { leaveStaleSocket } from "../fixtures/stale-unix-socket.ts";
 import { createHarness, type Harness } from "./harness.ts";
 
 /** PORT-HARDEN (CHECK-SHARING-PORT REVIEW.md): socket transport findings F3, F4, F10, F11. */
@@ -193,11 +194,11 @@ describe("shared host socket transport: bounded output, size, path and grant han
 		const dead = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
 		expect(dead.status).toBe(0);
 		const stale = join(root, "stale.sock");
-		writeFileSync(stale, "");
+		leaveStaleSocket(stale);
 		const lock = `${stale}.lock`;
-		writeFileSync(lock, String(dead.pid));
+		writeFileSync(lock, `${dead.pid} 1\n`);
 		const second = await other(stale);
-		expect(readFileSync(lock, "utf8")).toBe(String(process.pid));
+		expect(readFileSync(lock, "utf8")).toMatch(new RegExp(`^${process.pid} \\d+\\n$`)); // pid and start time
 		await second.close();
 		expect(exists(lock)).toBe(false);
 		expect(exists(stale)).toBe(false);

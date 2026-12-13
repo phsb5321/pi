@@ -29,7 +29,7 @@ describe("pi shared-host: leftover links", () => {
 		const run = pi(hostArgs(second.seat, { faux: true }), second.seat.env({}), second.seat.cwd);
 		expect(run.code).toBe(64);
 		expect(run.stdout).not.toContain("already served");
-		expect(run.stderr).toContain("link or a directory");
+		expect(run.stderr).toContain("is not a socket");
 		expect(fs.lstatSync(join(second.seat.socketDir, "host.sock")).isSymbolicLink()).toBe(true); // left as found
 		expect(fs.existsSync(join(second.seat.socketDir, "host.log"))).toBe(false); // no log opened, no host spawned
 		expect((await live.status()).seats).toEqual([]); // the live host was not disturbed

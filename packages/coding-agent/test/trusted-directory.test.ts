@@ -5,7 +5,7 @@
  * and the grants directory are checked without following a leftover link.
  */
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
 	chmodSync,
 	closeSync,
@@ -130,17 +130,20 @@ describe("trusted host directory", () => {
 		expect(prepareHostDirectory(dir, undefined, "pi-shared-host")).toBe(dir);
 	});
 
-	it("assertSocketPathSafe: absent, a stale file of ours and a socket are fine; a link and a directory are refused", () => {
+	it("assertSocketPathSafe: absent and a real socket of ours are fine; a plain file, a link and a directory are refused", () => {
 		const sock = join(base, "host.sock");
 		expect(() => assertSocketPathSafe(sock)).not.toThrow();
 		writeFileSync(sock, "stale");
-		expect(() => assertSocketPathSafe(sock)).not.toThrow();
+		expect(() => assertSocketPathSafe(sock)).toThrow("is not a socket"); // RS8-A: a plain file is no longer a tolerated leftover
 		rmSync(sock);
 		symlinkSync(join(base, "elsewhere.sock"), sock);
-		expect(() => assertSocketPathSafe(sock)).toThrow("link or a directory");
+		expect(() => assertSocketPathSafe(sock)).toThrow("is not a socket");
 		rmSync(sock);
 		mkdirSync(sock);
-		expect(() => assertSocketPathSafe(sock)).toThrow("link or a directory");
+		expect(() => assertSocketPathSafe(sock)).toThrow("is not a socket");
+		rmSync(sock, { recursive: true });
+		spawnSync("python3", ["-c", "import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])", sock]);
+		expect(() => assertSocketPathSafe(sock)).not.toThrow();
 	});
 
 	it("openHostLog: creates 0600, appends, and refuses a leaf link, a hard link and a directory without touching the target", () => {
@@ -203,7 +206,7 @@ describe("trusted host directory", () => {
 			const target = join(base, "other.sock");
 			writeFileSync(target, "not ours to remove");
 			symlinkSync(target, join(dir, "host.sock"));
-			await expect(SharedSocketServer.listen(options(dir))).rejects.toThrow("link or a directory");
+			await expect(SharedSocketServer.listen(options(dir))).rejects.toThrow("is not a socket");
 			expect(lstatSync(join(dir, "host.sock")).isSymbolicLink()).toBe(true);
 			expect(readFileSync(target, "utf8")).toBe("not ours to remove");
 			expect(readdirSync(dir)).toEqual(["host.sock"]); // no grants directory, no lock file

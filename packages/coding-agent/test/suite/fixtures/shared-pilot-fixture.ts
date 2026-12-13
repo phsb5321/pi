@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import xterm from "@xterm/headless";
+import { expect } from "vitest";
 
 export const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 export const RELAY_SOURCE = join(PACKAGE_ROOT, "relay", "pi-relay.c");
@@ -201,6 +202,14 @@ export async function startHost(
 			await waitUntil(() => !running(ownerPid), `host ${ownerPid} to exit`);
 		},
 	};
+}
+
+/** A second start must use the existing host instead of replacing it. */
+export async function expectAlreadyServed(seat: Seat, host: Host, owner: number): Promise<void> {
+	const restart = pi(hostArgs(seat, { faux: true }), seat.env({}), seat.cwd);
+	expect(restart.code).toBe(0);
+	expect(restart.stdout).toContain("already served");
+	expect((await host.status()).pid).toBe(owner);
 }
 
 export function readProbeRows(path: string): string[][] {

@@ -18,6 +18,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { getPackageDir } from "../../config.ts";
 import { assertSocketPathSafe, openHostLog, prepareHostDirectory } from "../../core/trusted-directory.ts";
+import { SHARED_HOST_PROTOCOL } from "./protocol.ts";
 
 const USAGE =
 	"usage: pi shared-host --sessions <dir> --authority <module> [--socket-dir <dir>] [--agent-dir <dir>] [--extensions launcher|builtin] [--extension <path>]... [--faux]\n" +
@@ -32,16 +33,44 @@ function flag(args: readonly string[], name: string): string | undefined {
 	return inline ? inline.slice(prefix.length) : undefined;
 }
 
-/** Whether a host answers on this socket. */
-export function socketAnswers(socketPath: string): Promise<boolean> {
+/** How long one probe waits for the reply before it counts as "not a host". Every awaited probe uses it, so the start loop below is a real bound. */
+export const PROBE_TIMEOUT_MS = 3000;
+
+function isHandshake(line: string): boolean {
+	try {
+		const reply = JSON.parse(line) as { protocol?: unknown };
+		return typeof reply === "object" && reply !== null && reply.protocol === SHARED_HOST_PROTOCOL;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Whether a shared host answers on this socket: true ONLY for a reply line that is JSON carrying the protocol token. A quiet peer (timeout), a
+ * peer that sends something else, a peer that closes and an error are all "no". Settles within `timeoutMs` whatever the peer does.
+ */
+export function socketAnswers(socketPath: string, timeoutMs = PROBE_TIMEOUT_MS): Promise<boolean> {
 	return new Promise((resolve) => {
 		const client = connect(socketPath);
+		let received = "";
+		let settled = false;
 		const done = (ok: boolean) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
 			client.destroy();
 			resolve(ok);
 		};
+		const timer = setTimeout(() => done(false), timeoutMs);
 		client.once("connect", () => client.end("status\n"));
-		client.once("data", () => done(true));
+		client.on("data", (chunk) => {
+			received += chunk.toString("utf8");
+			if (received.length > 65_536) return done(false);
+			const newline = received.indexOf("\n");
+			if (newline >= 0) done(isHandshake(received.slice(0, newline)));
+		});
+		client.once("end", () => done(isHandshake(received.trim())));
+		client.once("close", () => done(false));
 		client.once("error", () => done(false));
 	});
 }

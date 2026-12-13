@@ -14,8 +14,9 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, rmdirSync, writeSync } from "node:fs";
+import { closeSync, lstatSync, mkdirSync, rmdirSync, writeSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { openOwnedRegular } from "./trusted-directory.ts";
 
 /** The env keys a seat's scratch root is published under. */
 export const SEAT_SCRATCH_ENV_KEYS = ["TMPDIR", "PI_SCRATCH_DIR", "PI_ARTIFACT_ROOT"] as const;
@@ -80,17 +81,8 @@ const LEDGER = "ledger.jsonl";
  * The line is far below PIPE_BUF-sized atomic appends, so concurrent appenders do not interleave. Nothing is read back.
  */
 export function recordSeatScratch(parent: string, scratch: SeatScratch, state: "created" | "released"): void {
-	const uid = effectiveUid();
-	if (uid === undefined) throw new Error("per-seat scratch needs a POSIX host");
-	const fd = openSync(
-		join(parent, LEDGER),
-		constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW,
-		0o600,
-	);
+	const fd = openOwnedRegular(join(parent, LEDGER), "append", "scratch ledger");
 	try {
-		const stat = fstatSync(fd);
-		if (!stat.isFile() || stat.uid !== uid || stat.nlink !== 1)
-			throw new Error(`scratch ledger in ${parent} is not a plain file of the host user with one link`);
 		writeSync(
 			fd,
 			`${JSON.stringify({ state, root: scratch.root, dev: scratch.dev, ino: scratch.ino, at: new Date().toISOString() })}\n`,

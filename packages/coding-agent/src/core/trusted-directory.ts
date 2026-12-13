@@ -80,9 +80,9 @@ export function prepareHostDirectory(
 }
 
 /**
- * Refuses a `host.sock` path that is not safe to probe, replace or remove: a symlink (connect would follow it to a socket somewhere
- * else, and a probe that "answers" would report a host that is not ours), a directory, or an entry of another user. Absent is fine; a
- * stale socket or plain file of ours is a leftover the host replaces (unlinking never follows a link). Call BEFORE any probe.
+ * Refuses a `host.sock` path that is not EXACTLY what a host leaves: absent, or a socket owned by this user. A link, a directory, a FIFO, a
+ * device, a plain file and an entry of another user are all refused (a plain file was a tolerated leftover in RS7-A; it is not any more).
+ * `lstat` only: nothing is opened, so nothing can block. Call BEFORE any probe.
  */
 export function assertSocketPathSafe(socketPath: string): void {
 	const uid = uidOrThrow("socket path");
@@ -93,27 +93,67 @@ export function assertSocketPathSafe(socketPath: string): void {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
 		throw new Error(`socket path ${socketPath} is not readable: ${(error as Error).message}`);
 	}
-	if (stat.isSymbolicLink() || stat.isDirectory())
-		throw new Error(`socket path ${socketPath} is a link or a directory`);
+	if (!stat.isSocket())
+		throw new Error(
+			`socket path ${socketPath} is not a socket (a link, a directory, a FIFO, a device or a plain file)`,
+		);
 	if (stat.uid !== uid) throw new Error(`socket path ${socketPath} is not owned by the host user`);
 }
 
+export type OpenKind = "append" | "read" | "create";
+
 /**
- * Opens the host log for append without following a link: `O_NOFOLLOW` refuses a leaf symlink, and the opened file must be a regular
- * file of ours with a single link (a hard link to someone else's file is refused). Created 0600 when absent. The caller closes the fd.
+ * The one way the host opens a file of its own (log, ledger, lock, owner records): `lstat` FIRST and refuse anything that is not exactly a regular
+ * file of this user with one link (a link, directory, FIFO, socket, device, hard link, another user's file), BEFORE any open, so a FIFO cannot
+ * block the open. Then open with `O_NOFOLLOW | O_NONBLOCK`, `fstat` the descriptor and require the same dev and ino as the `lstat` (a swap in
+ * between is refused). Absent: `append` and `create` create it exclusively (`O_EXCL`, 0600); `read` refuses. `create` also refuses an existing
+ * file (EEXIST is returned as an error with that code). The caller closes the fd. Not atomic against the same uid replacing the entry between the two steps and the open: the dev/ino
+ * comparison narrows that, it does not close it.
  */
-export function openHostLog(path: string): number {
-	const uid = uidOrThrow("host log");
-	const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+export function openOwnedRegular(path: string, kind: OpenKind, what: string): number {
+	const uid = uidOrThrow(what);
+	let before: ReturnType<typeof lstatSync> | undefined;
 	try {
-		const stat = fstatSync(fd);
-		if (!stat.isFile() || stat.uid !== uid || stat.nlink !== 1)
-			throw new Error(`host log ${path} is not a plain file of the host user with one link`);
+		before = lstatSync(path);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT")
+			throw new Error(`${what} ${path} is not readable: ${(error as Error).message}`);
+	}
+	if (before) {
+		if (kind === "create") throw Object.assign(new Error(`${what} ${path} already exists`), { code: "EEXIST" });
+		if (!before.isFile() || before.uid !== uid || before.nlink !== 1)
+			throw new Error(
+				`${what} ${path} is not a regular file of the host user with one link (a link, directory, FIFO, socket, device or hard link is refused)`,
+			);
+	} else if (kind === "read") throw new Error(`${what} ${path} does not exist`);
+	const access =
+		kind === "read"
+			? constants.O_RDONLY
+			: kind === "append"
+				? constants.O_WRONLY | constants.O_APPEND
+				: constants.O_WRONLY;
+	const flags =
+		access | constants.O_NOFOLLOW | constants.O_NONBLOCK | (before ? 0 : constants.O_CREAT | constants.O_EXCL);
+	const fd = openSync(path, flags, 0o600);
+	try {
+		const after = fstatSync(fd);
+		if (
+			!after.isFile() ||
+			after.uid !== uid ||
+			after.nlink !== 1 ||
+			(before && (after.dev !== before.dev || after.ino !== before.ino))
+		)
+			throw new Error(`${what} ${path} changed or is not a regular file of the host user with one link`);
 		return fd;
 	} catch (error) {
 		closeSync(fd);
 		throw error;
 	}
+}
+
+/** The host log, opened for append through {@link openOwnedRegular}. The caller closes the fd. */
+export function openHostLog(path: string): number {
+	return openOwnedRegular(path, "append", "host log");
 }
 
 /** The user's state home: `$XDG_STATE_HOME`, else `$HOME/.local/state`. Disk-backed; never `$XDG_RUNTIME_DIR` (a tmpfs, so RAM). */

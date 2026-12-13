@@ -3,11 +3,10 @@ import { basename, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	entryIds,
-	hostArgs,
+	expectAlreadyServed,
 	makeRoot,
 	makeSeat,
 	Pane,
-	pi,
 	relayArgs,
 	type Seat,
 	startHost,
@@ -115,10 +114,7 @@ describe("shared pilot one writer: one pane writes one session file", () => {
 		await paneA.waitFor("shared session");
 		const owner = await first.pid();
 
-		const again = pi(hostArgs(seat, { faux: true }), seat.env({}), seat.cwd);
-		expect(again.code).toBe(0);
-		expect(again.stdout).toContain("already served");
-		expect(await first.pid()).toBe(owner);
+		await expectAlreadyServed(seat, first, owner);
 		expect((await first.status()).seats).toMatchObject([{ attached: true }]);
 		await paneA.type("after the second start");
 		await paneA.waitFor("echo: after the second start");
