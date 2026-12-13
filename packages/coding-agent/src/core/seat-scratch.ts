@@ -14,8 +14,9 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { closeSync, lstatSync, mkdirSync, rmdirSync, writeSync } from "node:fs";
+import { closeSync, lstatSync, mkdirSync, opendirSync, rmdirSync, unlinkSync, writeSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { processStartTime } from "./process-identity.ts";
 import { openOwnedRegular } from "./trusted-directory.ts";
 
 /** The env keys a seat's scratch root is published under. */
@@ -78,7 +79,7 @@ const LEDGER = "ledger.jsonl";
 
 /**
  * Appends one JSON line to `<parent>/ledger.jsonl` (opened `O_NOFOLLOW`, created 0600; it must be a regular file of ours with one link).
- * The line is far below PIPE_BUF-sized atomic appends, so concurrent appenders do not interleave. Nothing is read back.
+ * Best-effort local diagnostics: a short append can leave a torn record, and the ledger is not fsynced or used to authorize deletion.
  */
 export function recordSeatScratch(parent: string, scratch: SeatScratch, state: "created" | "released"): void {
 	const fd = openOwnedRegular(join(parent, LEDGER), "append", "scratch ledger");
@@ -92,15 +93,72 @@ export function recordSeatScratch(parent: string, scratch: SeatScratch, state: "
 	}
 }
 
+/** The name of the ownership record inside every root. */
+export const SEAT_OWNER_FILE = ".pi-seat-owner.json";
+
+export interface SeatOwnerRecord {
+	version: 1;
+	kind: "pi-shared-host-seat";
+	hostPid: number;
+	hostStartTime: string | null;
+	clientId: string;
+	root: string;
+	createdAtMs: number;
+}
+
 /**
- * Creates one seat's root and records it. A root that cannot be recorded is not kept: the empty directory just created is removed
- * with a NON-recursive rmdir (it holds nothing and nothing can hold it yet) and the error is thrown.
+ * The ownership record of a root (host pid + process start time + created-at, 0600, exclusive create). It is "in the spirit of" the pi-hooks
+ * reaper's `.pi-artifact-owner.json` and differs from it on purpose, so the existing reaper never mistakes these roots for its own: other file
+ * name; no `sessionHash`, `token` or `cgroupHash`; the root name is `seat-<id>-<hex>`, not the reaper's `<sessionHash>-<pid>-<nonce>`; it records the
+ * HOST pid (all seats of one host share it), the host's start time (so a reused pid is told from the host), and the seat id.
+ */
+function writeOwnerRecord(scratch: SeatScratch, clientId: string): void {
+	const record: SeatOwnerRecord = {
+		version: 1,
+		kind: "pi-shared-host-seat",
+		hostPid: process.pid,
+		hostStartTime: processStartTime(process.pid) ?? null,
+		clientId,
+		root: scratch.root,
+		createdAtMs: Date.now(),
+	};
+	const fd = openOwnedRegular(join(scratch.root, SEAT_OWNER_FILE), "create", "seat owner record");
+	try {
+		writeSync(fd, `${JSON.stringify(record)}\n`);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/** How many `seat-*` entries the parent holds, counting at most `limit + 1` (a bounded walk of one directory). */
+export function countRetainedRoots(parent: string, limit: number): number {
+	const dir = opendirSync(parent);
+	let count = 0;
+	try {
+		for (let entry = dir.readSync(); entry && count <= limit; entry = dir.readSync())
+			if (entry.name.startsWith("seat-")) count++;
+	} finally {
+		dir.closeSync();
+	}
+	return count;
+}
+
+/**
+ * Creates one seat's root, writes its ownership record and records it in the ledger. A root that cannot be recorded is not kept: the owner record (if
+ * written) and the then-empty directory are removed with a single-file unlink and a NON-recursive rmdir (nothing else can be in it yet), and the error
+ * is thrown.
  */
 export function createRecordedSeatScratch(parent: string, clientId: string): SeatScratch {
 	const scratch = createSeatScratch(parent, clientId);
 	try {
+		writeOwnerRecord(scratch, clientId);
 		recordSeatScratch(parent, scratch, "created");
 	} catch (error) {
+		try {
+			unlinkSync(join(scratch.root, SEAT_OWNER_FILE));
+		} catch {
+			// not written
+		}
 		rmdirSync(scratch.root);
 		throw error;
 	}

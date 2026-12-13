@@ -22,6 +22,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { createApiProviderScope } from "@earendil-works/pi-ai/compat";
 import type { AgentSession, AgentSessionEvent } from "./agent-session.ts";
 import {
+	countRetainedRoots,
 	createRecordedSeatScratch,
 	ensurePrivateDirectory,
 	recordSeatScratch,
@@ -165,6 +166,10 @@ export interface SharedSessionHostOptions {
 	isolateApiProviders?: boolean;
 	/** A listener threw. Delivery to other listeners and the session's run continue. */
 	onListenerError?: (clientId: string, error: unknown) => void;
+	/** At most this many `seat-*` roots may sit in the scratch parent; a new seat is then refused with a message instead of the parent growing without limit. Default 512. */
+	maxRetainedRoots?: number;
+	/** At most this many registrations of one seat id in this host's life (each leaves a root). Default 16. */
+	maxRegistrationsPerSeat?: number;
 	/** A seat was released; its scratch root is LEFT in place (the host never removes one). `note` names a failure to record the release. */
 	onScratchLeft?: (clientId: string, root: string, note?: string) => void;
 	/**
@@ -296,6 +301,7 @@ export class SharedSessionHost {
 	private readonly clients = new Map<string, HostedClient>();
 	private readonly registering = new Set<string>();
 	private readonly pending = new Set<Promise<unknown>>();
+	private readonly registrations = new Map<string, number>();
 	private closed = false;
 	private closing: Promise<void> | undefined;
 
@@ -329,6 +335,21 @@ export class SharedSessionHost {
 		const env: Record<string, string> = {};
 		for (const [key, value] of Object.entries(registration.env)) if (value !== undefined) env[key] = value;
 		const scratchParent = this.scratchParent;
+		if (scratchParent) {
+			const maxRoots = this.options.maxRetainedRoots ?? 512;
+			const maxPerSeat = this.options.maxRegistrationsPerSeat ?? 16;
+			const retained = countRetainedRoots(scratchParent, maxRoots);
+			if (retained >= maxRoots)
+				throw new Error(
+					`The scratch parent ${scratchParent} holds ${retained >= maxRoots ? `${maxRoots} or more` : retained} retained seat roots (cap ${maxRoots}): new seats are refused. The host deletes nothing; see \`pi shared-host scratch-report\`.`,
+				);
+			const times = (this.registrations.get(clientId) ?? 0) + 1;
+			if (times > maxPerSeat)
+				throw new Error(
+					`Seat ${clientId} was registered ${maxPerSeat} times in this host's life and each left a scratch root: refusing another registration.`,
+				);
+			this.registrations.set(clientId, times);
+		}
 		const scratchRoot = scratchParent ? createRecordedSeatScratch(scratchParent, clientId) : undefined;
 		// The seat's own root replaces whatever the pane sent: a pane's TMPDIR names the pane's machine, not this host.
 		if (scratchRoot) for (const key of SEAT_SCRATCH_ENV_KEYS) env[key] = scratchRoot.root;

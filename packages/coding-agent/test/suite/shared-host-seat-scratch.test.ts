@@ -36,7 +36,11 @@ describe("shared host: per-seat scratch roots", () => {
 		for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 	});
 
-	async function setup(options: { scratch: boolean; paneEnv?: Record<string, string> }) {
+	async function setup(options: {
+		scratch: boolean;
+		paneEnv?: Record<string, string>;
+		caps?: { maxRetainedRoots?: number; maxRegistrationsPerSeat?: number };
+	}) {
 		const root = mkdtempSync(path.join(tmpdir(), "rs4-seat-scratch-"));
 		cleanups.push(() => rmSync(root, { recursive: true, force: true }));
 		const parent = path.join(root, "host-owned", "scratch");
@@ -46,6 +50,7 @@ describe("shared host: per-seat scratch roots", () => {
 			options.scratch
 				? {
 						seatScratchParent: parent,
+						...options.caps,
 						onScratchLeft: (id, root, note) => leftLog.push(`${id} ${root}${note ? ` ${note}` : ""}`),
 					}
 				: {},
@@ -124,7 +129,7 @@ describe("shared host: per-seat scratch roots", () => {
 		// each tool's file landed in its own root only
 		expect(readFileSync(path.join(a[0], "who.txt"), "utf8")).toBe("A");
 		expect(readFileSync(path.join(b[0], "who.txt"), "utf8")).toBe("B");
-		expect(readdirSync(a[0])).toEqual(["who.txt"]);
+		expect(readdirSync(a[0]).sort()).toEqual([".pi-seat-owner.json", "who.txt"]); // the tool's file and the host's owner record
 		// roots are real directories, mode 0700
 		for (const root of [a[0], b[0]]) expect(statSync(root).mode & 0o777).toBe(0o700);
 		// the host's own env was never written (no artifact roots created in the host env)
@@ -212,6 +217,29 @@ describe("shared host: per-seat scratch roots", () => {
 		const released = ledgerLines(parent).filter((l) => l.state === "released");
 		expect(released.map((l) => l.root).sort()).toEqual([a[0], b[0]].sort()); // one release line per seat: the shared promise released once
 		await expect(host.unregister("a")).rejects.toThrow("not registered");
+	});
+
+	const failingSeat = (host: SharedSessionHost, clientId: string) =>
+		host.register({
+			clientId,
+			secret: `synthetic-${clientId}`,
+			cwd: tmpdir(),
+			env: {},
+			open: async () => Promise.reject(new Error("open refused")),
+		});
+
+	it("the host refuses a new seat once the retained-root cap is reached, with a clear message and no new root", async () => {
+		const { host, parent } = await setup({ scratch: true, caps: { maxRetainedRoots: 2 } });
+		await expect(failingSeat(host, "c")).rejects.toThrow(/holds 2 or more retained seat roots \(cap 2\)/);
+		expect(readdirSync(parent).filter((name) => name.startsWith("seat-")).length).toBe(2);
+	});
+
+	it("a seat id that keeps registering is refused after its cap: each attempt left a root", async () => {
+		const { host, parent } = await setup({ scratch: true, caps: { maxRegistrationsPerSeat: 2 } });
+		await expect(failingSeat(host, "c")).rejects.toThrow("open refused");
+		await expect(failingSeat(host, "c")).rejects.toThrow("open refused");
+		await expect(failingSeat(host, "c")).rejects.toThrow(/registered 2 times/);
+		expect(readdirSync(parent).filter((name) => name.startsWith("seat-")).length).toBe(4); // a, b and two attempts of c
 	});
 
 	it("without the option the host keeps the pane's env as before (control)", async () => {

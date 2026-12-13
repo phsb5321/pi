@@ -19,6 +19,7 @@ import { pathToFileURL } from "node:url";
 import { getPackageDir } from "../../config.ts";
 import { assertSocketPathSafe, openHostLog, prepareHostDirectory } from "../../core/trusted-directory.ts";
 import { SHARED_HOST_PROTOCOL } from "./protocol.ts";
+import { defaultScratchParentPath, renderScratchReport, scratchReport } from "./scratch-report.ts";
 
 const USAGE =
 	"usage: pi shared-host --sessions <dir> --authority <module> [--socket-dir <dir>] [--agent-dir <dir>] [--extensions launcher|builtin] [--extension <path>]... [--faux]\n" +
@@ -173,7 +174,33 @@ function runRelay(args: readonly string[]): number {
 	return run.status ?? 70;
 }
 
+function scratchReportCommand(
+	args: readonly string[],
+	out: (line: string) => void,
+	err: (line: string) => void,
+): number {
+	const parent = flag(args, "--scratch-dir") ?? defaultScratchParentPath();
+	if (!parent) {
+		err("pi shared-host scratch-report: needs --scratch-dir or a state home ($XDG_STATE_HOME or $HOME)");
+		return 64;
+	}
+	try {
+		const report = scratchReport(parent);
+		out(args.includes("--json") ? JSON.stringify(report) : renderScratchReport(report));
+		return 0;
+	} catch (error) {
+		err(`pi shared-host scratch-report: ${(error as Error).message}`);
+		return 64;
+	}
+}
+
 export async function runSharedHostCommand(args: readonly string[]): Promise<number> {
+	if (args[0] === "shared-host" && args[1] === "scratch-report")
+		return scratchReportCommand(
+			args.slice(2),
+			(line) => console.log(line),
+			(line) => console.error(line),
+		);
 	if (args[0] === "shared-host")
 		return startHost(
 			args.slice(1),
