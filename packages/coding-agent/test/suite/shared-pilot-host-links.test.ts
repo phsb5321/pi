@@ -60,4 +60,13 @@ describe("pi shared-host: leftover links", () => {
 		expect(fs.readFileSync(join(seat.socketDir, "host.log"), "utf8")).toContain("not a plain directory");
 		expect(fs.existsSync(join(seat.socketDir, "host.sock"))).toBe(false);
 	});
+
+	it("the scratch parent of a real host is under the state home of the host's HOME, not in the socket directory (this fixture's whole tree sits under the runtime dir, so the tmpfs property is the unit test's)", async () => {
+		const { seat } = newSeat("a");
+		const host = await startHost(seat, { faux: true });
+		stops.push(() => host.stop());
+		const scratch = join(seat.home, ".local", "state", "pi-shared-host", "scratch");
+		expect(fs.statSync(scratch).mode & 0o777).toBe(0o700);
+		expect(fs.readdirSync(seat.socketDir)).not.toContain("scratch");
+	});
 });

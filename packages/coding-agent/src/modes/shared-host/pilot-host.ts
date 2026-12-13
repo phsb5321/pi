@@ -52,7 +52,7 @@ import { SessionManager } from "../../core/session-manager.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
 import { SharedSessionHost } from "../../core/shared-session-host.ts";
 import { createBashToolDefinition } from "../../core/tools/bash.ts";
-import { prepareHostDirectory } from "../../core/trusted-directory.ts";
+import { prepareHostDirectory, prepareScratchParent } from "../../core/trusted-directory.ts";
 import { builtInExtensions } from "../../extensions/index.ts";
 import { initTheme } from "../interactive/theme/theme.ts";
 import { PilotOpener, type PilotOpenRequest, type PilotSessionPlan } from "./pilot-opener.ts";
@@ -118,6 +118,8 @@ export interface PilotPlanDependencies {
 export interface PilotHostOptions {
 	/** Default `$XDG_RUNTIME_DIR/pi-shared-host`. Owner-only; holds `host.sock`, its lock and the grants. */
 	readonly socketDir?: string;
+	/** The parent of the per-seat scratch roots. Default `<state home>/pi-shared-host/scratch` (disk, not `$XDG_RUNTIME_DIR`); a custom path must already exist and be trusted. */
+	readonly scratchDir?: string;
 	/** The only directory tree whose session files this host serves. */
 	readonly sessionsDir: string;
 	readonly agentDir?: string;
@@ -334,6 +336,7 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 	initTheme("dark");
 	// Fail closed BEFORE anything is created, chmod'ed or removed: a custom socketDir must already exist and be trusted.
 	const socketDir = prepareHostDirectory(options.socketDir, process.env.XDG_RUNTIME_DIR, "pi-shared-host");
+	const scratchParent = prepareScratchParent(options.scratchDir);
 	const socketPath = join(socketDir, "host.sock");
 	const grantDir = join(socketDir, "grants");
 	const agentDir = resolve(options.agentDir ?? getAgentDir());
@@ -367,7 +370,7 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 	// Every seat gets a private scratch root under the host's own 0700 directory; the host's process.env is never written.
 	const host = new SharedSessionHost({
 		isolateApiProviders: true,
-		seatScratchParent: join(socketDir, "scratch"),
+		seatScratchParent: scratchParent,
 		onScratchLeft: (clientId, root, note) =>
 			log(`scratch root of ${clientId} left in place for the reaper (${root})${note ? `: ${note}` : ""}`),
 	});

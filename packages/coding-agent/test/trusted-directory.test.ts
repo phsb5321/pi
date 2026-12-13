@@ -4,6 +4,8 @@
  * or root and not group- or world-writable. There is NO sticky exception: an ordinary /tmp (mode 1777) is refused. The socket path, the log
  * and the grants directory are checked without following a leftover link.
  */
+
+import { execFileSync } from "node:child_process";
 import {
 	chmodSync,
 	closeSync,
@@ -20,14 +22,17 @@ import {
 	writeFileSync,
 	writeSync,
 } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { SharedSessionHost } from "../src/core/shared-session-host.ts";
 import {
 	assertSocketPathSafe,
 	assertTrustedDirectory,
+	defaultStateHome,
 	openHostLog,
 	prepareHostDirectory,
+	prepareScratchParent,
 } from "../src/core/trusted-directory.ts";
 import { startPilotHost } from "../src/modes/shared-host/pilot-host.ts";
 import { SharedSocketServer } from "../src/modes/shared-host/socket-server.ts";
@@ -213,6 +218,50 @@ describe("trusted host directory", () => {
 			} finally {
 				await server.close();
 			}
+		});
+	});
+
+	describe("the scratch parent is disk-backed (RS7-A follow-up)", () => {
+		it("defaultStateHome follows XDG_STATE_HOME, else HOME/.local/state, and never XDG_RUNTIME_DIR", () => {
+			const runtime = "/run/user/1000";
+			expect(defaultStateHome({ XDG_RUNTIME_DIR: runtime, HOME: "/home/u" })).toBe("/home/u/.local/state");
+			expect(defaultStateHome({ XDG_RUNTIME_DIR: runtime, HOME: "/home/u", XDG_STATE_HOME: "/data/state" })).toBe(
+				"/data/state",
+			);
+			expect(defaultStateHome({ XDG_RUNTIME_DIR: runtime })).toBeUndefined();
+		});
+
+		it("the default parent is <state home>/pi-shared-host/scratch, created one level deep under a validated state home, on a filesystem that is not tmpfs", () => {
+			const state = mkdtempSync(join(homedir(), ".local", "state", "rs7-state-")); // the real, disk-backed state home of this user
+			try {
+				chmodSync(state, 0o700);
+				const env = { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, XDG_STATE_HOME: state };
+				const parent = prepareScratchParent(undefined, env);
+				expect(parent).toBe(join(state, "pi-shared-host", "scratch"));
+				expect(env.XDG_RUNTIME_DIR === undefined || !parent.startsWith(env.XDG_RUNTIME_DIR)).toBe(true);
+				expect(mode(join(state, "pi-shared-host"))).toBe(0o700);
+				expect(existsSync(parent)).toBe(false); // the host creates this one level, lstat-validated
+				expect(execFileSync("stat", ["-f", "-c", "%T", state], { encoding: "utf8" }).trim()).not.toBe("tmpfs");
+			} finally {
+				rmSync(state, { recursive: true, force: true });
+			}
+		});
+
+		it("a missing state home is refused and nothing is created; a state home under a runtime tmpfs path is a caller's choice, not the default", () => {
+			const missing = join(base, "no", "state");
+			expect(() => prepareScratchParent(undefined, { XDG_STATE_HOME: missing })).toThrow("not usable");
+			expect(existsSync(join(base, "no"))).toBe(false);
+			expect(() => prepareScratchParent(undefined, {})).toThrow("needs an explicit directory");
+		});
+
+		it("a custom parent still validates: it must exist, be 0700 and ours, under trusted ancestors", () => {
+			const dir = join(base, "scratch-custom");
+			mkdirSync(dir, { mode: 0o700 });
+			expect(prepareScratchParent(dir, {})).toBe(dir);
+			chmodSync(dir, 0o755);
+			expect(() => prepareScratchParent(dir, {})).toThrow("not mode 0700");
+			expect(() => prepareScratchParent(join(base, "absent"), {})).toThrow("not usable");
+			expect(existsSync(join(base, "absent"))).toBe(false);
 		});
 	});
 

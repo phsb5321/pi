@@ -59,16 +59,17 @@ export function assertTrustedDirectory(path: string, what: string, options: { pr
  */
 export function prepareHostDirectory(
 	explicit: string | undefined,
-	runtimeDir: string | undefined,
+	parentDir: string | undefined,
 	name: string,
+	parentName = "XDG_RUNTIME_DIR",
 ): string {
 	if (explicit) {
 		assertTrustedDirectory(explicit, "shared host directory");
 		return explicit;
 	}
-	if (!runtimeDir) throw new Error("The shared host needs a socket directory or XDG_RUNTIME_DIR");
-	assertTrustedDirectory(runtimeDir, "XDG_RUNTIME_DIR", { privateMode: false });
-	const dir = join(runtimeDir, name);
+	if (!parentDir) throw new Error(`The shared host needs an explicit directory or ${parentName}`);
+	assertTrustedDirectory(parentDir, parentName, { privateMode: false });
+	const dir = join(parentDir, name);
 	try {
 		lstatSync(dir);
 	} catch {
@@ -113,4 +114,32 @@ export function openHostLog(path: string): number {
 		closeSync(fd);
 		throw error;
 	}
+}
+
+/** The user's state home: `$XDG_STATE_HOME`, else `$HOME/.local/state`. Disk-backed; never `$XDG_RUNTIME_DIR` (a tmpfs, so RAM). */
+export function defaultStateHome(env: NodeJS.ProcessEnv = process.env): string | undefined {
+	if (env.XDG_STATE_HOME) return env.XDG_STATE_HOME;
+	return env.HOME ? join(env.HOME, ".local", "state") : undefined;
+}
+
+/**
+ * The parent of the per-seat scratch roots. A custom path must already exist and be trusted (0700, ours, trusted ancestors). The default is
+ * `<state home>/pi-shared-host/scratch`: the state home must already exist and be trusted (it is never created), `pi-shared-host` under it is
+ * created one level deep, 0700, and the `scratch` directory is created by the host the same way and lstat-validated. A seat's roots are left in
+ * place (see seat-scratch.ts), so they must not live in RAM.
+ */
+export function prepareScratchParent(explicit: string | undefined, env: NodeJS.ProcessEnv = process.env): string {
+	if (explicit) {
+		assertTrustedDirectory(explicit, "seat scratch parent");
+		return explicit;
+	}
+	return join(
+		prepareHostDirectory(
+			undefined,
+			defaultStateHome(env),
+			"pi-shared-host",
+			"the state home ($XDG_STATE_HOME or $HOME/.local/state)",
+		),
+		"scratch",
+	);
 }

@@ -96,6 +96,7 @@ export function makeSeat(root: string, name: string): Seat {
 		socketDir: join(base, "sock"),
 	};
 	for (const dir of [seat.sessionDir, seat.cwd, seat.home, seat.agentDir]) mkdirSync(dir, { recursive: true });
+	mkdirSync(join(seat.home, ".local", "state"), { recursive: true, mode: 0o700 }); // the host's scratch lives under the state home, which it never creates
 	mkdirSync(seat.socketDir, { recursive: true, mode: 0o700 });
 	const path = process.env.PATH ?? "/usr/bin:/bin";
 	return {

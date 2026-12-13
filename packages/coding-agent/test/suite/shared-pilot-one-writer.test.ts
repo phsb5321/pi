@@ -122,12 +122,6 @@ describe("shared pilot one writer: one pane writes one session file", () => {
 		expect((await first.status()).seats).toMatchObject([{ attached: true }]);
 		await paneA.type("after the second start");
 		await paneA.waitFor("echo: after the second start");
-		expect(readdirSync(seat.socketDir).sort()).toEqual([
-			"grants",
-			"host.log",
-			"host.sock",
-			"host.sock.lock",
-			"scratch",
-		]);
+		expect(readdirSync(seat.socketDir).sort()).toEqual(["grants", "host.log", "host.sock", "host.sock.lock"]);
 	});
 });
