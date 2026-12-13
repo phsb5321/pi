@@ -363,7 +363,8 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 		extensionPaths: [...(options.extensionPaths ?? [])],
 	};
 	const plan = options.plan ?? planPilotSession;
-	const host = new SharedSessionHost({ isolateApiProviders: true });
+	// Every seat gets a private scratch root under the host's own 0700 directory; the host's process.env is never written.
+	const host = new SharedSessionHost({ isolateApiProviders: true, seatScratchParent: join(socketDir, "scratch") });
 	const opener = new PilotOpener(
 		{
 			sessionsDir: options.sessionsDir,
