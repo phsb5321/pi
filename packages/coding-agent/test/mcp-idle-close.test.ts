@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { emitSessionShutdownEvent } from "../src/core/extensions/runner.ts";
 import { loadMcpConfig } from "../src/extensions/mcp/config.ts";
 import { createMcpExtension } from "../src/extensions/mcp/index.ts";
+import { McpToolCache } from "../src/extensions/mcp/tool-cache.ts";
 import { createHarness, getMessageText, getToolResult, type Harness } from "./suite/harness.ts";
 
 const TOOL = "mcp__fixture__echo";
@@ -16,6 +17,7 @@ import { appendFileSync, existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 
+if (process.argv[3] && process.argv0 !== process.argv[3]) throw new Error("unexpected spawn command");
 appendFileSync(process.argv[2], process.pid + "\n");
 for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
 	const message = JSON.parse(line);
@@ -82,33 +84,55 @@ afterEach(async () => {
 	}
 });
 
-async function setup(closeWhenIdle?: boolean) {
+async function setup(closeWhenIdle?: boolean, lazy = false, cached = false) {
 	const dir = mkdtempSync(join(tmpdir(), "pi-mcp-idle-close-"));
 	const cleanup: { dir: string; harness?: Harness } = { dir };
 	setups.push(cleanup);
 	const fixture = join(dir, "server.mjs");
 	const journal = join(dir, "pids");
 	writeFileSync(fixture, FIXTURE);
-	writeFileSync(
-		join(dir, "mcp.json"),
-		JSON.stringify({
-			mcpServers: {
-				fixture: {
-					command: process.execPath,
-					args: [fixture, journal],
-					exposure: "direct",
-					idleTimeout: IDLE_MS / 1000,
-					closeWhenIdle,
+	const configure = (command: string, args: string[], options: { enabled?: boolean; url?: string } = {}) =>
+		writeFileSync(
+			join(dir, "mcp.json"),
+			JSON.stringify({
+				mcpServers: {
+					fixture: {
+						command,
+						args,
+						exposure: cached ? "codemode" : "direct",
+						idleTimeout: IDLE_MS / 1000,
+						closeWhenIdle,
+						lazy,
+						...options,
+					},
 				},
-			},
-		}),
-	);
+			}),
+		);
+	const load = () => loadMcpConfig({ agentDir: dir, cwd: dir, projectTrusted: false });
+	configure(process.execPath, [fixture, journal]);
+	if (cached) {
+		const [entry] = load().servers;
+		new McpToolCache(dir).set(entry, {
+			tools: [
+				{
+					name: "echo",
+					description: "Echo fixture text.",
+					inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+				},
+			],
+			hasResources: false,
+		});
+	}
+	let loads = 0;
 	const harness = await createHarness({
 		initialActiveToolNames: [],
 		extensionFactories: [
 			createMcpExtension({
 				retainIdleConnections: true,
-				loadConfig: () => loadMcpConfig({ agentDir: dir, cwd: dir, projectTrusted: false }),
+				loadConfig: () => {
+					loads++;
+					return load();
+				},
 				logPath: join(dir, "mcp.log"),
 				toolCacheDir: dir,
 			}),
@@ -121,7 +145,19 @@ async function setup(closeWhenIdle?: boolean) {
 		timeout: 5000,
 	});
 	const pids = () => readFileSync(journal, "utf8").trim().split("\n").map(Number);
-	return { harness, description, pids, journal };
+	return { harness, description, pids, journal, configure, fixture, dir, load, configLoads: () => loads };
+}
+
+function callCachedEcho(harness: Harness, text: string) {
+	const runner = harness.session.extensionRunner!;
+	const tool = runner.getToolDefinition(TOOL)!;
+	return tool.execute(
+		"fixture-call",
+		{ text },
+		undefined,
+		undefined,
+		runner.createToolContext("fixture-call", undefined),
+	);
 }
 
 function callEcho(text: string) {
@@ -141,6 +177,72 @@ describe("per-server MCP idle close", () => {
 		expect(getMessageText(getToolResult(harness, TOOL))).toBe("echo: after idle");
 		expect(pids()).toHaveLength(2);
 		expect(description()).toBe(initialDescription);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"uses the updated global lazy stdio command and args on the next spawn",
+		async () => {
+			const { harness, journal, configure, fixture, dir, load, configLoads } = await setup(true, true, true);
+			const [original] = load().servers;
+			expect(configLoads()).toBe(1);
+			expect(existsSync(journal)).toBe(false);
+			const updatedCommand = join(dir, "new-node");
+			const updatedJournal = join(dir, "new-pids");
+			symlinkSync(process.execPath, updatedCommand);
+			const updatedFixture = join(dir, "new-server.mjs");
+			writeFileSync(updatedFixture, readFileSync(fixture, "utf8").replace('"echo: " + text', '"updated: " + text'));
+			configure(updatedCommand, [updatedFixture, updatedJournal, updatedCommand]);
+			expect((await callCachedEcho(harness, "next spawn")).content).toEqual([
+				{ type: "text", text: "updated: next spawn" },
+			]);
+			expect(existsSync(updatedJournal)).toBe(true);
+			expect(existsSync(journal)).toBe(false);
+			const cache = new McpToolCache(dir);
+			expect(cache.get(original)).toBeUndefined();
+			expect(cache.get(load().servers[0])?.tools.map((tool) => tool.name)).toEqual(["echo"]);
+
+			const child = Number(readFileSync(updatedJournal, "utf8").trim());
+			await vi.waitFor(() => expect(isRunning(child)).toBe(false), { timeout: 3000 });
+			configure(process.execPath, [fixture, journal]);
+			expect((await callCachedEcho(harness, "after idle")).content).toEqual([
+				{ type: "text", text: "echo: after idle" },
+			]);
+			expect(existsSync(journal)).toBe(true);
+		},
+	);
+
+	it("does not fall back to the captured command if the global server was disabled", async () => {
+		const { harness, configure, fixture, journal } = await setup(true, true, true);
+		configure(process.execPath, [fixture, journal], { enabled: false });
+		await expect(callCachedEcho(harness, "must not spawn")).rejects.toThrow(
+			"no longer has the same enabled global lazy stdio entry",
+		);
+		expect(existsSync(journal)).toBe(false);
+	});
+
+	it("refuses stdio to HTTP drift even if the fresh definition retains a command", async () => {
+		const { harness, configure, fixture, journal, load } = await setup(true, true, true);
+		configure(process.execPath, [fixture, journal], { url: "https://fixture.invalid" });
+		const fresh = load();
+		expect(fresh.errors).toEqual([]);
+		expect(fresh.servers[0].config).toMatchObject({ command: process.execPath, url: "https://fixture.invalid" });
+		await expect(callCachedEcho(harness, "must not spawn")).rejects.toThrow(
+			"no longer has the same enabled global lazy stdio entry",
+		);
+		expect(existsSync(journal)).toBe(false);
+	});
+
+	it("does not refresh an eager direct entry even with lazy set", async () => {
+		const { harness, pids, configure, fixture, journal, configLoads } = await setup(true, true);
+		expect(configLoads()).toBe(1);
+		const [original] = pids();
+		await vi.waitFor(() => expect(isRunning(original)).toBe(false), { timeout: 3000 });
+		configure(join(journal, "must-not-execute"), [fixture, journal]);
+		harness.setResponses([callEcho("captured"), fauxAssistantMessage("done")]);
+		await harness.session.prompt("Use the direct MCP tool.");
+		expect(getMessageText(getToolResult(harness, TOOL))).toBe("echo: captured");
+		expect(configLoads()).toBe(1);
+		expect(pids()).toHaveLength(2);
 	});
 
 	it("keeps the child during an in-flight stdio request", async () => {

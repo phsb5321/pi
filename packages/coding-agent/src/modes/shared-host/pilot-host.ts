@@ -34,7 +34,7 @@
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import {
 	type ApiStreamSimpleFunction,
 	type FauxResponseFactory,
@@ -240,6 +240,10 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 			if (!model) throw new Error(`Model ${binding.provider}/${binding.model} is not available in the shared host`);
 			if (binding.api !== undefined && model.api !== binding.api)
 				throw new Error(`Seat assignment api mismatch: ${binding.provider}/${binding.model} is not ${binding.api}`);
+			if (binding.thinking !== undefined && !getSupportedThinkingLevels(model).includes(binding.thinking))
+				throw new Error(
+					`Seat assignment thinking mismatch: ${binding.provider}/${binding.model} does not support ${binding.thinking}`,
+				);
 			const authorize: SharedProviderAuthority = (invocation) => {
 				deps.assertSeatAvailable();
 				return binding.authorize(invocation);
