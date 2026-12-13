@@ -5,6 +5,7 @@
 
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Provider } from "@earendil-works/pi-ai";
@@ -40,6 +41,19 @@ import type {
 } from "./types.ts";
 
 const require = createRequire(import.meta.url);
+
+/**
+ * Directory of jiti's transpile cache, fixed on first use. Left to itself, jiti picks `os.tmpdir()/jiti` at every
+ * createJiti call, and `os.tmpdir()` follows process.env.TMPDIR. A shared host runs many seats in one process, and
+ * an extension may re-point TMPDIR per seat, so a later load put the cache into an arbitrary seat's scratch root and
+ * that seat's cleanup then scanned all of /proc at every settle (a seconds-long wait before its next turn).
+ */
+let transpileCacheDir: string | undefined;
+
+function getTranspileCacheDir(): string {
+	transpileCacheDir ??= path.join(tmpdir(), "jiti");
+	return transpileCacheDir;
+}
 
 const isNodeSeaBinary =
 	("sea" in process.features && process.features.sea === true) ||
@@ -607,6 +621,7 @@ async function loadExtensionModule(extensionPath: string, cacheToken?: Extension
 			: { alias: getAliases() };
 	const jiti = createJitiImpl(import.meta.url, {
 		moduleCache: false,
+		fsCache: getTranspileCacheDir(),
 		...resolutionOptions,
 	});
 
