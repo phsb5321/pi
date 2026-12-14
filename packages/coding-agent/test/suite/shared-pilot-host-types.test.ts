@@ -8,7 +8,7 @@ import * as fs from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CLI, hostArgs, makeRoot, makeSeat, NODE, type Seat } from "./fixtures/shared-pilot-fixture.ts";
+import { CLI, hostArgs, makeRoot, makeSeat, NODE, type Seat, TEST_AUTHORITY } from "./fixtures/shared-pilot-fixture.ts";
 
 vi.setConfig({ testTimeout: 120_000, hookTimeout: 60_000 });
 
@@ -23,10 +23,10 @@ describe("pi shared-host: entries of the wrong type, quiet peers, scratch-report
 		return { seat: makeSeat(root, "a"), root };
 	}
 	/** One CLI run with a hard timeout; `ms` shows it did not block. */
-	function run(args: string[], seat: Seat) {
+	function run(args: string[], seat: Seat, extraEnv: Record<string, string> = {}) {
 		const started = Date.now();
 		const result = spawnSync(NODE, [CLI, ...args], {
-			env: seat.env({}),
+			env: seat.env(extraEnv),
 			cwd: seat.cwd,
 			encoding: "utf8",
 			timeout: 40_000,
@@ -84,6 +84,46 @@ describe("pi shared-host: entries of the wrong type, quiet peers, scratch-report
 			"cannot be read as a plain lock file",
 		);
 		expect(fs.lstatSync(lock).isFIFO()).toBe(true);
+	});
+
+	it("a socket directory under a sticky world-writable ancestor (mode 1777, like /tmp or /dev/shm) is refused with exit 64 before any log, lock or host", () => {
+		const { seat, root } = seatOf();
+		const open = join(root, "shm"); // a stand-in for /tmp or /dev/shm: sticky and world-writable
+		fs.mkdirSync(open, { mode: 0o700 });
+		fs.chmodSync(open, 0o1777);
+		const socketDir = join(open, "sock");
+		fs.mkdirSync(socketDir, { mode: 0o700 });
+		const args = [
+			"shared-host",
+			"--sessions",
+			seat.sessionDir,
+			"--agent-dir",
+			seat.agentDir,
+			"--authority",
+			TEST_AUTHORITY,
+		];
+		// a custom socket directory under it, then the default one (no --socket-dir) under this runtime dir
+		const custom = run([...args, "--socket-dir", socketDir], seat);
+		const runtime = run(args, seat, { XDG_RUNTIME_DIR: open });
+		for (const result of [custom, runtime]) {
+			expect(result.killed).toBe(false);
+			expect(result.code).toBe(64);
+			expect(result.stderr).toContain("group- or world-writable");
+		}
+		expect(fs.readdirSync(open)).toEqual(["sock"]); // no pi-shared-host directory, no log, no lock, no host
+	});
+
+	it("scratch-report refuses a 0700 scratch parent under a sticky world-writable ancestor (exit 64) and reports nothing", () => {
+		const { seat, root } = seatOf();
+		const open = join(root, "shm");
+		fs.mkdirSync(open, { mode: 0o700 });
+		fs.chmodSync(open, 0o1777);
+		const parent = join(open, "scratch");
+		fs.mkdirSync(parent, { mode: 0o700 });
+		const result = run(["shared-host", "scratch-report", "--scratch-dir", parent, "--json"], seat);
+		expect(result.code).toBe(64);
+		expect(result.stderr).toContain("group- or world-writable");
+		expect(result.stdout).toBe("");
 	});
 
 	it("a quiet peer on host.sock is not 'already served': the CLI ends in bounded time with a refusal", async () => {

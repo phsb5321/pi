@@ -4,13 +4,13 @@
  * and the control socket. Faux provider only; synthetic sessions only.
  */
 import { type ChildProcessWithoutNullStreams, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { connect } from "node:net";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import xterm from "@xterm/headless";
 import { expect } from "vitest";
+import { makeTrustedRoot } from "../../fixtures/trusted-root.ts";
 
 export const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 export const RELAY_SOURCE = join(PACKAGE_ROOT, "relay", "pi-relay.c");
@@ -81,9 +81,9 @@ export async function waitUntil(
 	throw new Error(`Timed out waiting for ${what}`);
 }
 
-/** A short-lived root under the runtime dir: Unix socket paths are limited to 108 bytes. */
+/** A short-lived private root under a trusted parent (the product refuses one under a sticky /tmp or /dev/shm): Unix socket paths are limited to 108 bytes. */
 export function makeRoot(): string {
-	return mkdtempSync(join(process.env.XDG_RUNTIME_DIR ?? tmpdir(), "pi-wire-"));
+	return makeTrustedRoot("pi-wire-");
 }
 
 export function makeSeat(root: string, name: string): Seat {
@@ -96,7 +96,9 @@ export function makeSeat(root: string, name: string): Seat {
 		agentDir: join(base, "agent"),
 		socketDir: join(base, "sock"),
 	};
-	for (const dir of [seat.sessionDir, seat.cwd, seat.home, seat.agentDir]) mkdirSync(dir, { recursive: true });
+	// 0700 whatever the umask: the product refuses a group- or world-writable ancestor of the socket directory or of the state home
+	for (const dir of [seat.sessionDir, seat.cwd, seat.home, seat.agentDir])
+		mkdirSync(dir, { recursive: true, mode: 0o700 });
 	mkdirSync(join(seat.home, ".local", "state"), { recursive: true, mode: 0o700 }); // the host's scratch lives under the state home, which it never creates
 	mkdirSync(seat.socketDir, { recursive: true, mode: 0o700 });
 	const path = process.env.PATH ?? "/usr/bin:/bin";
@@ -232,7 +234,7 @@ export async function openProbePanes(
 	const receiptPath = join(root, "receipts.txt");
 	const seat = makeSeat(root, "a");
 	const cwdB = join(root, "b-cwd");
-	mkdirSync(cwdB);
+	mkdirSync(cwdB, { mode: 0o700 });
 	const host = await startHost(
 		seat,
 		{

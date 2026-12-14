@@ -7,7 +7,6 @@ import {
 	appendFileSync,
 	chmodSync,
 	mkdirSync,
-	mkdtempSync,
 	readdirSync,
 	readFileSync,
 	rmSync,
@@ -26,6 +25,7 @@ import {
 	type SeatOwnerRecord,
 } from "../src/core/seat-scratch.ts";
 import { renderScratchReport, scratchReport } from "../src/modes/shared-host/scratch-report.ts";
+import { makeTrustedRoot } from "./fixtures/trusted-root.ts";
 
 /** One hash over every path, mode, size and content below `dir`: a read-only report must leave it unchanged. */
 function treeHash(dir: string): string {
@@ -47,8 +47,7 @@ describe("scratch ownership records and the read-only report", () => {
 	let base: string;
 	let parent: string;
 	beforeEach(() => {
-		base = mkdtempSync(join(process.env.XDG_RUNTIME_DIR ?? "/dev/shm", "rs8-report-"));
-		chmodSync(base, 0o700);
+		base = makeTrustedRoot("rs8-report-"); // the product refuses a parent under a sticky /dev/shm or /tmp
 		parent = ensurePrivateDirectory(join(base, "scratch"));
 	});
 	afterEach(() => rmSync(base, { recursive: true, force: true }));

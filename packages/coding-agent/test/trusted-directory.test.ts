@@ -22,7 +22,6 @@ import {
 	writeFileSync,
 	writeSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { SharedSessionHost } from "../src/core/shared-session-host.ts";
@@ -36,13 +35,13 @@ import {
 } from "../src/core/trusted-directory.ts";
 import { startPilotHost } from "../src/modes/shared-host/pilot-host.ts";
 import { SharedSocketServer } from "../src/modes/shared-host/socket-server.ts";
+import { makeTrustedRoot, trustedStateHome } from "./fixtures/trusted-root.ts";
 
 describe("trusted host directory", () => {
-	// a base whose ancestors are root-owned: the pi scratch directory of this desktop (/mnt/ssd/scratch) is owned by nobody, which this check refuses
+	// a base whose ancestors are trusted: /dev/shm and a plain /tmp are refused by the product itself, and a CI test user's runtime dir is often one of them
 	let base: string;
 	beforeEach(() => {
-		base = mkdtempSync(join(process.env.XDG_RUNTIME_DIR ?? "/dev/shm", "rs6-trusted-dir-"));
-		chmodSync(base, 0o700);
+		base = makeTrustedRoot("rs6-trusted-dir-");
 	});
 	afterEach(() => rmSync(base, { recursive: true, force: true }));
 	const mode = (path: string) => statSync(path).mode & 0o777;
@@ -235,7 +234,9 @@ describe("trusted host directory", () => {
 		});
 
 		it("the default parent is <state home>/pi-shared-host/scratch, created one level deep under a validated state home, on a filesystem that is not tmpfs", () => {
-			const state = mkdtempSync(join(homedir(), ".local", "state", "rs7-state-")); // the real, disk-backed state home of this user
+			const home = trustedStateHome();
+			if (home === undefined) throw new Error("this host has no trusted state home for the test");
+			const state = mkdtempSync(join(home, "rs7-state-")); // the real, disk-backed state home of this user, created when missing
 			try {
 				chmodSync(state, 0o700);
 				const env = { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, XDG_STATE_HOME: state };
