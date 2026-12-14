@@ -6,9 +6,52 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import type { ScratchReport } from "../../src/modes/shared-host/scratch-report.ts";
 import { CLI, makeRoot, makeSeat, NODE } from "./fixtures/shared-pilot-fixture.ts";
 
 describe("pi shared-host scratch-report", () => {
+	it("resumes a real CLI report across root batches and past the old 20000-entry cutoff", () => {
+		const root = makeRoot();
+		try {
+			const seat = makeSeat(root, "a");
+			const parent = join(root, "scratch");
+			fs.mkdirSync(parent, { mode: 0o700 });
+			const names = Array.from({ length: 66 }, (_, i) => `seat-${i}`);
+			for (const name of names) fs.mkdirSync(join(parent, name));
+			for (let i = 0; i < 20_001; i++) fs.writeFileSync(join(parent, names[0], `file-${i}`), "");
+			const invoke = (cursor?: string) => {
+				const args = [
+					"shared-host",
+					"scratch-report",
+					"--scratch-dir",
+					parent,
+					"--json",
+					...(cursor ? ["--cursor", "-"] : []),
+				];
+				const proc = spawnSync(NODE, [CLI, ...args], {
+					env: seat.env({}),
+					encoding: "utf8",
+					input: cursor,
+					timeout: 30_000,
+				});
+				expect(proc.status, proc.stderr).toBe(0);
+				return JSON.parse(proc.stdout) as ScratchReport;
+			};
+			const seen: ScratchReport["roots"] = [];
+			let page = invoke();
+			expect(page.nextCursor).toBeTruthy();
+			for (let i = 0; i < 6; i++) {
+				seen.push(...page.roots);
+				if (!page.nextCursor) break;
+				page = invoke(page.nextCursor);
+			}
+			expect(page.complete).toBe(true);
+			expect(seen.map((row) => row.name).sort()).toEqual(names.sort());
+			expect(seen.find((row) => row.name === "seat-0")?.entries).toBe(20_001);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
 	it("lists the roots of a scratch parent, reads without changing a byte, and refuses an absent parent", () => {
 		const root = makeRoot();
 		try {

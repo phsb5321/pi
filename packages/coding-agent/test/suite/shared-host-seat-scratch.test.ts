@@ -5,7 +5,16 @@
  *
  * Claim: distinct roots and scoped cleanup. Not a security boundary: mode 0700 does not separate two seats of one OS user.
  */
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
@@ -36,11 +45,7 @@ describe("shared host: per-seat scratch roots", () => {
 		for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 	});
 
-	async function setup(options: {
-		scratch: boolean;
-		paneEnv?: Record<string, string>;
-		caps?: { maxRetainedRoots?: number; maxRegistrationsPerSeat?: number };
-	}) {
+	async function setup(options: { scratch: boolean; paneEnv?: Record<string, string> }) {
 		const root = mkdtempSync(path.join(tmpdir(), "rs4-seat-scratch-"));
 		cleanups.push(() => rmSync(root, { recursive: true, force: true }));
 		const parent = path.join(root, "host-owned", "scratch");
@@ -50,7 +55,6 @@ describe("shared host: per-seat scratch roots", () => {
 			options.scratch
 				? {
 						seatScratchParent: parent,
-						...options.caps,
 						onScratchLeft: (id, root, note) => leftLog.push(`${id} ${root}${note ? ` ${note}` : ""}`),
 					}
 				: {},
@@ -228,18 +232,32 @@ describe("shared host: per-seat scratch roots", () => {
 			open: async () => Promise.reject(new Error("open refused")),
 		});
 
-	it("the host refuses a new seat once the retained-root cap is reached, with a clear message and no new root", async () => {
-		const { host, parent } = await setup({ scratch: true, caps: { maxRetainedRoots: 2 } });
-		await expect(failingSeat(host, "c")).rejects.toThrow(/holds 2 or more retained seat roots \(cap 2\)/);
-		expect(readdirSync(parent).filter((name) => name.startsWith("seat-")).length).toBe(2);
+	it("opens another seat beyond 512 retained roots without replacing retained output", async () => {
+		const { host, parent } = await setup({ scratch: true });
+		for (let n = 0; n < 512; n++) mkdirSync(path.join(parent, `seat-retained-${n}`));
+		const kept = path.join(parent, "seat-retained-0", "out");
+		writeFileSync(kept, "retained");
+		await expect(failingSeat(host, "c")).rejects.toThrow("open refused");
+		expect(readdirSync(parent).filter((name) => name.startsWith("seat-"))).toHaveLength(515);
+		expect(readFileSync(kept, "utf8")).toBe("retained");
+		expect(
+			ledgerLines(parent)
+				.filter((row) => row.root.startsWith(`${parent}/seat-c-`))
+				.map((row) => row.state),
+		).toEqual(["created", "released"]);
 	});
 
-	it("a seat id that keeps registering is refused after its cap: each attempt left a root", async () => {
-		const { host, parent } = await setup({ scratch: true, caps: { maxRegistrationsPerSeat: 2 } });
-		await expect(failingSeat(host, "c")).rejects.toThrow("open refused");
-		await expect(failingSeat(host, "c")).rejects.toThrow("open refused");
-		await expect(failingSeat(host, "c")).rejects.toThrow(/registered 2 times/);
-		expect(readdirSync(parent).filter((name) => name.startsWith("seat-")).length).toBe(4); // a, b and two attempts of c
+	it("reaches the open callback after 16 prior registrations of the same id and retains each root", async () => {
+		const { host, parent } = await setup({ scratch: true });
+		for (let n = 0; n < 17; n++) await expect(failingSeat(host, "c")).rejects.toThrow("open refused");
+		const retained = readdirSync(parent).filter((name) => name.startsWith("seat-c-"));
+		expect(retained).toHaveLength(17);
+		const history = ledgerLines(parent).filter((row) => row.root.startsWith(`${parent}/seat-c-`));
+		for (const root of retained)
+			expect(history.filter((row) => row.root === path.join(parent, root)).map((row) => row.state)).toEqual([
+				"created",
+				"released",
+			]);
 	});
 
 	it("without the option the host keeps the pane's env as before (control)", async () => {

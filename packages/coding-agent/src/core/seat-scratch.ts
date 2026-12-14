@@ -14,7 +14,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { closeSync, lstatSync, mkdirSync, opendirSync, rmdirSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, lstatSync, mkdirSync, rmdirSync, unlinkSync, writeSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { processStartTime } from "./process-identity.ts";
 import { openOwnedRegular } from "./trusted-directory.ts";
@@ -128,19 +128,6 @@ function writeOwnerRecord(scratch: SeatScratch, clientId: string): void {
 	} finally {
 		closeSync(fd);
 	}
-}
-
-/** How many `seat-*` entries the parent holds, counting at most `limit + 1` (a bounded walk of one directory). */
-export function countRetainedRoots(parent: string, limit: number): number {
-	const dir = opendirSync(parent);
-	let count = 0;
-	try {
-		for (let entry = dir.readSync(); entry && count <= limit; entry = dir.readSync())
-			if (entry.name.startsWith("seat-")) count++;
-	} finally {
-		dir.closeSync();
-	}
-	return count;
 }
 
 /**

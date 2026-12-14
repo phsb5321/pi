@@ -12,7 +12,7 @@
  * runs the relay directly, so a pane holds no Node process; this door is the portable path.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { closeSync, existsSync } from "node:fs";
+import { closeSync, existsSync, readFileSync } from "node:fs";
 import { connect } from "node:net";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -179,13 +179,19 @@ function scratchReportCommand(
 	out: (line: string) => void,
 	err: (line: string) => void,
 ): number {
+	if (args.includes("--help") || args.includes("-h")) {
+		out("usage: pi shared-host scratch-report [--scratch-dir DIR] [--json] [--cursor TOKEN|-]");
+		return 0;
+	}
 	const parent = flag(args, "--scratch-dir") ?? defaultScratchParentPath();
 	if (!parent) {
 		err("pi shared-host scratch-report: needs --scratch-dir or a state home ($XDG_STATE_HOME or $HOME)");
 		return 64;
 	}
 	try {
-		const report = scratchReport(parent);
+		const cursor = flag(args, "--cursor");
+		if (args.includes("--cursor") && cursor === undefined) throw new Error("--cursor requires a token");
+		const report = scratchReport(parent, { cursor: cursor === "-" ? readFileSync(0, "utf8").trim() : cursor });
 		out(args.includes("--json") ? JSON.stringify(report) : renderScratchReport(report));
 		return 0;
 	} catch (error) {
