@@ -5,7 +5,7 @@
  * `$XDG_RUNTIME_DIR` and tmp dir are often exactly that. So each candidate is checked with the product's own check and the first
  * trusted one is used; nothing is created under a refused one.
  */
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { assertTrustedDirectory } from "../../src/core/trusted-directory.ts";
@@ -29,10 +29,31 @@ export function trustedStateHome(): string | undefined {
 	if (explicit !== undefined && isTrustedParent(explicit)) return explicit;
 	const home = homedir();
 	if (!isTrustedParent(home)) return undefined;
-	const state = join(home, ".local", "state");
-	if (!isTrustedParent(state)) mkdirSync(state, { recursive: true, mode: 0o700 });
-	assertTrustedDirectory(state, "state home", { privateMode: false });
-	return state;
+	const local = join(home, ".local");
+	const state = join(local, "state");
+	let localAbsent = false;
+	try {
+		lstatSync(local);
+	} catch (error) {
+		localAbsent = (error as NodeJS.ErrnoException).code === "ENOENT";
+	}
+	if (isTrustedParent(local) || localAbsent) {
+		try {
+			if (!isTrustedParent(state)) mkdirSync(state, { recursive: true, mode: 0o700 });
+		} catch {
+			// Fall through to the private state directory below.
+		}
+		if (isTrustedParent(state)) return state;
+	}
+	// A CI test user's $HOME/.local can be group-writable from the image's umask 002. Do not chmod or trust it; use a private
+	// 0700 state directory directly under the trusted home instead.
+	const fallback = join(home, ".pi-shared-host-test-state");
+	try {
+		if (!isTrustedParent(fallback)) mkdirSync(fallback, { recursive: true, mode: 0o700 });
+	} catch {
+		return undefined;
+	}
+	return isTrustedParent(fallback) ? fallback : undefined;
 }
 
 /** A fresh mode-0700 root (mkdtemp, whatever the umask) under `$XDG_RUNTIME_DIR`, the state home, or the tmp dir: the first that is trusted. `prefix` ends in `-`. */
