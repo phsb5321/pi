@@ -104,6 +104,8 @@ export interface SharedAttachOptions {
 }
 
 export interface SharedAttachment {
+	/** Only the current writer can access this registration's in-memory draft identity. */
+	draftKey?(): object | undefined;
 	readonly clientId: string;
 	readonly sessionId: string;
 	readonly cwd: string;
@@ -138,6 +140,7 @@ interface AttachmentState {
 }
 
 interface HostedClient {
+	readonly draftKey: object;
 	inputs: number;
 	reloadState: "ready" | "reloading" | "failed";
 	readonly run: <T>(action: () => T) => T;
@@ -380,6 +383,7 @@ export class SharedSessionHost {
 					: undefined;
 		if (refusal) return run(() => rejectSharedSession(session, new Error(refusal)));
 		const hosted: HostedClient = {
+			draftKey: {},
 			inputs: 0,
 			reloadState: "ready",
 			run,
@@ -506,6 +510,7 @@ export class SharedSessionHost {
 			sessionId: session.sessionId,
 			cwd: context.cwd,
 			env: context.env,
+			draftKey: () => (attached() ? hosted.draftKey : undefined),
 			get missed() {
 				return copy(session.sessionManager.getEntries().slice(start, boundary()));
 			},

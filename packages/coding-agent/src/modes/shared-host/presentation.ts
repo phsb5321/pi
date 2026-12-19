@@ -154,6 +154,9 @@ export interface SharedPresentation {
 	redraw(): void;
 }
 
+// Weak identity is per registration, even for equal file, client and session names.
+const drafts = new WeakMap<object, ReturnType<Editor["snapshotDraft"]>>();
+
 /** Draw `attachment` on `terminal` until `stop()`. Requires an initialized theme (`initTheme`). */
 export function presentSharedSession(attachment: SharedAttachment, terminal: Terminal): SharedPresentation {
 	const ui = new TuiMainScreen(terminal);
@@ -161,6 +164,10 @@ export function presentSharedSession(attachment: SharedAttachment, terminal: Ter
 	const editor = new Editor(ui, getEditorTheme());
 	ui.addChild(new Text(`shared session ${attachment.sessionId}`));
 	ui.addChild(chat);
+	const key = attachment.draftKey?.();
+	const saved = key && drafts.get(key);
+	if (saved) editor.restoreDraft(saved);
+	let stopped = false;
 	ui.addChild(editor);
 	ui.setFocus(editor);
 
@@ -217,6 +224,15 @@ export function presentSharedSession(attachment: SharedAttachment, terminal: Ter
 			if (row) row.setText(`${event.isError ? "x" : "v"} ${event.toolName}`);
 		} else if (event.type === "ui_request") {
 			// A question from the host: the pane answers it in the editor (F8).
+			if (!pendingQuestion && key) {
+				if (editor.getText()) drafts.set(key, editor.snapshotDraft());
+				else drafts.delete(key);
+				editor.restoreDraft({
+					state: { lines: [""], cursorLine: 0, cursorCol: 0 },
+					pastes: new Map(),
+					pasteCounter: 0,
+				});
+			}
 			const text = questionText(event.request);
 			const row = new Text(text);
 			pendingQuestion = { request: event.request, row, text };
@@ -232,6 +248,8 @@ export function presentSharedSession(attachment: SharedAttachment, terminal: Ter
 			const question = pendingQuestion;
 			pendingQuestion = undefined;
 			editor.setText("");
+			const previous = key && drafts.get(key);
+			if (previous) editor.restoreDraft(previous);
 			question.row.setText(`${question.text} -> ${submitted}`);
 			attachment.answer(question.request.id, answerOf(question.request, submitted));
 			ui.requestRender();
@@ -258,8 +276,15 @@ export function presentSharedSession(attachment: SharedAttachment, terminal: Ter
 	});
 
 	ui.start();
+	if (key && !pendingQuestion) drafts.delete(key);
 	return {
 		stop() {
+			if (stopped) return;
+			stopped = true;
+			if (key && attachment.draftKey?.() === key && !pendingQuestion) {
+				if (editor.getText()) drafts.set(key, editor.snapshotDraft());
+				else drafts.delete(key);
+			}
 			removeInputListener();
 			unsubscribe();
 			ui.stop();
