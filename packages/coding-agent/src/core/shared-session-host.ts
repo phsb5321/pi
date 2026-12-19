@@ -20,6 +20,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { createApiProviderScope } from "@earendil-works/pi-ai/compat";
+import type { Editor } from "@earendil-works/pi-tui";
 import type { AgentSession, AgentSessionEvent } from "./agent-session.ts";
 import type { SessionEntry } from "./session-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "./slash-commands.ts";
@@ -103,9 +104,11 @@ export interface SharedAttachOptions {
 	readonly after?: string;
 }
 
+type SharedDraft = ReturnType<Editor["snapshotDraft"]>;
+
 export interface SharedAttachment {
-	/** Only the current writer can access this registration's in-memory draft identity. */
-	draftKey?(): object | undefined;
+	/** A writer-scoped view of the registration's draft, invalidated on detach. */
+	draftKey?(): { snapshot: SharedDraft | undefined } | undefined;
 	readonly clientId: string;
 	readonly sessionId: string;
 	readonly cwd: string;
@@ -140,7 +143,7 @@ interface AttachmentState {
 }
 
 interface HostedClient {
-	readonly draftKey: object;
+	draft?: SharedDraft;
 	inputs: number;
 	reloadState: "ready" | "reloading" | "failed";
 	readonly run: <T>(action: () => T) => T;
@@ -275,10 +278,10 @@ function tailOf(session: SharedHostedSession): string | undefined {
 }
 
 // Only sessions started here owe a quit event. Do not retain them or touch cold stand-ins.
-const started = new WeakSet<SharedHostedSession>();
+const started = new WeakMap<SharedHostedSession, () => void>();
 
-export async function bindSharedExtensions(session: AgentSession): Promise<void> {
-	started.add(session);
+export async function bindSharedExtensions(session: AgentSession, assertOwner: () => void): Promise<void> {
+	started.set(session, assertOwner);
 	try {
 		await session.bindExtensions({});
 	} catch (error) {
@@ -383,7 +386,6 @@ export class SharedSessionHost {
 					: undefined;
 		if (refusal) return run(() => rejectSharedSession(session, new Error(refusal)));
 		const hosted: HostedClient = {
-			draftKey: {},
 			inputs: 0,
 			reloadState: "ready",
 			run,
@@ -454,6 +456,8 @@ export class SharedSessionHost {
 		if (!hosted || !matches) throw new Error("Shared client identity refused");
 		if (hosted.current) throw new Error(`Shared client ${credentials.clientId} is already attached`);
 		const { session, context, run } = hosted;
+		// An assignment may have changed since the opener checked it and issued the grant.
+		started.get(session)?.();
 		// PORT-HARDEN F6: a session that appends only through an attachment's prompt (an evicted stand-in) is
 		// read by nobody at attach unless a cursor is given. After a restart, 50 panes attaching at once
 		// parsed 50 transcripts for a replay that the thin presentation never reads.
@@ -505,12 +509,21 @@ export class SharedSessionHost {
 		};
 		const tail = () => tailOf(session);
 		const host = this;
+		const draft = {
+			get snapshot() {
+				return !host.closed && attached() ? hosted.draft : undefined;
+			},
+			set snapshot(value: SharedDraft | undefined) {
+				if (host.closed || !attached()) throw new Error("Shared client is detached");
+				hosted.draft = value;
+			},
+		};
 		return {
 			clientId: context.clientId,
 			sessionId: session.sessionId,
 			cwd: context.cwd,
 			env: context.env,
-			draftKey: () => (attached() ? hosted.draftKey : undefined),
+			draftKey: () => (!this.closed && attached() ? draft : undefined),
 			get missed() {
 				return copy(session.sessionManager.getEntries().slice(start, boundary()));
 			},
@@ -557,6 +570,7 @@ export class SharedSessionHost {
 				await run(() => session.abort());
 			},
 			answer: (requestId, answer) => {
+				if (this.closed || !attached()) throw new Error("Shared client is detached");
 				const pending = hosted.pendingUI.get(requestId);
 				if (!pending) throw new Error("Unknown or already answered request");
 				hosted.pendingUI.delete(requestId);
@@ -602,6 +616,7 @@ export class SharedSessionHost {
 					await hosted.session.waitForIdle();
 					await disposeSharedSession(hosted.session);
 				});
+				hosted.draft = undefined;
 				this.clients.delete(clientId);
 			} catch (error) {
 				// Unknown release is not success. Still drain the other clients.

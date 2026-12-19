@@ -239,7 +239,7 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 	// Isolate the authority closure from the create frame and its host callbacks.
 	function recheck(binding: PilotSeatBinding, preparation: Parameters<SharedProviderAuthority>[0]) {
 		const { thinking, api } = binding;
-		return (current: PilotSeatBinding) => {
+		return (current: PilotSeatBinding = binding) => {
 			if (
 				current.provider !== preparation.provider ||
 				current.model !== preparation.model ||
@@ -248,7 +248,10 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 			)
 				throw new Error("Seat assignment changed since open");
 			deps.assertSeatAvailable();
-			if (binding.authorize(preparation) !== true || current.authorize(preparation) !== true)
+			if (
+				binding.authorize(preparation) !== true ||
+				(current !== binding && current.authorize(preparation) !== true)
+			)
 				throw new Error("Shared provider invocation refused by current owner");
 		};
 	}
@@ -329,7 +332,7 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 			// inside `create()`, before the pane can attach and prompt, and a session refused earlier
 			// never reaches this line. The host has no in-process UI, so the bindings are empty: the
 			// runner keeps its no-op UI context and "print" mode.
-			await bindSharedExtensions(session);
+			await bindSharedExtensions(session, revalidate);
 			checkOwner = revalidate;
 			return session;
 		},

@@ -1,6 +1,6 @@
-93eea83f793c07c1d830bc52625de246166d7d761b17ef68de1f19bae04f5aa6  packages/coding-agent/src/core/shared-session-host.ts
-7e2ea769376276c532c5d14df3e9577c7b25081d2aa45f5f93ae62c8a52db069  packages/coding-agent/src/modes/shared-host/presentation.ts
-164a00ed59961658c90f699842d6a44ce9ca7adc59a37317806a4ae4b96df653  packages/coding-agent/src/modes/shared-host/pilot-host.ts
+0ac12e55997956fa2049f40bcfd7596f5c0bd2634e76a80ae6c2cc3fcde9a8f6  packages/coding-agent/src/core/shared-session-host.ts
+71d2600ef3638b901f82c83af88b0ca0f806e056c8949da22e769a12e3024fe5  packages/coding-agent/src/modes/shared-host/presentation.ts
+ec2ce0fa6318768ee572ba8e8cda916eada3bc331d6085694d57c11a9308e584  packages/coding-agent/src/modes/shared-host/pilot-host.ts
 8b22532a261eec4144faf2ef0f5b8c9ea2fc7913291059130d9c4081f941365f  packages/coding-agent/src/modes/shared-host/pilot-opener.ts
 1eeb2f1873082fce397e09aad697918f104bf0bbd62bb24fcfa9e92a36f1d112  packages/coding-agent/test/suite/shared-pilot-provider-fence.test.ts
 e10f77ebb8578aec8f121b1b3ee1d41849cd0f636a42ea3071291dc7cadb2b6c  packages/coding-agent/test/suite/shared-pilot-grant-lifecycle.test.ts

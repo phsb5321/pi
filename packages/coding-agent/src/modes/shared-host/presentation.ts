@@ -154,9 +154,6 @@ export interface SharedPresentation {
 	redraw(): void;
 }
 
-// Weak identity is per registration, even for equal file, client and session names.
-const drafts = new WeakMap<object, ReturnType<Editor["snapshotDraft"]>>();
-
 /** Draw `attachment` on `terminal` until `stop()`. Requires an initialized theme (`initTheme`). */
 export function presentSharedSession(attachment: SharedAttachment, terminal: Terminal): SharedPresentation {
 	const ui = new TuiMainScreen(terminal);
@@ -164,18 +161,16 @@ export function presentSharedSession(attachment: SharedAttachment, terminal: Ter
 	const editor = new Editor(ui, getEditorTheme());
 	ui.addChild(new Text(`shared session ${attachment.sessionId}`));
 	ui.addChild(chat);
-	const key = attachment.draftKey?.();
-	const saved = key && drafts.get(key);
-	if (saved) editor.restoreDraft(saved);
+	const draft = attachment.draftKey?.();
+	if (draft?.snapshot) editor.restoreDraft(draft.snapshot);
 	let stopped = false;
+	const current = () => !stopped && (!attachment.draftKey || (draft && attachment.draftKey() === draft));
 	ui.addChild(editor);
 	ui.setFocus(editor);
 
 	let streaming: AssistantMessageComponent | undefined;
 	/** The tool rows of the running turn, by tool call id. */
 	const toolRows = new Map<string, Text>();
-	/** The question the host asked, waiting for the pane's answer. */
-	let pendingQuestion: { request: SharedUiRequest; row: Text; text: string } | undefined;
 	const add = (component: Component) => {
 		chat.addChild(component);
 		// A pane shows its recent turns; the transcript stays in the session, not in the screen.
@@ -184,6 +179,32 @@ export function presentSharedSession(attachment: SharedAttachment, terminal: Ter
 			// A tool that never finishes must not keep an off-screen row alive.
 			for (const [id, row] of toolRows) if (row === removed) toolRows.delete(id);
 		}
+	};
+	// Keep replies out of the prompt, including its undo, paste, history and kill-ring state.
+	const questions: SharedUiRequest[] = [];
+	const showNext = () => {
+		const request = questions[0];
+		if (!request) {
+			ui.addChild(editor);
+			ui.setFocus(editor);
+			return;
+		}
+		const text = questionText(request);
+		const row = new Text(text);
+		add(row);
+		const reply = new Editor(ui, getEditorTheme());
+		ui.addChild(reply);
+		ui.setFocus(reply);
+		reply.onSubmit = (value) => {
+			if (!current() || questions[0] !== request) return;
+			const submitted = value.trim();
+			attachment.answer(request.id, answerOf(request, submitted));
+			row.setText(`${text} -> ${submitted}`);
+			questions.shift();
+			ui.removeChild(reply);
+			showNext();
+			ui.requestRender();
+		};
 	};
 	const addMessage = (message: AgentMessage) => {
 		if (message.role === "user") {
@@ -223,38 +244,18 @@ export function presentSharedSession(attachment: SharedAttachment, terminal: Ter
 			toolRows.delete(event.toolCallId);
 			if (row) row.setText(`${event.isError ? "x" : "v"} ${event.toolName}`);
 		} else if (event.type === "ui_request") {
-			// A question from the host: the pane answers it in the editor (F8).
-			if (!pendingQuestion && key) {
-				if (editor.getText()) drafts.set(key, editor.snapshotDraft());
-				else drafts.delete(key);
-				editor.restoreDraft({
-					state: { lines: [""], cursorLine: 0, cursorCol: 0 },
-					pastes: new Map(),
-					pasteCounter: 0,
-				});
+			questions.push(event.request);
+			if (questions.length === 1) {
+				ui.removeChild(editor);
+				showNext();
 			}
-			const text = questionText(event.request);
-			const row = new Text(text);
-			pendingQuestion = { request: event.request, row, text };
-			add(row);
 		}
 		ui.requestRender();
 	});
 
 	editor.onSubmit = (text) => {
+		if (!current() || questions.length) return;
 		const submitted = text.trim();
-		if (pendingQuestion) {
-			// The editor answers the host's question until it is answered (F8).
-			const question = pendingQuestion;
-			pendingQuestion = undefined;
-			editor.setText("");
-			const previous = key && drafts.get(key);
-			if (previous) editor.restoreDraft(previous);
-			question.row.setText(`${question.text} -> ${submitted}`);
-			attachment.answer(question.request.id, answerOf(question.request, submitted));
-			ui.requestRender();
-			return;
-		}
 		if (!submitted) return;
 		editor.setText("");
 		// A command line reaches the host; everything else is a prompt (F8).
@@ -276,15 +277,13 @@ export function presentSharedSession(attachment: SharedAttachment, terminal: Ter
 	});
 
 	ui.start();
-	if (key && !pendingQuestion) drafts.delete(key);
+	if (draft && current()) draft.snapshot = undefined;
 	return {
 		stop() {
 			if (stopped) return;
+			if (draft && current()) draft.snapshot = editor.getText() ? editor.snapshotDraft() : undefined;
 			stopped = true;
-			if (key && attachment.draftKey?.() === key && !pendingQuestion) {
-				if (editor.getText()) drafts.set(key, editor.snapshotDraft());
-				else drafts.delete(key);
-			}
+			questions.length = 0;
 			removeInputListener();
 			unsubscribe();
 			ui.stop();
