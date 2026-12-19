@@ -9,6 +9,8 @@ export default defineConfig({
 		environment: "node",
 		// CI only: timing-sensitive tests miss their deadline now and then on a shared runner; a real defect fails every attempt.
 		retry: process.env.CI ? 2 : 0,
+		// CI only: the shared runner is sometimes slower than the 5000 ms default allows (run 644: four tests needed about 5.7 s on every attempt).
+		testTimeout: process.env.CI ? 30000 : 5000,
 		// Run in workerd by their own config: `npm run test:workers`.
 		exclude: [...configDefaults.exclude, "test-workers/**"],
 		setupFiles: ["./test/setup-document-retention.ts"],
