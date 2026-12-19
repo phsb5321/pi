@@ -45,7 +45,8 @@
         system:
         let
           pkgs = import (nixpkgsFor system) { inherit system; };
-          pi = packageFor system;
+          canary = system == "x86_64-linux";
+          pi = if canary then (packageFor system).override { sharedHostCanary = true; } else packageFor system;
         in
         pkgs.runCommand "pi-fleet-source-${pi.version}" { } ''
           set -euo pipefail
@@ -76,6 +77,9 @@
           mkdir -p "$out/node_modules/@earendil-works/pi-coding-agent"
           cp -a "$ca/dist" "$out/node_modules/@earendil-works/pi-coding-agent/dist"
           cp -a "$ca/package.json" "$out/node_modules/@earendil-works/pi-coding-agent/package.json"
+          ${pkgs.lib.optionalString canary ''
+            ${pkgs.python3}/bin/python3 -IB ${./nix/check-shared-dist.py} "$out" ${./nix/ram07-joined.sha256}
+          ''}
         '';
     in
     {

@@ -161,18 +161,58 @@ export function presentSharedSession(attachment: SharedAttachment, terminal: Ter
 	const editor = new Editor(ui, getEditorTheme());
 	ui.addChild(new Text(`shared session ${attachment.sessionId}`));
 	ui.addChild(chat);
+	const draft = attachment.draftKey?.();
+	const replies = attachment.replyDrafts?.();
+	if (draft?.snapshot) editor.restoreDraft(draft.snapshot);
+	let stopped = false;
+	const current = () => !stopped && (!attachment.draftKey || (draft && attachment.draftKey() === draft));
 	ui.addChild(editor);
 	ui.setFocus(editor);
 
 	let streaming: AssistantMessageComponent | undefined;
 	/** The tool rows of the running turn, by tool call id. */
 	const toolRows = new Map<string, Text>();
-	/** The question the host asked, waiting for the pane's answer. */
-	let pendingQuestion: { request: SharedUiRequest; row: Text; text: string } | undefined;
 	const add = (component: Component) => {
 		chat.addChild(component);
 		// A pane shows its recent turns; the transcript stays in the session, not in the screen.
-		while (chat.children.length > CHAT_LIMIT) chat.children.shift();
+		while (chat.children.length > CHAT_LIMIT) {
+			const removed = chat.children.shift();
+			// A tool that never finishes must not keep an off-screen row alive.
+			for (const [id, row] of toolRows) if (row === removed) toolRows.delete(id);
+		}
+	};
+	// Keep replies out of the prompt, including its undo, paste, history and kill-ring state.
+	const questions: SharedUiRequest[] = [];
+	/** The question whose reply editor is on screen. */
+	let openReply: { request: SharedUiRequest; editor: Editor } | undefined;
+	const showNext = () => {
+		const request = questions[0];
+		if (!request) {
+			ui.addChild(editor);
+			ui.setFocus(editor);
+			return;
+		}
+		const text = questionText(request);
+		const row = new Text(text);
+		add(row);
+		const reply = new Editor(ui, getEditorTheme());
+		// The reply a previous pane typed and did not send comes back with the question.
+		const saved = current() ? replies?.get(request.id) : undefined;
+		if (saved) reply.restoreDraft(saved);
+		openReply = { request, editor: reply };
+		ui.addChild(reply);
+		ui.setFocus(reply);
+		reply.onSubmit = (value) => {
+			if (!current() || questions[0] !== request) return;
+			const submitted = value.trim();
+			attachment.answer(request.id, answerOf(request, submitted));
+			row.setText(`${text} -> ${submitted}`);
+			questions.shift();
+			openReply = undefined;
+			ui.removeChild(reply);
+			showNext();
+			ui.requestRender();
+		};
 	};
 	const addMessage = (message: AgentMessage) => {
 		if (message.role === "user") {
@@ -186,8 +226,8 @@ export function presentSharedSession(attachment: SharedAttachment, terminal: Ter
 		}
 	};
 	// A session evicted by an LRU pool has no messages until it is used; it starts with an empty chat.
-	const initial = attachment.messages();
-	if (Array.isArray(initial)) for (const message of initial.slice(-CHAT_LIMIT)) addMessage(message);
+	const initial = attachment.messages(CHAT_LIMIT);
+	if (Array.isArray(initial)) for (const message of initial) addMessage(message);
 
 	const unsubscribe = attachment.subscribe((event) => {
 		if (event.type === "message_start" && event.message.role === "assistant") {
@@ -209,29 +249,21 @@ export function presentSharedSession(attachment: SharedAttachment, terminal: Ter
 			add(row);
 		} else if (event.type === "tool_execution_end") {
 			const row = toolRows.get(event.toolCallId);
+			toolRows.delete(event.toolCallId);
 			if (row) row.setText(`${event.isError ? "x" : "v"} ${event.toolName}`);
 		} else if (event.type === "ui_request") {
-			// A question from the host: the pane answers it in the editor (F8).
-			const text = questionText(event.request);
-			const row = new Text(text);
-			pendingQuestion = { request: event.request, row, text };
-			add(row);
+			questions.push(event.request);
+			if (questions.length === 1) {
+				ui.removeChild(editor);
+				showNext();
+			}
 		}
 		ui.requestRender();
 	});
 
 	editor.onSubmit = (text) => {
+		if (!current() || questions.length) return;
 		const submitted = text.trim();
-		if (pendingQuestion) {
-			// The editor answers the host's question until it is answered (F8).
-			const question = pendingQuestion;
-			pendingQuestion = undefined;
-			editor.setText("");
-			question.row.setText(`${question.text} -> ${submitted}`);
-			attachment.answer(question.request.id, answerOf(question.request, submitted));
-			ui.requestRender();
-			return;
-		}
 		if (!submitted) return;
 		editor.setText("");
 		// A command line reaches the host; everything else is a prompt (F8).
@@ -253,8 +285,19 @@ export function presentSharedSession(attachment: SharedAttachment, terminal: Ter
 	});
 
 	ui.start();
+	if (draft && current()) draft.snapshot = undefined;
 	return {
 		stop() {
+			if (stopped) return;
+			if (draft && current()) draft.snapshot = editor.getText() ? editor.snapshotDraft() : undefined;
+			// The typed reply stays with the host, so the next pane can send it.
+			if (openReply && replies && current()) {
+				const reply = openReply.editor;
+				replies.set(openReply.request.id, reply.getText() ? reply.snapshotDraft() : undefined);
+			}
+			stopped = true;
+			questions.length = 0;
+			openReply = undefined;
 			removeInputListener();
 			unsubscribe();
 			ui.stop();

@@ -37,6 +37,7 @@ import {
 	type PilotSeatIdentity,
 	planPilotSession,
 } from "../../src/modes/shared-host/pilot-host.ts";
+import { PilotOpener } from "../../src/modes/shared-host/pilot-opener.ts";
 
 vi.setConfig({ testTimeout: 120_000, hookTimeout: 60_000 });
 
@@ -170,6 +171,89 @@ describe("shared pilot provider fence: a seat reaches a provider only under its 
 		roots.push(created.root);
 		return created;
 	}
+
+	// Only the registration callback runs. There is no host process, socket, relay or live assignment.
+	async function detached() {
+		let originalActive = true;
+		const initial: PilotSeatBinding = {
+			provider: "faux",
+			model: "echo",
+			thinking: "high",
+			authorize: () => originalActive,
+		};
+		let current: PilotSeatBinding | undefined = initial;
+		const resolve = vi.fn(() => current);
+		const s = tracked("a", resolve);
+		const request = { sessionFile: s.sessionFile, cwd: s.context.cwd, env: s.context.env, model: "faux/echo:high" };
+		const opener = new PilotOpener(
+			{ sessionsDir: s.root, plan: (input) => planPilotSession(input, s.deps) },
+			{
+				isAttached: () => false,
+				async register(registration) {
+					const session = await registration.open({ ...s.context, clientId: registration.clientId });
+					await session.dispose();
+					return session.sessionId;
+				},
+			},
+		);
+		const { clientId } = await opener.open(request);
+		opener.release(clientId);
+		return {
+			initial,
+			resolve,
+			s,
+			clientId,
+			reopen: (model?: string) =>
+				opener.open({ ...request, clientId: "caller", model }).then((seat) => seat.clientId),
+			release: () => opener.release(clientId),
+			assign: (next?: PilotSeatBinding) => {
+				current = next;
+			},
+			revoke: () => {
+				originalActive = false;
+			},
+		};
+	}
+
+	it("checks the caller's selection on reattach and leaves one claim for a valid retry", async () => {
+		const a = await detached();
+		for (const model of ["faux2/echo:high", "faux/other:high", "faux/echo:off", "faux/echo"])
+			await expect(a.reopen(model)).rejects.toThrow("Seat assignment mismatch");
+		await expect(a.reopen("bad selector")).rejects.toThrow("is not provider/model");
+		const first = a.reopen("faux/echo:high");
+		await expect(a.reopen()).rejects.toThrow("already has a writer");
+		await expect(first).resolves.toBe(a.clientId);
+		await expect(a.reopen()).rejects.toThrow("already has a writer");
+		a.release();
+		await expect(a.reopen()).resolves.toBe(a.clientId);
+		expect(a.resolve).toHaveBeenLastCalledWith({ sessionFile: a.s.sessionFile, clientId: a.clientId });
+		expect(a.s.runtimes).toHaveLength(1);
+		expect(calls).toEqual([]);
+	});
+
+	it("requires the current assignment and the original seat's authority even without a selector", async () => {
+		const a = await detached();
+		a.assign();
+		await expect(a.reopen()).rejects.toThrow("no owner binding");
+		for (const change of [
+			{ provider: "faux2" },
+			{ model: "other" },
+			{ api: "other" },
+			{ thinking: "off" as const },
+		]) {
+			a.assign({ ...a.initial, ...change });
+			await expect(a.reopen()).rejects.toThrow("Seat assignment changed");
+		}
+		a.assign({ ...a.initial, authorize: () => false });
+		await expect(a.reopen()).rejects.toThrow("refused by current owner");
+		a.assign({ ...a.initial, authorize: admit });
+		await expect(a.reopen()).resolves.toBe(a.clientId);
+		a.release();
+		a.revoke();
+		await expect(a.reopen("faux/echo:high")).rejects.toThrow("refused by current owner");
+		expect(a.s.runtimes).toHaveLength(1);
+		expect(calls).toEqual([]);
+	});
 
 	it("accepts both proper controls: each seat reaches its own assigned provider exactly once", async () => {
 		const a = tracked("a", assignmentFor);
