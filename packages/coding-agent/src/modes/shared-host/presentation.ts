@@ -172,7 +172,11 @@ export function presentSharedSession(attachment: SharedAttachment, terminal: Ter
 	const add = (component: Component) => {
 		chat.addChild(component);
 		// A pane shows its recent turns; the transcript stays in the session, not in the screen.
-		while (chat.children.length > CHAT_LIMIT) chat.children.shift();
+		while (chat.children.length > CHAT_LIMIT) {
+			const removed = chat.children.shift();
+			// A tool that never finishes must not keep an off-screen row alive.
+			for (const [id, row] of toolRows) if (row === removed) toolRows.delete(id);
+		}
 	};
 	const addMessage = (message: AgentMessage) => {
 		if (message.role === "user") {
@@ -186,8 +190,8 @@ export function presentSharedSession(attachment: SharedAttachment, terminal: Ter
 		}
 	};
 	// A session evicted by an LRU pool has no messages until it is used; it starts with an empty chat.
-	const initial = attachment.messages();
-	if (Array.isArray(initial)) for (const message of initial.slice(-CHAT_LIMIT)) addMessage(message);
+	const initial = attachment.messages(CHAT_LIMIT);
+	if (Array.isArray(initial)) for (const message of initial) addMessage(message);
 
 	const unsubscribe = attachment.subscribe((event) => {
 		if (event.type === "message_start" && event.message.role === "assistant") {
@@ -209,6 +213,7 @@ export function presentSharedSession(attachment: SharedAttachment, terminal: Ter
 			add(row);
 		} else if (event.type === "tool_execution_end") {
 			const row = toolRows.get(event.toolCallId);
+			toolRows.delete(event.toolCallId);
 			if (row) row.setText(`${event.isError ? "x" : "v"} ${event.toolName}`);
 		} else if (event.type === "ui_request") {
 			// A question from the host: the pane answers it in the editor (F8).

@@ -9,6 +9,7 @@
   nodejs_22,
   ripgrep,
   source,
+  sharedHostCanary ? false,
   stdenv,
   wl-clipboard,
   xclip,
@@ -33,6 +34,11 @@ let
     pname = "pi-workspace-packages";
     inherit (packageJson) version;
     src = source;
+
+    # Only the isolated canary export carries the two reviewed source deltas.
+    preBuild = lib.optionalString sharedHostCanary ''
+      sha256sum -c ${./ram07-joined.sha256}
+    '';
 
     npmDeps = importNpmLock { npmRoot = source; };
     npmRebuildFlags = [ "--ignore-scripts" ];

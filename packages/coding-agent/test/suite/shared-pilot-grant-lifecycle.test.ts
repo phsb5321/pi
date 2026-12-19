@@ -94,6 +94,7 @@ async function rig(mode: Mode | "abandoned-await"): Promise<Rig> {
 			sessionsDir: dir,
 			plan: async () => ({
 				cwd: dir,
+				assertReattach: () => {},
 				create: async () => Promise.reject(new Error("the session factory must not run")),
 			}),
 		},

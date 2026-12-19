@@ -34,6 +34,8 @@ export interface PilotOpenRequest {
 export interface PilotSessionPlan {
 	readonly cwd: string;
 	create(context: SharedClientContext): Promise<AgentSession>;
+	/** Recheck the original seat's authority before returning credentials for a detached session. */
+	assertReattach(model?: string): void | Promise<void>;
 }
 
 export interface PilotSeat {
@@ -62,19 +64,20 @@ function inside(root: string, path: string): boolean {
 	return path === root || path.startsWith(root + sep);
 }
 
+type RegistrationHost = Pick<SharedSessionHost, "register" | "isAttached">;
+
 export class PilotOpener {
 	/** Real path of the directory this host serves. */
 	readonly sessionsDir: string;
 	private readonly options: PilotOpenerOptions;
-	private readonly host: SharedSessionHost;
-	private readonly secrets = new Map<string, string>();
-	private readonly seats = new Map<string, PilotSeat>();
+	private readonly host: RegistrationHost;
+	private readonly seats = new Map<string, { seat: PilotSeat; secret: string; plan: PilotSessionPlan }>();
 	private readonly opening = new Map<string, Promise<PilotSeat>>();
 	/** Seats whose grant is out with a pane that has not attached yet. */
 	private readonly claims = new Set<string>();
 	private closed = false;
 
-	constructor(options: PilotOpenerOptions, host: SharedSessionHost) {
+	constructor(options: PilotOpenerOptions, host: RegistrationHost) {
 		this.options = options;
 		this.host = host;
 		this.sessionsDir = realpathSync(options.sessionsDir);
@@ -83,7 +86,7 @@ export class PilotOpener {
 	/** Each hosted file with its attachment state. */
 	list(): Array<PilotSeat & { readonly attached: boolean }> {
 		return structuredClone(
-			[...this.seats.values()].map((seat) => ({ ...seat, attached: this.host.isAttached(seat.clientId) })),
+			[...this.seats.values()].map(({ seat }) => ({ ...seat, attached: this.host.isAttached(seat.clientId) })),
 		);
 	}
 
@@ -127,12 +130,19 @@ export class PilotOpener {
 		if (inFlight) await inFlight.catch(() => undefined);
 		const hosted = this.seats.get(file);
 		if (hosted) {
-			if (this.host.isAttached(hosted.clientId) || this.claims.has(hosted.clientId))
+			const { clientId } = hosted.seat;
+			if (this.host.isAttached(clientId) || this.claims.has(clientId))
 				throw this.refusal(file, "session file already has a writer (a pane is attached or holds its grant)");
-			const secret = this.secrets.get(file);
-			if (!secret) throw new Error(`Seat ${hosted.clientId} has no secret`);
-			this.claims.add(hosted.clientId);
-			return { clientId: hosted.clientId, secret };
+			// Reserve before the asynchronous owner lookup. A refusal must not strand the claim.
+			this.claims.add(clientId);
+			try {
+				await hosted.plan.assertReattach(request.model);
+				if (this.closed) throw new Error("Shared host is closed");
+				return { clientId, secret: hosted.secret };
+			} catch (error) {
+				this.release(clientId);
+				throw error;
+			}
 		}
 		const opening = this.openNow(request, file);
 		this.opening.set(file, opening);
@@ -141,10 +151,9 @@ export class PilotOpener {
 		} finally {
 			this.opening.delete(file);
 		}
-		const seat = this.seats.get(file);
-		const secret = seat && this.secrets.get(file);
-		if (!seat || !secret) throw new Error(`Seat for ${file} was not registered`);
-		return { clientId: seat.clientId, secret };
+		const registered = this.seats.get(file);
+		if (!registered) throw new Error(`Seat for ${file} was not registered`);
+		return { clientId: registered.seat.clientId, secret: registered.secret };
 	}
 
 	close(): void {
@@ -169,8 +178,7 @@ export class PilotOpener {
 			open: (context) => plan.create(context),
 		});
 		const seat: PilotSeat = { clientId, sessionId, sessionFile: file, cwd: plan.cwd };
-		this.secrets.set(file, secret);
-		this.seats.set(file, seat);
+		this.seats.set(file, { seat, secret, plan });
 		this.claims.add(clientId);
 		return seat;
 	}

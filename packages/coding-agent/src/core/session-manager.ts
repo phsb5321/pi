@@ -388,11 +388,11 @@ export function getLatestCompactionEntry(entries: SessionEntry[]): CompactionEnt
 	return null;
 }
 
-function buildEntryIndex(entries: SessionEntry[], byId?: Map<string, SessionEntry>): Map<string, SessionEntry> {
+function buildEntryIndex(entries: FileEntry[], byId?: Map<string, SessionEntry>): Map<string, SessionEntry> {
 	if (byId) return byId;
 	const index = new Map<string, SessionEntry>();
 	for (const entry of entries) {
-		index.set(entry.id, entry);
+		if (entry.type !== "session") index.set(entry.id, entry);
 	}
 	return index;
 }
@@ -1035,7 +1035,8 @@ export class SessionManager {
 	private writerCustody?: SessionWriterCustody;
 	private flushed: boolean = false;
 	private fileEntries: FileEntry[] = [];
-	private byId: Map<string, SessionEntry> = new Map();
+	/** An idle hosted session needs only the index size for its next replay boundary. */
+	private entryIndex: Map<string, SessionEntry> | number = new Map();
 	private labelsById: Map<string, string> = new Map();
 	private labelTimestampsById: Map<string, string> = new Map();
 	private leafId: string | null = null;
@@ -1114,7 +1115,7 @@ export class SessionManager {
 			parentSession: options?.parentSession,
 		};
 		this.fileEntries = [header];
-		this.byId.clear();
+		this.entryIndex = new Map();
 		this.labelsById.clear();
 		this.labelTimestampsById.clear();
 		this.leafId = null;
@@ -1145,8 +1146,19 @@ export class SessionManager {
 		this._buildIndex();
 	}
 
+	private get byId(): Map<string, SessionEntry> {
+		// Rebuild only the lookup table. The selected leaf need not be the last entry.
+		if (typeof this.entryIndex === "number") this.entryIndex = buildEntryIndex(this.fileEntries);
+		return this.entryIndex;
+	}
+
+	/** @internal Drop derived state only; a detached read or append can rebuild it synchronously. */
+	releaseEntryIndex(): void {
+		this.entryIndex = this.getEntryCount();
+	}
+
 	private _buildIndex(): void {
-		this.byId.clear();
+		this.entryIndex = new Map();
 		this.labelsById.clear();
 		this.labelTimestampsById.clear();
 		this.leafId = null;
@@ -1578,7 +1590,7 @@ export class SessionManager {
 
 	/** Number of session entries (excludes header), without copying them like `getEntries()`. */
 	getEntryCount(): number {
-		return this.byId.size;
+		return typeof this.entryIndex === "number" ? this.entryIndex : this.entryIndex.size;
 	}
 
 	/**

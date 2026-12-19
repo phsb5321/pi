@@ -49,7 +49,7 @@ import { DefaultResourceLoader } from "../../core/resource-loader.ts";
 import { createAgentSession } from "../../core/sdk.ts";
 import { SessionManager } from "../../core/session-manager.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
-import { SharedSessionHost } from "../../core/shared-session-host.ts";
+import { bindSharedExtensions, SharedSessionHost } from "../../core/shared-session-host.ts";
 import { createBashToolDefinition } from "../../core/tools/bash.ts";
 import { builtInExtensions } from "../../extensions/index.ts";
 import { initTheme } from "../interactive/theme/theme.ts";
@@ -209,31 +209,64 @@ function parseModel(model: string | undefined): { provider: string; id: string; 
 /** Opens the file like the standalone `--session <file>`: the header keeps its id and cwd. */
 export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDependencies): PilotSessionPlan {
 	const exists = existsSync(request.sessionFile);
-	const sessionManager = SessionManager.open(request.sessionFile, undefined, exists ? undefined : request.cwd);
+	let sessionManager: SessionManager | undefined = SessionManager.open(
+		request.sessionFile,
+		undefined,
+		exists ? undefined : request.cwd,
+	);
 	const cwd = sessionManager.getCwd();
+	// The resident plan needs the selector, not the original request and its second environment.
+	const requestedModel = request.model;
+	const identity = { sessionFile: request.sessionFile, clientId: request.clientId ?? "" };
+	async function resolveBinding(selector?: string): Promise<PilotSeatBinding> {
+		const binding = await deps.resolveSeatBinding(identity);
+		if (!binding) throw new Error("Shared pilot host has no owner binding for this seat");
+		if (typeof binding.authorize !== "function")
+			throw new Error("Shared pilot host seat binding carries no authority");
+		// A caller that names anything else is refused here, before a runtime, an SDK or a provider.
+		const asked = parseModel(selector);
+		if (
+			asked &&
+			(asked.provider !== binding.provider ||
+				asked.id !== binding.model ||
+				(asked.thinking ?? undefined) !== (binding.thinking ?? undefined))
+		)
+			throw new Error(
+				`Seat assignment mismatch: this seat is assigned ${binding.provider}/${binding.model}${binding.thinking ? `:${binding.thinking}` : ""}`,
+			);
+		return binding;
+	}
+	// Isolate the authority closure from the create frame and its host callbacks.
+	function recheck(binding: PilotSeatBinding, preparation: Parameters<SharedProviderAuthority>[0]) {
+		const { thinking, api } = binding;
+		return (current: PilotSeatBinding) => {
+			if (
+				current.provider !== preparation.provider ||
+				current.model !== preparation.model ||
+				current.api !== api ||
+				current.thinking !== thinking
+			)
+				throw new Error("Seat assignment changed since open");
+			deps.assertSeatAvailable();
+			if (binding.authorize(preparation) !== true || current.authorize(preparation) !== true)
+				throw new Error("Shared provider invocation refused by current owner");
+		};
+	}
+	let checkOwner: ((current: PilotSeatBinding) => void) | undefined;
 	return {
 		cwd,
+		async assertReattach(selector) {
+			if (!checkOwner) throw new Error("Seat has no resident assignment");
+			checkOwner(await resolveBinding(selector));
+		},
 		async create(context) {
+			// Transfer the single manager to the hosted session. A retained plan must not
+			// own its history after disposal. Reopens use a new plan for the existing file.
+			if (!sessionManager) throw new Error("Pilot plan already consumed");
+			const manager = sessionManager;
+			sessionManager = undefined;
 			const settingsManager = SettingsManager.create(cwd, deps.agentDir);
-			// The trusted owner decides what this seat may use; the caller never does.
-			const binding = await deps.resolveSeatBinding({
-				sessionFile: request.sessionFile,
-				clientId: request.clientId ?? "",
-			});
-			if (!binding) throw new Error("Shared pilot host has no owner binding for this seat");
-			if (typeof binding.authorize !== "function")
-				throw new Error("Shared pilot host seat binding carries no authority");
-			// A caller that names anything else is refused here, before a runtime, an SDK or a provider.
-			const asked = parseModel(request.model);
-			if (
-				asked &&
-				(asked.provider !== binding.provider ||
-					asked.id !== binding.model ||
-					(asked.thinking ?? undefined) !== (binding.thinking ?? undefined))
-			)
-				throw new Error(
-					`Seat assignment mismatch: this seat is assigned ${binding.provider}/${binding.model}${binding.thinking ? `:${binding.thinking}` : ""}`,
-				);
+			const binding = await resolveBinding(requestedModel);
 			// One fresh runtime per seat: a shared runtime would let one seat's binding stand for another.
 			const modelRuntime = await deps.createModelRuntime();
 			const model = modelRuntime.getModel(binding.provider, binding.model);
@@ -251,21 +284,17 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 			// The existing fence: exact identity, and this seat's authority is rechecked at preparation and
 			// immediately before the invocation.
 			modelRuntime.bindSharedInvocationFence({ provider: model.provider, id: model.id, api: model.api }, authorize);
-			// Fail closed before the SDK boundary: one current-owner check at preparation. A stale or
-			// substituted authorization must not reach createAgentSession, let alone a provider.
-			if (
-				authorize(
-					Object.freeze({
-						provider: model.provider,
-						model: model.id,
-						api: model.api,
-						baseUrl: model.baseUrl,
-						operation: "stream" as const,
-						stage: "prepare" as const,
-					}),
-				) !== true
-			)
-				throw new Error("Shared provider invocation refused by current owner");
+			const preparation = Object.freeze({
+				provider: model.provider,
+				model: model.id,
+				api: model.api,
+				baseUrl: model.baseUrl,
+				operation: "stream" as const,
+				stage: "prepare" as const,
+			});
+			if (authorize(preparation) !== true) throw new Error("Shared provider invocation refused by current owner");
+			// A replacement assignment, even with the same selector, cannot take over the resident runtime.
+			const revalidate = recheck(binding, preparation);
 			context.keepHostProviders?.();
 			const loader = new DefaultResourceLoader({
 				cwd,
@@ -285,7 +314,7 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 				agentDir: deps.agentDir,
 				resourceLoader: loader,
 				settingsManager,
-				sessionManager,
+				sessionManager: manager,
 				modelRuntime,
 				model,
 				// The assigned thinking, never the caller's.
@@ -300,7 +329,8 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 			// inside `create()`, before the pane can attach and prompt, and a session refused earlier
 			// never reaches this line. The host has no in-process UI, so the bindings are empty: the
 			// runner keeps its no-op UI context and "print" mode.
-			await session.bindExtensions({});
+			await bindSharedExtensions(session);
+			checkOwner = revalidate;
 			return session;
 		},
 	};
