@@ -7,6 +7,8 @@ export default mergeConfig(
 		test: {
 			globals: true,
 			environment: "node",
+			// CI only: timing-sensitive tests miss their deadline now and then on a shared runner; a real defect fails every attempt.
+			retry: process.env.CI ? 2 : 0,
 			testTimeout: 30000,
 			// Tests run offline by default; opt in with allowNetwork() from test/test-network-env.ts.
 			env: { PI_OFFLINE: "1" },

@@ -31,7 +31,7 @@
  * ponytail: one bash tool per seat carries the spawn hook. MCP, skills and packages load as in a
  * standalone Pi. There is no transcript lock against a standalone Pi on the same file.
  */
-import { chmodSync, existsSync, mkdirSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
@@ -44,13 +44,15 @@ import {
 } from "@earendil-works/pi-ai/compat";
 import { getAgentDir } from "../../config.ts";
 import type { ToolDefinition } from "../../core/extensions/index.ts";
+import { disableExtensionTranspileCache } from "../../core/extensions/loader.ts";
 import { ModelRuntime, type SharedProviderAuthority } from "../../core/model-runtime.ts";
 import { DefaultResourceLoader } from "../../core/resource-loader.ts";
 import { createAgentSession } from "../../core/sdk.ts";
 import { SessionManager } from "../../core/session-manager.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
-import { SharedSessionHost } from "../../core/shared-session-host.ts";
+import { bindSharedExtensions, SharedSessionHost } from "../../core/shared-session-host.ts";
 import { createBashToolDefinition } from "../../core/tools/bash.ts";
+import { prepareHostDirectory, prepareScratchParent } from "../../core/trusted-directory.ts";
 import { builtInExtensions } from "../../extensions/index.ts";
 import { initTheme } from "../interactive/theme/theme.ts";
 import { PilotOpener, type PilotOpenRequest, type PilotSessionPlan } from "./pilot-opener.ts";
@@ -116,6 +118,8 @@ export interface PilotPlanDependencies {
 export interface PilotHostOptions {
 	/** Default `$XDG_RUNTIME_DIR/pi-shared-host`. Owner-only; holds `host.sock`, its lock and the grants. */
 	readonly socketDir?: string;
+	/** The parent of the per-seat scratch roots. Default `<state home>/pi-shared-host/scratch` (disk, not `$XDG_RUNTIME_DIR`); a custom path must already exist and be trusted. */
+	readonly scratchDir?: string;
 	/** The only directory tree whose session files this host serves. */
 	readonly sessionsDir: string;
 	readonly agentDir?: string;
@@ -209,31 +213,67 @@ function parseModel(model: string | undefined): { provider: string; id: string; 
 /** Opens the file like the standalone `--session <file>`: the header keeps its id and cwd. */
 export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDependencies): PilotSessionPlan {
 	const exists = existsSync(request.sessionFile);
-	const sessionManager = SessionManager.open(request.sessionFile, undefined, exists ? undefined : request.cwd);
+	let sessionManager: SessionManager | undefined = SessionManager.open(
+		request.sessionFile,
+		undefined,
+		exists ? undefined : request.cwd,
+	);
 	const cwd = sessionManager.getCwd();
+	// The resident plan needs the selector, not the original request and its second environment.
+	const requestedModel = request.model;
+	const identity = { sessionFile: request.sessionFile, clientId: request.clientId ?? "" };
+	async function resolveBinding(selector?: string): Promise<PilotSeatBinding> {
+		const binding = await deps.resolveSeatBinding(identity);
+		if (!binding) throw new Error("Shared pilot host has no owner binding for this seat");
+		if (typeof binding.authorize !== "function")
+			throw new Error("Shared pilot host seat binding carries no authority");
+		// A caller that names anything else is refused here, before a runtime, an SDK or a provider.
+		const asked = parseModel(selector);
+		if (
+			asked &&
+			(asked.provider !== binding.provider ||
+				asked.id !== binding.model ||
+				(asked.thinking ?? undefined) !== (binding.thinking ?? undefined))
+		)
+			throw new Error(
+				`Seat assignment mismatch: this seat is assigned ${binding.provider}/${binding.model}${binding.thinking ? `:${binding.thinking}` : ""}`,
+			);
+		return binding;
+	}
+	// Isolate the authority closure from the create frame and its host callbacks.
+	function recheck(binding: PilotSeatBinding, preparation: Parameters<SharedProviderAuthority>[0]) {
+		const { thinking, api } = binding;
+		return (current: PilotSeatBinding = binding) => {
+			if (
+				current.provider !== preparation.provider ||
+				current.model !== preparation.model ||
+				current.api !== api ||
+				current.thinking !== thinking
+			)
+				throw new Error("Seat assignment changed since open");
+			deps.assertSeatAvailable();
+			if (
+				binding.authorize(preparation) !== true ||
+				(current !== binding && current.authorize(preparation) !== true)
+			)
+				throw new Error("Shared provider invocation refused by current owner");
+		};
+	}
+	let checkOwner: ((current: PilotSeatBinding) => void) | undefined;
 	return {
 		cwd,
+		async assertReattach(selector) {
+			if (!checkOwner) throw new Error("Seat has no resident assignment");
+			checkOwner(await resolveBinding(selector));
+		},
 		async create(context) {
+			// Transfer the single manager to the hosted session. A retained plan must not
+			// own its history after disposal. Reopens use a new plan for the existing file.
+			if (!sessionManager) throw new Error("Pilot plan already consumed");
+			const manager = sessionManager;
+			sessionManager = undefined;
 			const settingsManager = SettingsManager.create(cwd, deps.agentDir);
-			// The trusted owner decides what this seat may use; the caller never does.
-			const binding = await deps.resolveSeatBinding({
-				sessionFile: request.sessionFile,
-				clientId: request.clientId ?? "",
-			});
-			if (!binding) throw new Error("Shared pilot host has no owner binding for this seat");
-			if (typeof binding.authorize !== "function")
-				throw new Error("Shared pilot host seat binding carries no authority");
-			// A caller that names anything else is refused here, before a runtime, an SDK or a provider.
-			const asked = parseModel(request.model);
-			if (
-				asked &&
-				(asked.provider !== binding.provider ||
-					asked.id !== binding.model ||
-					(asked.thinking ?? undefined) !== (binding.thinking ?? undefined))
-			)
-				throw new Error(
-					`Seat assignment mismatch: this seat is assigned ${binding.provider}/${binding.model}${binding.thinking ? `:${binding.thinking}` : ""}`,
-				);
+			const binding = await resolveBinding(requestedModel);
 			// One fresh runtime per seat: a shared runtime would let one seat's binding stand for another.
 			const modelRuntime = await deps.createModelRuntime();
 			const model = modelRuntime.getModel(binding.provider, binding.model);
@@ -251,21 +291,17 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 			// The existing fence: exact identity, and this seat's authority is rechecked at preparation and
 			// immediately before the invocation.
 			modelRuntime.bindSharedInvocationFence({ provider: model.provider, id: model.id, api: model.api }, authorize);
-			// Fail closed before the SDK boundary: one current-owner check at preparation. A stale or
-			// substituted authorization must not reach createAgentSession, let alone a provider.
-			if (
-				authorize(
-					Object.freeze({
-						provider: model.provider,
-						model: model.id,
-						api: model.api,
-						baseUrl: model.baseUrl,
-						operation: "stream" as const,
-						stage: "prepare" as const,
-					}),
-				) !== true
-			)
-				throw new Error("Shared provider invocation refused by current owner");
+			const preparation = Object.freeze({
+				provider: model.provider,
+				model: model.id,
+				api: model.api,
+				baseUrl: model.baseUrl,
+				operation: "stream" as const,
+				stage: "prepare" as const,
+			});
+			if (authorize(preparation) !== true) throw new Error("Shared provider invocation refused by current owner");
+			// A replacement assignment, even with the same selector, cannot take over the resident runtime.
+			const revalidate = recheck(binding, preparation);
 			context.keepHostProviders?.();
 			const loader = new DefaultResourceLoader({
 				cwd,
@@ -285,7 +321,7 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 				agentDir: deps.agentDir,
 				resourceLoader: loader,
 				settingsManager,
-				sessionManager,
+				sessionManager: manager,
 				modelRuntime,
 				model,
 				// The assigned thinking, never the caller's.
@@ -300,7 +336,8 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 			// inside `create()`, before the pane can attach and prompt, and a session refused earlier
 			// never reaches this line. The host has no in-process UI, so the bindings are empty: the
 			// runner keeps its no-op UI context and "print" mode.
-			await session.bindExtensions({});
+			await bindSharedExtensions(session, revalidate);
+			checkOwner = revalidate;
 			return session;
 		},
 	};
@@ -330,11 +367,9 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 	const log = options.log ?? (() => {});
 	// The host renders every pane's screen; the theme is host-wide, like InteractiveMode's.
 	initTheme("dark");
-	const runtimeDir = process.env.XDG_RUNTIME_DIR;
-	const socketDir = options.socketDir ?? (runtimeDir ? join(runtimeDir, "pi-shared-host") : undefined);
-	if (!socketDir) throw new Error("The shared pilot host needs socketDir or XDG_RUNTIME_DIR");
-	mkdirSync(socketDir, { recursive: true, mode: 0o700 });
-	chmodSync(socketDir, 0o700);
+	// Fail closed BEFORE anything is created, chmod'ed or removed: a custom socketDir must already exist and be trusted.
+	const socketDir = prepareHostDirectory(options.socketDir, process.env.XDG_RUNTIME_DIR, "pi-shared-host");
+	const scratchParent = prepareScratchParent(options.scratchDir);
 	const socketPath = join(socketDir, "host.sock");
 	const grantDir = join(socketDir, "grants");
 	const agentDir = resolve(options.agentDir ?? getAgentDir());
@@ -363,7 +398,15 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 		extensionPaths: [...(options.extensionPaths ?? [])],
 	};
 	const plan = options.plan ?? planPilotSession;
-	const host = new SharedSessionHost({ isolateApiProviders: true });
+	// The jiti disk cache is off in a shared host: its directory follows a TMPDIR that seats can re-point and holds unauthenticated code.
+	disableExtensionTranspileCache();
+	// Every seat gets a private scratch root under the host's own 0700 directory; the host's process.env is never written.
+	const host = new SharedSessionHost({
+		isolateApiProviders: true,
+		seatScratchParent: scratchParent,
+		onScratchLeft: (clientId, root, note) =>
+			log(`scratch root of ${clientId} left in place for the reaper (${root})${note ? `: ${note}` : ""}`),
+	});
 	const opener = new PilotOpener(
 		{
 			sessionsDir: options.sessionsDir,

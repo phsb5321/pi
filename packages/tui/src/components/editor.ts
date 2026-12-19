@@ -1087,6 +1087,22 @@ export class Editor implements Component, Focusable {
 		return { line: this.state.cursorLine, col: this.state.cursorCol };
 	}
 
+	/** Transfer only current input, never the terminal, callbacks or undo stack. */
+	snapshotDraft(): EditorSnapshot {
+		return {
+			state: { ...this.state, lines: [...this.state.lines] },
+			pastes: new Map(this.pastes),
+			pasteCounter: this.pasteCounter,
+		};
+	}
+
+	restoreDraft(snapshot: EditorSnapshot): void {
+		this.undoStack.clear();
+		this.state = { ...snapshot.state, lines: [...snapshot.state.lines] };
+		this.pastes = new Map(snapshot.pastes);
+		this.pasteCounter = snapshot.pasteCounter;
+	}
+
 	setText(text: string): void {
 		this.cancelAutocomplete();
 		this.lastAction = null;

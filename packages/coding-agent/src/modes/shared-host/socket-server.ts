@@ -27,12 +27,16 @@
  * digest, consume before async work) follows them.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { ensurePrivateDirectory } from "../../core/seat-scratch.ts";
 import type { SharedAttachment, SharedClientCredentials, SharedSessionHost } from "../../core/shared-session-host.ts";
+import { assertSocketPathSafe } from "../../core/trusted-directory.ts";
 import { presentSharedSession, RemoteTerminal, type SharedPresentation } from "./presentation.ts";
+import { SHARED_HOST_PROTOCOL } from "./protocol.ts";
+import { claimLock, releaseLock } from "./socket-lock.ts";
 
 const HELLO = /^([0-9a-f]{64}) (\d{1,4}) (\d{1,4})$/;
 const MAX_HELLO_BYTES = 128;
@@ -41,6 +45,7 @@ const MAX_FIRST_LINE_BYTES = 4 * 1024 * 1024;
 const HELLO_TIMEOUT_MS = 5000;
 const OPEN = "open ";
 const STATUS = "status";
+
 /** Most the host queues for one relay. Past it, output is dropped until the relay reads again (F3). */
 export const MAX_QUEUED_BYTES = 256 * 1024;
 /** Largest pane a relay can ask for: the host draws TUI buffers of that size for every attachment (F4). */
@@ -94,53 +99,25 @@ function clampSize(requested: number, fallback: number, max: number): number {
 	return Math.min(Math.max(1, Math.round(requested) || fallback), max);
 }
 
-function processAlive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		// EPERM: the process exists under another user.
-		return (error as NodeJS.ErrnoException).code === "EPERM";
-	}
-}
-
 /** True when a host accepts connections on `socketPath`. */
 function answers(socketPath: string): Promise<boolean> {
 	return new Promise((resolve) => {
 		const probe = connect(socketPath);
+		// A peer that never completes the connect is treated as a live host (refuse), not waited for.
+		const timer = setTimeout(() => {
+			probe.destroy();
+			resolve(true);
+		}, 3000);
 		probe.once("connect", () => {
+			clearTimeout(timer);
 			probe.destroy();
 			resolve(true);
 		});
-		probe.once("error", () => resolve(false));
+		probe.once("error", () => {
+			clearTimeout(timer);
+			resolve(false);
+		});
 	});
-}
-
-/**
- * Take `<socket path>.lock` (F10). A lock of a process that is gone is taken over; one of a live process
- * refuses. The lock closes most of the race between the probe for a live host and the bind.
- */
-function claimLock(lock: string, socketPath: string): void {
-	for (let attempt = 0; ; attempt++) {
-		try {
-			writeFileSync(lock, String(process.pid), { mode: 0o600, flag: "wx" });
-			return;
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST" || attempt > 0) throw error;
-			const owner = Number(readFileSync(lock, "utf8"));
-			if (Number.isInteger(owner) && owner > 0 && processAlive(owner))
-				throw new Error(`Shared socket ${socketPath} is in use: ${lock} is held by pid ${owner}`);
-			rmSync(lock, { force: true });
-		}
-	}
-}
-
-function releaseLock(lock: string): void {
-	try {
-		if (readFileSync(lock, "utf8") === String(process.pid)) unlinkSync(lock);
-	} catch {
-		// Already gone.
-	}
 }
 
 /**
@@ -207,8 +184,10 @@ export class SharedSocketServer {
 		const runtimeDir = process.env.XDG_RUNTIME_DIR;
 		const grantDir = options.grantDir ?? (runtimeDir ? join(runtimeDir, "pi-shared-host") : undefined);
 		if (!grantDir) throw new Error("Shared socket server needs grantDir or XDG_RUNTIME_DIR");
-		mkdirSync(grantDir, { recursive: true, mode: 0o700 });
-		chmodSync(grantDir, 0o700);
+		// Nothing is created or changed through a leftover link: the socket path is checked first, the grants directory is created
+		// (one level, never recursive, never chmod'ed) only when absent and is then lstat-validated: real directory, ours, mode 0700.
+		assertSocketPathSafe(options.socketPath);
+		ensurePrivateDirectory(grantDir);
 		const lock = `${options.socketPath}.lock`;
 		claimLock(lock, options.socketPath);
 		let instance: SharedSocketServer | undefined;
@@ -308,7 +287,9 @@ export class SharedSocketServer {
 			if (!socket.destroyed) socket.end(`${text}\n`);
 		};
 		if (line === STATUS) {
-			socket.end(`${JSON.stringify(this.options.status?.() ?? { seats: [] })}\n`);
+			socket.end(
+				`${JSON.stringify({ protocol: SHARED_HOST_PROTOCOL, ...((this.options.status?.() as object | undefined) ?? { seats: [] }) })}\n`,
+			);
 			return;
 		}
 		if (!this.options.open) {
