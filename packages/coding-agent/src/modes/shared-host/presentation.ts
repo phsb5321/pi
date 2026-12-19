@@ -162,6 +162,7 @@ export function presentSharedSession(attachment: SharedAttachment, terminal: Ter
 	ui.addChild(new Text(`shared session ${attachment.sessionId}`));
 	ui.addChild(chat);
 	const draft = attachment.draftKey?.();
+	const replies = attachment.replyDrafts?.();
 	if (draft?.snapshot) editor.restoreDraft(draft.snapshot);
 	let stopped = false;
 	const current = () => !stopped && (!attachment.draftKey || (draft && attachment.draftKey() === draft));
@@ -182,6 +183,8 @@ export function presentSharedSession(attachment: SharedAttachment, terminal: Ter
 	};
 	// Keep replies out of the prompt, including its undo, paste, history and kill-ring state.
 	const questions: SharedUiRequest[] = [];
+	/** The question whose reply editor is on screen. */
+	let openReply: { request: SharedUiRequest; editor: Editor } | undefined;
 	const showNext = () => {
 		const request = questions[0];
 		if (!request) {
@@ -193,6 +196,10 @@ export function presentSharedSession(attachment: SharedAttachment, terminal: Ter
 		const row = new Text(text);
 		add(row);
 		const reply = new Editor(ui, getEditorTheme());
+		// The reply a previous pane typed and did not send comes back with the question.
+		const saved = current() ? replies?.get(request.id) : undefined;
+		if (saved) reply.restoreDraft(saved);
+		openReply = { request, editor: reply };
 		ui.addChild(reply);
 		ui.setFocus(reply);
 		reply.onSubmit = (value) => {
@@ -201,6 +208,7 @@ export function presentSharedSession(attachment: SharedAttachment, terminal: Ter
 			attachment.answer(request.id, answerOf(request, submitted));
 			row.setText(`${text} -> ${submitted}`);
 			questions.shift();
+			openReply = undefined;
 			ui.removeChild(reply);
 			showNext();
 			ui.requestRender();
@@ -282,8 +290,14 @@ export function presentSharedSession(attachment: SharedAttachment, terminal: Ter
 		stop() {
 			if (stopped) return;
 			if (draft && current()) draft.snapshot = editor.getText() ? editor.snapshotDraft() : undefined;
+			// The typed reply stays with the host, so the next pane can send it.
+			if (openReply && replies && current()) {
+				const reply = openReply.editor;
+				replies.set(openReply.request.id, reply.getText() ? reply.snapshotDraft() : undefined);
+			}
 			stopped = true;
 			questions.length = 0;
+			openReply = undefined;
 			removeInputListener();
 			unsubscribe();
 			ui.stop();

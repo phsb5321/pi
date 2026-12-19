@@ -109,6 +109,13 @@ type SharedDraft = ReturnType<Editor["snapshotDraft"]>;
 export interface SharedAttachment {
 	/** A writer-scoped view of the registration's draft, invalidated on detach. */
 	draftKey?(): { snapshot: SharedDraft | undefined } | undefined;
+	/** Writer-scoped reply drafts for the host's unanswered questions, invalidated on detach. */
+	replyDrafts?():
+		| {
+				get(requestId: string): SharedDraft | undefined;
+				set(requestId: string, draft: SharedDraft | undefined): void;
+		  }
+		| undefined;
 	readonly clientId: string;
 	readonly sessionId: string;
 	readonly cwd: string;
@@ -142,6 +149,14 @@ interface AttachmentState {
 	cursor?: string;
 }
 
+/** A question the pane has not answered yet, with the reply it typed and has not sent. */
+interface PendingUi {
+	readonly request: SharedUiRequest;
+	readonly resolve: (answer: SharedUiAnswer) => void;
+	readonly reject: (error: Error) => void;
+	draft?: SharedDraft;
+}
+
 interface HostedClient {
 	draft?: SharedDraft;
 	inputs: number;
@@ -152,7 +167,7 @@ interface HostedClient {
 	readonly session: SharedHostedSession;
 	readonly unsubscribe: () => void;
 	/** The questions the pane has not answered yet (F8). */
-	readonly pendingUI: Map<string, { resolve: (answer: SharedUiAnswer) => void; reject: (error: Error) => void }>;
+	readonly pendingUI: Map<string, PendingUi>;
 	current?: AttachmentState;
 }
 
@@ -437,7 +452,7 @@ export class SharedSessionHost {
 		if (state.overflowed) return Promise.reject(new Error("Shared client event buffer overflowed"));
 		const request: SharedUiRequest = { ...question, id: randomBytes(8).toString("hex") };
 		return new Promise<SharedUiAnswer>((resolve, reject) => {
-			hosted.pendingUI.set(request.id, { resolve, reject });
+			hosted.pendingUI.set(request.id, { request, resolve, reject });
 			this.deliver(hosted, { type: "ui_request", request });
 		});
 	}
@@ -457,7 +472,13 @@ export class SharedSessionHost {
 		if (hosted.current) throw new Error(`Shared client ${credentials.clientId} is already attached`);
 		const { session, context, run } = hosted;
 		// An assignment may have changed since the opener checked it and issued the grant.
-		started.get(session)?.();
+		try {
+			started.get(session)?.();
+		} catch (error) {
+			// A question this pane can never answer is refused, not left waiting.
+			this.refusePendingUI(hosted, "Shared client assignment refused");
+			throw error;
+		}
 		// PORT-HARDEN F6: a session that appends only through an attachment's prompt (an evicted stand-in) is
 		// read by nobody at attach unless a cursor is given. After a restart, 50 panes attaching at once
 		// parsed 50 transcripts for a replay that the thin presentation never reads.
@@ -483,6 +504,10 @@ export class SharedSessionHost {
 		const state: AttachmentState = { listeners: new Set(), buffer: [], overflowed: false };
 		hosted.current = state;
 		const attached = () => hosted.current === state;
+		// Questions the previous pane left unanswered are asked again, in order, with their typed replies.
+		for (const pending of hosted.pendingUI.values()) {
+			this.deliver(hosted, { type: "ui_request", request: pending.request });
+		}
 		// Only a reload is exclusive, and only on this seat. Other seats never wait for it.
 		const input = async (reload: boolean, action: () => Promise<void>) => {
 			if (this.closed || !attached()) throw new Error("Shared client is detached");
@@ -518,12 +543,22 @@ export class SharedSessionHost {
 				hosted.draft = value;
 			},
 		};
+		const replies = {
+			get: (requestId: string) => (!host.closed && attached() ? hosted.pendingUI.get(requestId)?.draft : undefined),
+			set: (requestId: string, value: SharedDraft | undefined) => {
+				if (host.closed || !attached()) throw new Error("Shared client is detached");
+				const pending = hosted.pendingUI.get(requestId);
+				if (!pending) throw new Error("Unknown or already answered request");
+				pending.draft = value;
+			},
+		};
 		return {
 			clientId: context.clientId,
 			sessionId: session.sessionId,
 			cwd: context.cwd,
 			env: context.env,
 			draftKey: () => (!this.closed && attached() ? draft : undefined),
+			replyDrafts: () => (!this.closed && attached() ? replies : undefined),
 			get missed() {
 				return copy(session.sessionManager.getEntries().slice(start, boundary()));
 			},
@@ -582,7 +617,7 @@ export class SharedSessionHost {
 				if (attached()) {
 					state.cursor = tail();
 					hosted.current = undefined;
-					host.refusePendingUI(hosted, "Shared client is detached");
+					// Unanswered questions stay with the client; the next pane is asked again.
 					if (hosted.inputs === 0 && hosted.reloadState === "ready" && session.isIdle) {
 						session.sessionManager.releaseEntryIndex?.();
 					}
