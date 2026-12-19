@@ -18,7 +18,8 @@ permissions:
 jobs:
   build-check-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # The serial suites take about 45 minutes on a loaded runner; the old 45-minute limit cut runs 638 and 641 off.
+    timeout-minutes: 90
     env:
       # Every step tees into this file so a failure can be read from GitHub
       # (failure-log step); Forgejo job logs need a browser login.
