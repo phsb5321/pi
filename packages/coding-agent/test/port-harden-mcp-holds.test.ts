@@ -36,6 +36,57 @@ describe("MCP idle close holds", () => {
 		return connection;
 	}
 
+	it("closes the replacement after a successful owner reconnect", async () => {
+		const first = fakeMcpServer();
+		const second = fakeMcpServer();
+		const closeFirst = vi.spyOn(first.peer, "close");
+		const closeSecond = vi.spyOn(second.peer, "close");
+		let opens = 0;
+		const connection = connect(
+			() => (++opens === 1 ? first : second),
+			() => true,
+		);
+		await connection.ensureConnected();
+		await connection.reconnect();
+		expect(closeFirst).toHaveBeenCalledTimes(1);
+		expect(opens).toBe(2);
+		expect(connection.state).toBe("connected");
+		await vi.waitFor(() => expect(closeSecond).toHaveBeenCalledTimes(1), { timeout: 1200 });
+		expect(connection.state).toBe("idle");
+		expect(opens).toBe(2);
+	});
+
+	it("does not retain known ownership when a managed call overlaps a held reconnect close", async () => {
+		const first = fakeMcpServer();
+		const second = fakeMcpServer();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const close = first.transport.close.bind(first.transport);
+		first.transport.close = async () => {
+			entered.resolve();
+			await release.promise;
+			await close();
+		};
+		let opens = 0;
+		const connection = connect(
+			() => (++opens === 1 ? first : second),
+			() => true,
+		);
+		await connection.ensureConnected();
+		const replacing = connection.reconnect();
+		await entered.promise;
+		try {
+			const reply = await connection.callTool("echo", {}, {});
+			expect(reply.content[0]).toMatchObject({ type: "text", text: "ok" });
+			expect(connection.memoryOwnership().known).toBe(false);
+		} finally {
+			release.resolve();
+			await replacing;
+		}
+		expect(connection.memoryOwnership().known).toBe(false);
+		expect(opens).toBe(2);
+	});
+
 	it("closes an idle server once a hold that clears by itself is checked again", async () => {
 		let settled: boolean | undefined;
 		let opened = 0;

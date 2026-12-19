@@ -28,6 +28,7 @@ export * from "./index.ts";
 export * from "./legacy-api-aliases.ts";
 export * from "./providers/images/register-builtins.ts";
 
+import type { AsyncLocalStorage } from "node:async_hooks";
 import { anthropicMessagesApi } from "./api/anthropic-messages.lazy.ts";
 import { azureOpenAIResponsesApi } from "./api/azure-openai-responses.lazy.ts";
 import { bedrockConverseStreamApi } from "./api/bedrock-converse-stream.lazy.ts";
@@ -99,7 +100,51 @@ type RegisteredApiProvider = {
 	sourceId?: string;
 };
 
-const apiProviderRegistry = new Map<string, RegisteredApiProvider>();
+type Registry = Map<string, RegisteredApiProvider>;
+interface ScopedProviders {
+	entries: Registry;
+	baseline: Registry;
+	retired: boolean;
+	reload<T>(action: () => T): T;
+}
+const globalProviders: Registry = new Map();
+let scopes: AsyncLocalStorage<ScopedProviders> | undefined;
+
+function currentScope(): ScopedProviders | undefined {
+	const scope = scopes?.getStore();
+	if (scope?.retired) throw new Error("Retired API provider scope");
+	return scope;
+}
+
+function activeProviders(): Registry {
+	return currentScope()?.entries ?? globalProviders;
+}
+
+/** Node hosts opt in; standalone and browser users need no async context. */
+export function createApiProviderScope() {
+	scopes ??= new (process.getBuiltinModule("node:async_hooks").AsyncLocalStorage)<ScopedProviders>();
+	const storage = scopes;
+	let state: ScopedProviders = {
+		entries: new Map(initialBuiltins),
+		baseline: initialBuiltins,
+		retired: false,
+		reload(action) {
+			// Pending callbacks from the retired extensions keep the old map, never the new one.
+			state.retired = true;
+			state.entries.clear();
+			state = { ...state, retired: false, entries: new Map(state.baseline) };
+			return storage.run(state, action);
+		},
+	};
+	return {
+		run: <T>(action: () => T): T => storage.run(state, action),
+		/** Called once by the seat factory before any extension loads. */
+		keepHostProviders: () => {
+			if (state.baseline !== initialBuiltins) throw new Error("Host providers already captured");
+			state.baseline = new Map(state.entries);
+		},
+	};
+}
 
 function wrapStream<TApi extends Api, TOptions extends StreamOptions>(
 	api: TApi,
@@ -129,7 +174,7 @@ export function registerApiProvider<TApi extends Api, TOptions extends StreamOpt
 	provider: ApiProvider<TApi, TOptions>,
 	sourceId?: string,
 ): void {
-	apiProviderRegistry.set(provider.api, {
+	activeProviders().set(provider.api, {
 		provider: {
 			api: provider.api,
 			stream: wrapStream(provider.api, provider.stream),
@@ -140,23 +185,20 @@ export function registerApiProvider<TApi extends Api, TOptions extends StreamOpt
 }
 
 export function getApiProvider(api: Api): ApiProviderInternal | undefined {
-	return apiProviderRegistry.get(api)?.provider;
+	return activeProviders().get(api)?.provider;
 }
 
 export function getApiProviders(): ApiProviderInternal[] {
-	return Array.from(apiProviderRegistry.values(), (entry) => entry.provider);
+	return Array.from(activeProviders().values(), (entry) => entry.provider);
 }
 
 export function unregisterApiProviders(sourceId: string): void {
-	for (const [api, entry] of apiProviderRegistry.entries()) {
+	const entries = activeProviders();
+	for (const [api, entry] of entries) {
 		if (entry.sourceId === sourceId) {
-			apiProviderRegistry.delete(api);
+			entries.delete(api);
 		}
 	}
-}
-
-function clearApiProviders(): void {
-	apiProviderRegistry.clear();
 }
 
 export function registerFauxProvider(options: RegisterFauxProviderOptions = {}): FauxProviderRegistration {
@@ -198,6 +240,13 @@ const builtinApiProviderInstances = new Map<Api, ReturnType<typeof getApiProvide
  * already registered an override for a builtin api id.
  */
 export function registerBuiltInApiProviders(): void {
+	const scope = currentScope();
+	if (scope) {
+		for (const [api, entry] of initialBuiltins) {
+			if (!scope.entries.has(api)) scope.entries.set(api, entry);
+		}
+		return;
+	}
 	for (const [api, streams] of BUILTIN_APIS) {
 		if (!getApiProvider(api)) {
 			registerApiProvider({ api, stream: streams.stream, streamSimple: streams.streamSimple });
@@ -207,12 +256,26 @@ export function registerBuiltInApiProviders(): void {
 }
 
 export function resetApiProviders(): void {
-	clearApiProviders();
+	const scope = currentScope();
+	if (scope) {
+		scope.entries = new Map(scope.baseline);
+		return;
+	}
+	globalProviders.clear();
 	builtinApiProviderInstances.clear();
 	registerBuiltInApiProviders();
 }
 
+/** Bind newly loaded extensions to a new registry generation without rebinding old callbacks. */
+export function withReloadedApiProviders<T>(action: (hosted: boolean) => T): T {
+	const scope = currentScope();
+	if (scope) return scope.reload(() => action(true));
+	resetApiProviders();
+	return action(false);
+}
+
 registerBuiltInApiProviders();
+const initialBuiltins: Registry = new Map(globalProviders);
 
 const compatModels = builtinModels();
 const AMBIENT_AUTH_MARKER = "<authenticated>";
@@ -236,7 +299,10 @@ function hasResolvedCloudflareAuth(options: StreamOptions | undefined): boolean 
 }
 
 function getBuiltinProviderForModel(model: Model<Api>) {
-	if (getApiProvider(model.api) !== builtinApiProviderInstances.get(model.api)) return undefined;
+	const builtin = scopes?.getStore()
+		? initialBuiltins.get(model.api)?.provider
+		: builtinApiProviderInstances.get(model.api);
+	if (!builtin || getApiProvider(model.api) !== builtin) return undefined;
 	const provider = compatModels.getProvider(model.provider);
 	return provider?.getModels().some((candidate) => candidate.api === model.api) ? provider : undefined;
 }

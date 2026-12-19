@@ -19,8 +19,10 @@
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { createApiProviderScope } from "@earendil-works/pi-ai/compat";
 import type { AgentSession, AgentSessionEvent } from "./agent-session.ts";
 import type { SessionEntry } from "./session-manager.ts";
+import { BUILTIN_SLASH_COMMANDS } from "./slash-commands.ts";
 import type { BashSpawnHook } from "./tools/bash.ts";
 
 /** Session metadata the bash tool derives from the session itself; kept over the snapshot. */
@@ -37,6 +39,8 @@ export interface SharedClientContext {
 	readonly env: Readonly<Record<string, string>>;
 	/** Spawns tools with this client's env snapshot instead of the host's `process.env`. */
 	readonly spawnHook: BashSpawnHook;
+	/** Trusted pilot factory only; capture its transports before loading extensions. */
+	readonly keepHostProviders?: () => void;
 	/**
 	 * Ask the attached pane a question (an extension asking to confirm or to choose). The promise waits
 	 * for the pane's answer; it is refused when no pane is attached.
@@ -134,6 +138,9 @@ interface AttachmentState {
 }
 
 interface HostedClient {
+	inputs: number;
+	reloadState: "ready" | "reloading" | "failed";
+	readonly run: <T>(action: () => T) => T;
 	readonly secretDigest: Buffer;
 	readonly context: SharedClientContext;
 	readonly session: SharedHostedSession;
@@ -144,6 +151,8 @@ interface HostedClient {
 }
 
 export interface SharedSessionHostOptions {
+	/** Pilot seats have their own legacy transport registrations, including across reattach. */
+	isolateApiProviders?: boolean;
 	/** A listener threw. Delivery to other listeners and the session's run continue. */
 	onListenerError?: (clientId: string, error: unknown) => void;
 }
@@ -160,7 +169,40 @@ const HOST_COMMANDS: readonly SharedCommand[] = [
 	{ name: "name", description: "Set the session name", argumentHint: "<name>" },
 	{ name: "thinking", description: "Set the thinking level", argumentHint: "<level>" },
 	{ name: "abort", description: "Stop the running turn" },
+	{ name: "reload", description: "Reload extensions, skills, prompts, themes and context files" },
+	{ name: "compact", description: "Compact the session context", argumentHint: "[instructions]" },
 ];
+
+/**
+ * Why a built-in of the interactive pane cannot run in a hosted session. A pane gets this refusal
+ * instead of the model receiving the command as text: a selector, a new session, a credential flow, an
+ * external write, or the pane's own TUI is what the command needs.
+ */
+const REFUSED_BUILTINS: Readonly<Record<string, string>> = {
+	settings: "it needs the settings selector",
+	model: "it needs the model selector",
+	tree: "it needs the session tree selector",
+	"scoped-models": "it needs the models selector",
+	export: "it writes a file and reports a path the host cannot show a pane",
+	import: "it replaces the session, which would break this attachment",
+	share: "it publishes a session artifact",
+	bug: "it files an issue with the Pi developers",
+	copy: "it copies to the pane's own clipboard",
+	session: "it shows session info the host cannot show a pane",
+	changelog: "it shows changelog text the host cannot show a pane",
+	hotkeys: "it lists the pane's own keybindings",
+	fork: "it creates a new session",
+	clone: "it creates a new session",
+	trust: "it needs the trust selector",
+	login: "it runs a credential flow",
+	logout: "it runs a credential flow",
+	new: "it starts a new session, which would break this attachment",
+	resume: "it resumes another session, which would break this attachment",
+	quit: "it quits the pane, not the shared session",
+};
+
+const HOST_COMMAND_NAMES: ReadonlySet<string> = new Set(HOST_COMMANDS.map((command) => command.name));
+const BUILTIN_COMMAND_NAMES: ReadonlySet<string> = new Set(BUILTIN_SLASH_COMMANDS.map((command) => command.name));
 
 /** The name and the arguments of a command line ("/name relay"). */
 function parseCommand(text: string): { name: string; args: string } {
@@ -191,8 +233,22 @@ async function runHostCommand(session: SharedHostedSession, text: string): Promi
 		case "abort":
 			await session.abort();
 			return;
-		default:
+		case "reload":
+			await session.reload();
+			return;
+		case "compact":
+			// The session's own compaction. Its events reach the pane through the attachment's subscription.
+			await session.compact(args || undefined);
+			return;
+		default: {
+			// A built-in the host does not run is refused, never prompted: the model must not receive a
+			// command as text. An extension, skill or template command is still dispatched by the session.
+			if (BUILTIN_COMMAND_NAMES.has(name) && !HOST_COMMAND_NAMES.has(name)) {
+				const reason = REFUSED_BUILTINS[name] ?? "it is a built-in of the interactive pane";
+				throw new Error(`/${name} is not available in a hosted session: ${reason}`);
+			}
 			await session.prompt(text.trim());
+		}
 	}
 }
 
@@ -259,14 +315,17 @@ export class SharedSessionHost {
 			if (sessionId) sessionEnv.PI_SESSION_ID = sessionId;
 			return { ...spawn, env: { ...env, ...sessionEnv } };
 		};
+		const scope = this.options.isolateApiProviders ? createApiProviderScope() : undefined;
+		const run = scope?.run ?? (<T>(action: () => T) => action());
 		const context: SharedClientContext = Object.freeze({
+			keepHostProviders: scope?.keepHostProviders,
 			clientId,
 			cwd,
 			env,
 			spawnHook,
 			requestUI: (question: SharedUiQuestion) => this.askUI(clientId, question),
 		});
-		const session = await registration.open(context);
+		const session = await run(() => registration.open(context));
 		sessionId = session.sessionManager.getSessionId();
 		const owner = [...this.clients.values()].find((client) => client.session.sessionId === sessionId);
 		const refusal = this.closed
@@ -277,14 +336,17 @@ export class SharedSessionHost {
 					? `Shared client ${clientId} session cwd mismatch`
 					: undefined;
 		if (refusal) {
-			await session.dispose();
+			await run(() => session.dispose());
 			throw new Error(refusal);
 		}
 		const hosted: HostedClient = {
+			inputs: 0,
+			reloadState: "ready",
+			run,
 			secretDigest: digest(secret),
 			context,
 			session,
-			unsubscribe: session.subscribe((event) => this.deliver(hosted, event)),
+			unsubscribe: run(() => session.subscribe((event) => this.deliver(hosted, event))),
 			pendingUI: new Map(),
 		};
 		this.clients.set(clientId, hosted);
@@ -347,7 +409,7 @@ export class SharedSessionHost {
 		// Same refusal and the same work for an unknown client and a wrong secret.
 		if (!hosted || !matches) throw new Error("Shared client identity refused");
 		if (hosted.current) throw new Error(`Shared client ${credentials.clientId} is already attached`);
-		const { session, context } = hosted;
+		const { session, context, run } = hosted;
 		// PORT-HARDEN F6: a session that appends only through an attachment's prompt (an evicted stand-in) is
 		// read by nobody at attach unless a cursor is given. After a restart, 50 panes attaching at once
 		// parsed 50 transcripts for a replay that the thin presentation never reads.
@@ -373,6 +435,30 @@ export class SharedSessionHost {
 		const state: AttachmentState = { listeners: new Set(), buffer: [], overflowed: false };
 		hosted.current = state;
 		const attached = () => hosted.current === state;
+		// Only a reload is exclusive, and only on this seat. Other seats never wait for it.
+		const input = async (reload: boolean, action: () => Promise<void>) => {
+			if (this.closed || !attached()) throw new Error("Shared client is detached");
+			if (hosted.reloadState === "reloading") throw new Error("Session reload in progress");
+			if (reload) {
+				if (!this.options.isolateApiProviders)
+					throw new Error("Hosted reload requires an isolated provider registry");
+				if (hosted.inputs || session.isStreaming || session.isCompacting)
+					throw new Error("Wait for the current operation before reloading");
+				hosted.reloadState = "reloading";
+			} else if (hosted.reloadState === "failed") {
+				throw new Error("Session reload failed; retry /reload before sending input");
+			}
+			hosted.inputs++;
+			try {
+				await run(action);
+				if (reload) hosted.reloadState = "ready";
+			} catch (error) {
+				if (reload) hosted.reloadState = "failed";
+				throw error;
+			} finally {
+				hosted.inputs--;
+			}
+		};
 		const tail = () => tailOf(session);
 		const host = this;
 		return {
@@ -396,35 +482,30 @@ export class SharedSessionHost {
 			prompt: async (text) => {
 				// The replay window closes before input can append to it.
 				boundary();
-				if (this.closed || !attached()) throw new Error("Shared client is detached");
-				await session.prompt(text);
+				await input(false, () => session.prompt(text));
 			},
 			commands: () => [
 				...HOST_COMMANDS,
-				...session.getCommands().map((command) => ({
+				...run(() => session.getCommands()).map((command) => ({
 					name: command.name,
 					description: command.description,
 				})),
 			],
 			command: async (text) => {
-				// A command can append to the session (a name change is an entry).
 				boundary();
-				if (this.closed || !attached()) throw new Error("Shared client is detached");
-				// A command can mutate the session: a stand-in loads it and pins it before the command runs (F8).
-				const release = await session.prepareCommand?.();
-				try {
-					// That load can outlive this attachment: a replacement may own the seat by now, so the input
-					// is stale. Reject it before anything mutates the session; the replacement keeps its session.
-					if (this.closed || !attached()) throw new Error("Shared client is detached");
-					await runHostCommand(session, text);
-				} finally {
-					// The pin ends with the command, so idle eviction keeps working.
-					release?.();
-				}
+				await input(parseCommand(text).name === "reload", async () => {
+					const release = await session.prepareCommand?.();
+					try {
+						if (this.closed || !attached()) throw new Error("Shared client is detached");
+						await runHostCommand(session, text);
+					} finally {
+						release?.();
+					}
+				});
 			},
 			abort: async () => {
 				if (this.closed || !attached()) throw new Error("Shared client is detached");
-				await session.abort();
+				await run(() => session.abort());
 			},
 			answer: (requestId, answer) => {
 				const pending = hosted.pendingUI.get(requestId);
@@ -464,9 +545,11 @@ export class SharedSessionHost {
 					hosted.current = undefined;
 				}
 				this.refusePendingUI(hosted, "Shared host is closed");
-				hosted.unsubscribe();
-				await hosted.session.waitForIdle();
-				await hosted.session.dispose();
+				await hosted.run(async () => {
+					hosted.unsubscribe();
+					await hosted.session.waitForIdle();
+					await hosted.session.dispose();
+				});
 				this.clients.delete(clientId);
 			} catch (error) {
 				// Unknown release is not success. Still drain the other clients.

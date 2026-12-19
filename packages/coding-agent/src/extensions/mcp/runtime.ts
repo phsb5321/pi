@@ -38,7 +38,7 @@ import { VERSION } from "../../config.ts";
 import { getMcpIdleTimeoutSeconds } from "../../core/mcp-servers.ts";
 import { resolveConfigValueOrThrow, resolveHeadersOrThrow } from "../../core/resolve-config-value.ts";
 import { sliceTail } from "../../core/tools/truncate.ts";
-import type { McpServerEntry } from "./config.ts";
+import type { McpServerConfig, McpServerEntry, McpStdioServerConfig } from "./config.ts";
 import type { McpServerLog } from "./log.ts";
 import { createMcpAuthProvider, type McpOAuthCredentialStore } from "./oauth.ts";
 import type { McpResourceServer } from "./resources.ts";
@@ -109,13 +109,17 @@ function expandHome(value: string): string {
 	return value;
 }
 
+export function isStdioConfig(config: McpServerConfig): config is McpStdioServerConfig {
+	return !("url" in config);
+}
+
 export function createDefaultTransport(
 	entry: McpServerEntry,
 	cwd: string,
 	authProvider: AuthProvider | undefined,
 ): McpTransport {
 	const { config, name } = entry;
-	if ("url" in config) {
+	if (!isStdioConfig(config)) {
 		return new StreamableHttpTransport({
 			url: config.url,
 			headers: resolveHeadersOrThrow(config.headers, `MCP server "${name}"`),
@@ -182,12 +186,15 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 	private stderrTail: string | undefined;
 	private readonly cwd: string;
 	private readonly createTransport: McpTransportFactory;
+	private readonly resolveSpawnEntry: (() => McpServerEntry) | undefined;
+	private launchedEntry: McpServerEntry | undefined;
 	private readonly authProvider: McpAuthProvider | undefined;
-	private readonly onTools: (connection: McpServerConnection) => void;
+	private readonly onTools: (connection: McpServerConnection, launchedEntry?: McpServerEntry) => void;
 	private readonly onChange: ((connection: McpServerConnection) => void) | undefined;
 	private readonly log: McpServerLog | undefined;
 	/** Requests in flight; a connection with any is never idle. */
 	private inflight = 0;
+	private reconnecting = 0;
 	private idleTimer: NodeJS.Timeout | undefined;
 	/** A later call waits for the old child to stop before starting another one. */
 	private closingIdle: Promise<void> | undefined;
@@ -219,10 +226,12 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		isSessionSettled?: () => boolean | undefined;
 		cwd: string;
 		createTransport: McpTransportFactory;
+		/** Resolve an authorized launch recipe only when creating a transport. */
+		resolveSpawnEntry?: () => McpServerEntry;
 		credentials: McpOAuthCredentialStore;
 		/** The current token of a pi provider, for servers with `auth.provider`. */
 		providerToken?: (provider: string) => Promise<string | undefined>;
-		onTools: (connection: McpServerConnection) => void;
+		onTools: (connection: McpServerConnection, launchedEntry?: McpServerEntry) => void;
 		/** Called when `state`, `error`, or `tools` change. */
 		onChange?: (connection: McpServerConnection) => void;
 		/** Receives the server's log messages (`notifications/message`). */
@@ -235,6 +244,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		}
 		this.cwd = options.cwd;
 		this.createTransport = options.createTransport;
+		this.resolveSpawnEntry = options.resolveSpawnEntry;
 		this.onTools = options.onTools;
 		this.onChange = options.onChange;
 		this.log = options.log;
@@ -412,7 +422,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 	async ensureConnected(): Promise<void> {
 		const end = this.beginOperation();
 		try {
-			await this.acquireClient();
+			await this.acquireClient(true);
 		} finally {
 			end();
 		}
@@ -462,17 +472,25 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		return this.memoryRelease;
 	}
 
-	private beginOperation(): () => void {
+	private beginOperation(reconnect = false): () => void {
 		if (this.closed || this.memoryRelease) throw new Error("MCP server is shut down");
 		if (this.ownershipKnown && this.memoryOwners.size === 0) throw new Error("MCP lifecycle has no active owner");
+		if (this.reconnecting || (reconnect && this.inflight)) {
+			// Another operation can use a replacement before the old close settles.
+			this.ownershipKnown = false;
+			if (this.refusedCloseDoubt) this.refusedCloseDoubt.ownershipKnown = false;
+			if (this.idleCloseLatch) this.idleCloseLatch.doubt.ownershipKnown = false;
+		}
+		if (reconnect) this.reconnecting++;
 		this.inflight++;
 		return () => {
+			if (reconnect) this.reconnecting--;
 			this.inflight--;
 			this.touchIdle();
 		};
 	}
 
-	private acquireClient(): Promise<McpClient> {
+	private acquireClient(discoveringAtStartup = false): Promise<McpClient> {
 		if (this.closed || this.memoryRelease)
 			return Promise.reject(new Error(`MCP server "${this.entry.name}" is shut down`));
 		// A refused idle close keeps the server off (F12): the old helper may still be running.
@@ -480,7 +498,10 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		if (this.client?.connectionState === "connected") return Promise.resolve(this.client);
 		// Publish before the first synchronous change callback can reenter discovery.
 		this.opening ??= Promise.resolve()
-			.then(() => (this.closingIdle ? this.closingIdle.then(() => this.open()) : this.open()))
+			.then(async () => {
+				if (this.closingIdle) await this.closingIdle;
+				return this.open(discoveringAtStartup);
+			})
 			.finally(() => {
 				this.opening = undefined;
 			});
@@ -559,12 +580,15 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 
 	/** Connect again with fresh credentials, for example after signing in. */
 	async reconnect(): Promise<void> {
-		const end = this.beginOperation();
+		const end = this.beginOperation(true);
 		try {
 			await this.opening?.catch(() => undefined);
 			// A refused idle close is retried here; only a proven close releases the latch (F12).
 			await this.releaseIdleCloseLatch();
-			if (this.client) await this.dropClient(this.client);
+			if (this.client) {
+				const exclusive = this.inflight === 1 && this.memoryOwners.size === 1 && this.pendingClosures.size === 0;
+				await this.dropClient(this.client, exclusive);
+			}
 			await this.acquireClient();
 		} finally {
 			end();
@@ -601,9 +625,11 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		this.onChange?.(this);
 	}
 
-	private async dropClient(client: McpClient): Promise<void> {
+	private async dropClient(client: McpClient, exclusiveReconnect = false): Promise<void> {
 		if (this.client === client) {
-			this.ownershipKnown = false;
+			// A single owner keeps its known ownership only across an orderly reconnect.
+			// A refused close still marks ownership unknown in closeClientOnce.
+			if (!exclusiveReconnect) this.ownershipKnown = false;
 			this.client = undefined;
 		}
 		await this.closeClientOnce(client).catch(() => undefined);
@@ -635,7 +661,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		return closing;
 	}
 
-	private async open(): Promise<McpClient> {
+	private async open(discoveringAtStartup: boolean): Promise<McpClient> {
 		if (this.closed) throw new Error("MCP server is shut down");
 		this.state = "connecting";
 		this.changed();
@@ -643,7 +669,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		for (let attempt = 0; ; attempt++) {
 			this.stderrTail = undefined;
 			try {
-				return await this.connectOnce();
+				return await this.connectOnce(discoveringAtStartup);
 			} catch (error) {
 				const delay = retries[attempt];
 				if (this.closed || delay === undefined || !isTransientError(error)) {
@@ -655,7 +681,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		}
 	}
 
-	private async connectOnce(): Promise<McpClient> {
+	private async connectOnce(discoveringAtStartup: boolean): Promise<McpClient> {
 		const client = new McpClient({
 			name: "pi",
 			version: VERSION,
@@ -670,7 +696,9 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		this.shutdown.signal.addEventListener("abort", closeClient, { once: true });
 		let transport: McpTransport | undefined;
 		try {
-			transport = this.createTransport(this.entry, this.cwd, this.authProvider);
+			// A startup cache miss is eager discovery, even for a server configured as lazy.
+			const launchedEntry = (discoveringAtStartup ? undefined : this.resolveSpawnEntry?.()) ?? this.entry;
+			transport = this.createTransport(launchedEntry, this.cwd, this.authProvider);
 			await client.connect(transport);
 			client.onNotification("notifications/tools/list_changed", () => {
 				void this.refreshTools(client);
@@ -683,13 +711,14 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 			if (client.connectionState !== "connected") throw new Error("connection closed during setup");
 			this.client = client;
 			this.clientTransports.set(client, transport);
+			this.launchedEntry = launchedEntry;
 			this.tools = tools;
 			this.hasResources = client.serverCapabilities?.resources !== undefined;
 			this.instructions = client.instructions?.trim() || undefined;
 			this.state = "connected";
 			this.error = undefined;
 			this.touchIdle();
-			this.onTools(this);
+			this.onTools(this, launchedEntry);
 			this.changed();
 			return client;
 		} catch (error) {
@@ -732,7 +761,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 			const tools = await client.listTools();
 			if (this.client !== client || this.closed) return;
 			this.tools = tools;
-			this.onTools(this);
+			this.onTools(this, this.launchedEntry);
 		} catch (error) {
 			if (!this.closed) this.error = `Failed to refresh tools: ${errorMessage(error)}`;
 		} finally {

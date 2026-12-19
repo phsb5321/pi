@@ -572,7 +572,8 @@ class ModelsImpl implements MutableModels {
 
 	async refresh(options: ModelsRefreshOptions = {}): Promise<ModelsRefreshResult> {
 		const allowNetwork = options.allowNetwork ?? true;
-		const callerSignal = operationSignal(options.signal);
+		const requestedSignal = options.signal;
+		const callerSignal = operationSignal(requestedSignal);
 		const errors = new Map<string, Error>();
 		if (callerSignal.aborted) return { aborted: true, errors };
 		const selected = options.providers ? new Set(options.providers) : undefined;
@@ -584,7 +585,7 @@ class ModelsImpl implements MutableModels {
 		const refresh = Promise.all(
 			refreshable.map(async (provider) => {
 				const { generation, controller } = this.beginProviderRefresh(provider.id);
-				const signal = AbortSignal.any([callerSignal, controller.signal]);
+				const signal = requestedSignal ? AbortSignal.any([requestedSignal, controller.signal]) : controller.signal;
 				const operation = (async () => {
 					let storedCredential: Credential | undefined;
 					let credentialError: unknown;
