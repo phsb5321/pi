@@ -31,7 +31,7 @@
  * ponytail: one bash tool per seat carries the spawn hook. MCP, skills and packages load as in a
  * standalone Pi. There is no transcript lock against a standalone Pi on the same file.
  */
-import { chmodSync, existsSync, mkdirSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
@@ -44,6 +44,7 @@ import {
 } from "@earendil-works/pi-ai/compat";
 import { getAgentDir } from "../../config.ts";
 import type { ToolDefinition } from "../../core/extensions/index.ts";
+import { disableExtensionTranspileCache } from "../../core/extensions/loader.ts";
 import { ModelRuntime, type SharedProviderAuthority } from "../../core/model-runtime.ts";
 import { DefaultResourceLoader } from "../../core/resource-loader.ts";
 import { createAgentSession } from "../../core/sdk.ts";
@@ -51,6 +52,7 @@ import { SessionManager } from "../../core/session-manager.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
 import { bindSharedExtensions, SharedSessionHost } from "../../core/shared-session-host.ts";
 import { createBashToolDefinition } from "../../core/tools/bash.ts";
+import { prepareHostDirectory, prepareScratchParent } from "../../core/trusted-directory.ts";
 import { builtInExtensions } from "../../extensions/index.ts";
 import { initTheme } from "../interactive/theme/theme.ts";
 import { PilotOpener, type PilotOpenRequest, type PilotSessionPlan } from "./pilot-opener.ts";
@@ -116,6 +118,8 @@ export interface PilotPlanDependencies {
 export interface PilotHostOptions {
 	/** Default `$XDG_RUNTIME_DIR/pi-shared-host`. Owner-only; holds `host.sock`, its lock and the grants. */
 	readonly socketDir?: string;
+	/** The parent of the per-seat scratch roots. Default `<state home>/pi-shared-host/scratch` (disk, not `$XDG_RUNTIME_DIR`); a custom path must already exist and be trusted. */
+	readonly scratchDir?: string;
 	/** The only directory tree whose session files this host serves. */
 	readonly sessionsDir: string;
 	readonly agentDir?: string;
@@ -363,11 +367,9 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 	const log = options.log ?? (() => {});
 	// The host renders every pane's screen; the theme is host-wide, like InteractiveMode's.
 	initTheme("dark");
-	const runtimeDir = process.env.XDG_RUNTIME_DIR;
-	const socketDir = options.socketDir ?? (runtimeDir ? join(runtimeDir, "pi-shared-host") : undefined);
-	if (!socketDir) throw new Error("The shared pilot host needs socketDir or XDG_RUNTIME_DIR");
-	mkdirSync(socketDir, { recursive: true, mode: 0o700 });
-	chmodSync(socketDir, 0o700);
+	// Fail closed BEFORE anything is created, chmod'ed or removed: a custom socketDir must already exist and be trusted.
+	const socketDir = prepareHostDirectory(options.socketDir, process.env.XDG_RUNTIME_DIR, "pi-shared-host");
+	const scratchParent = prepareScratchParent(options.scratchDir);
 	const socketPath = join(socketDir, "host.sock");
 	const grantDir = join(socketDir, "grants");
 	const agentDir = resolve(options.agentDir ?? getAgentDir());
@@ -396,7 +398,15 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 		extensionPaths: [...(options.extensionPaths ?? [])],
 	};
 	const plan = options.plan ?? planPilotSession;
-	const host = new SharedSessionHost({ isolateApiProviders: true });
+	// The jiti disk cache is off in a shared host: its directory follows a TMPDIR that seats can re-point and holds unauthenticated code.
+	disableExtensionTranspileCache();
+	// Every seat gets a private scratch root under the host's own 0700 directory; the host's process.env is never written.
+	const host = new SharedSessionHost({
+		isolateApiProviders: true,
+		seatScratchParent: scratchParent,
+		onScratchLeft: (clientId, root, note) =>
+			log(`scratch root of ${clientId} left in place for the reaper (${root})${note ? `: ${note}` : ""}`),
+	});
 	const opener = new PilotOpener(
 		{
 			sessionsDir: options.sessionsDir,

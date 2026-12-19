@@ -67,7 +67,7 @@ async function rig(mode: Mode | "abandoned-await"): Promise<Rig> {
 	const dir = join(root, "seat");
 	const grants = join(root, "grants");
 	mkdirSync(dir, { recursive: true });
-	mkdirSync(grants, { recursive: true });
+	mkdirSync(grants, { mode: 0o700 }); // listen no longer chmods a grants directory it did not create
 	const socketPath = join(root, "h.sock");
 	let attached = false;
 	let ready = mode !== "abandoned-await";

@@ -22,6 +22,12 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { createApiProviderScope } from "@earendil-works/pi-ai/compat";
 import type { Editor } from "@earendil-works/pi-tui";
 import type { AgentSession, AgentSessionEvent } from "./agent-session.ts";
+import {
+	createRecordedSeatScratch,
+	ensurePrivateDirectory,
+	recordSeatScratch,
+	SEAT_SCRATCH_ENV_KEYS,
+} from "./seat-scratch.ts";
 import type { SessionEntry } from "./session-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "./slash-commands.ts";
 import type { BashSpawnHook } from "./tools/bash.ts";
@@ -162,6 +168,10 @@ interface HostedClient {
 	inputs: number;
 	reloadState: "ready" | "reloading" | "failed";
 	readonly run: <T>(action: () => T) => T;
+	/** Removes this seat's private scratch root; a no-op when the host gives seats none. */
+	readonly releaseScratch: () => void;
+	/** Set, before any await, when the host starts releasing this client: from then on it can be neither attached nor released again. */
+	releasing?: Promise<void>;
 	readonly secretDigest: Buffer;
 	readonly context: SharedClientContext;
 	readonly session: SharedHostedSession;
@@ -176,6 +186,16 @@ export interface SharedSessionHostOptions {
 	isolateApiProviders?: boolean;
 	/** A listener threw. Delivery to other listeners and the session's run continue. */
 	onListenerError?: (clientId: string, error: unknown) => void;
+	/** A seat was released; its scratch root is LEFT in place (the host never removes one). `note` names a failure to record the release. */
+	onScratchLeft?: (clientId: string, root: string, note?: string) => void;
+	/**
+	 * Host-owned absolute directory (created 0700 if missing) under which every seat gets its own private scratch root. The root
+	 * is published as TMPDIR, PI_SCRATCH_DIR and PI_ARTIFACT_ROOT in that seat's env and in the env of the tools it spawns, and is
+	 * recorded in `<parent>/ledger.jsonl` and NEVER removed by the host (marked "released" when the seat is released). The host's own
+	 * process.env is never written. Distinct roots, not a security boundary: two seats of one OS user can still read each other's roots. Unset: seats keep the
+	 * env their pane sent.
+	 */
+	seatScratchParent?: string;
 }
 
 const EVENT_BUFFER_LIMIT = 10_000;
@@ -338,8 +358,11 @@ export class SharedSessionHost {
 	private closed = false;
 	private closing: Promise<void> | undefined;
 
+	private readonly scratchParent: string | undefined;
+
 	constructor(options: SharedSessionHostOptions = {}) {
 		this.options = options;
+		this.scratchParent = options.seatScratchParent ? ensurePrivateDirectory(options.seatScratchParent) : undefined;
 	}
 
 	/** Registers a client and opens its session. Resolves to the session id. */
@@ -368,7 +391,22 @@ export class SharedSessionHost {
 		const { clientId, secret, cwd } = registration;
 		const env: Record<string, string> = {};
 		for (const [key, value] of Object.entries(registration.env)) if (value !== undefined) env[key] = value;
+		const scratchParent = this.scratchParent;
+		const scratchRoot = scratchParent ? createRecordedSeatScratch(scratchParent, clientId) : undefined;
+		// The seat's own root replaces whatever the pane sent: a pane's TMPDIR names the pane's machine, not this host.
+		if (scratchRoot) for (const key of SEAT_SCRATCH_ENV_KEYS) env[key] = scratchRoot.root;
 		Object.freeze(env);
+		// The root is never removed here: the release is recorded and the root is left (a failure to record is reported, not fatal).
+		const dropScratch = (): void => {
+			if (!scratchParent || !scratchRoot) return;
+			let note: string | undefined;
+			try {
+				recordSeatScratch(scratchParent, scratchRoot, "released");
+			} catch (error) {
+				note = `release not recorded: ${(error as Error).message}`;
+			}
+			this.options.onScratchLeft?.(clientId, scratchRoot.root, note);
+		};
 		let sessionId: string | undefined;
 		const spawnHook: BashSpawnHook = (spawn) => {
 			const sessionEnv = Object.fromEntries(
@@ -389,7 +427,13 @@ export class SharedSessionHost {
 			requestUI: (question: SharedUiQuestion) => this.askUI(clientId, question),
 		});
 		// Keep the one-shot registration out of the long-lived spawn and event closures.
-		const session = await run(registration.open.bind(registration, context));
+		let session: SharedHostedSession;
+		try {
+			session = await run(registration.open.bind(registration, context));
+		} catch (error) {
+			dropScratch();
+			throw error;
+		}
 		sessionId = session.sessionManager.getSessionId();
 		const owner = [...this.clients.values()].find((client) => client.session.sessionId === sessionId);
 		const refusal = this.closed
@@ -399,11 +443,18 @@ export class SharedSessionHost {
 				: session.sessionManager.getCwd() !== cwd
 					? `Shared client ${clientId} session cwd mismatch`
 					: undefined;
-		if (refusal) return run(() => rejectSharedSession(session, new Error(refusal)));
+		if (refusal) {
+			try {
+				return await run(() => rejectSharedSession(session, new Error(refusal)));
+			} finally {
+				dropScratch();
+			}
+		}
 		const hosted: HostedClient = {
 			inputs: 0,
 			reloadState: "ready",
 			run,
+			releaseScratch: dropScratch,
 			secretDigest: digest(secret),
 			context,
 			session,
@@ -469,6 +520,8 @@ export class SharedSessionHost {
 		const matches = timingSafeEqual(hosted?.secretDigest ?? UNKNOWN_CLIENT_DIGEST, digest(credentials.secret));
 		// Same refusal and the same work for an unknown client and a wrong secret.
 		if (!hosted || !matches) throw new Error("Shared client identity refused");
+		// A client that is being released can never be attached: its session is about to be disposed and its scratch root removed.
+		if (hosted.releasing) throw new Error(`Shared client ${credentials.clientId} is being released`);
 		if (hosted.current) throw new Error(`Shared client ${credentials.clientId} is already attached`);
 		const { session, context, run } = hosted;
 		// An assignment may have changed since the opener checked it and issued the grant.
@@ -636,6 +689,39 @@ export class SharedSessionHost {
 		return this.closing;
 	}
 
+	/**
+	 * Releases ONE client: its session is disposed and its scratch root removed (or left, with the reason, while a process holds it).
+	 * Nothing else is touched. Refused while a pane is attached.
+	 */
+	async unregister(clientId: string): Promise<void> {
+		const hosted = this.clients.get(clientId);
+		if (!hosted) throw new Error(`Shared client ${clientId} is not registered`);
+		if (hosted.releasing) return hosted.releasing; // a release is under way: same outcome, not a second one
+		if (hosted.current) throw new Error(`Shared client ${clientId} is attached; detach it first`);
+		await this.releaseClient(clientId, hosted);
+	}
+
+	/**
+	 * The one release of a client. `releasing` is set synchronously, before the first await, so an attach or a second release that
+	 * arrives while this one waits sees it. The promise is kept when it rejects: the client stays RELEASING (never attachable
+	 * again) and every caller gets that same outcome. The host does not retry a failed release.
+	 */
+	private releaseClient(clientId: string, hosted: HostedClient): Promise<void> {
+		hosted.releasing ??= (async () => {
+			this.refusePendingUI(hosted, "Shared client is released");
+			await hosted.run(async () => {
+				hosted.unsubscribe();
+				await hosted.session.waitForIdle();
+				await disposeSharedSession(hosted.session);
+			});
+			hosted.draft = undefined;
+			// Only after the session is released: a tool of this seat may still have been writing into its root.
+			hosted.releaseScratch();
+			this.clients.delete(clientId);
+		})();
+		return hosted.releasing;
+	}
+
 	private async closeNow(): Promise<void> {
 		await Promise.allSettled(this.pending);
 		const failures: unknown[] = [...this.failedReleases.values()];
@@ -645,14 +731,7 @@ export class SharedSessionHost {
 					hosted.current.cursor = tailOf(hosted.session);
 					hosted.current = undefined;
 				}
-				this.refusePendingUI(hosted, "Shared host is closed");
-				await hosted.run(async () => {
-					hosted.unsubscribe();
-					await hosted.session.waitForIdle();
-					await disposeSharedSession(hosted.session);
-				});
-				hosted.draft = undefined;
-				this.clients.delete(clientId);
+				await this.releaseClient(clientId, hosted);
 			} catch (error) {
 				// Unknown release is not success. Still drain the other clients.
 				failures.push(error);

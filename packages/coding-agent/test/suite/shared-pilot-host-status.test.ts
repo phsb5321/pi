@@ -2,7 +2,9 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { leaveStaleSocket } from "../fixtures/stale-unix-socket.ts";
 import {
+	expectAlreadyServed,
 	hostArgs,
 	makeRoot,
 	makeSeat,
@@ -17,14 +19,14 @@ import {
 vi.setConfig({ testTimeout: 180_000, hookTimeout: 120_000 });
 
 describe("shared pilot host: pi shared-host", () => {
-	const cleanups: Array<() => void | Promise<void>> = [];
+	const teardown: Array<() => void | Promise<void>> = [];
 	afterEach(async () => {
-		while (cleanups.length > 0) await cleanups.pop()?.();
+		while (teardown.length > 0) await teardown.pop()?.();
 	});
 
-	function newSeat(): Seat {
+	function seatOf(): Seat {
 		const root = makeRoot();
-		cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+		teardown.push(() => rmSync(root, { recursive: true, force: true }));
 		return makeSeat(root, "a");
 	}
 
@@ -34,9 +36,9 @@ describe("shared pilot host: pi shared-host", () => {
 	}
 
 	it("starts the host, which answers a status call; a second start reports it served and replaces nothing", async () => {
-		const seat = newSeat();
+		const seat = seatOf();
 		const host = await startHost(seat, { faux: true });
-		cleanups.push(() => host.stop());
+		teardown.push(() => host.stop());
 		expect(host.start.stdout).toContain(`listening ${host.socketPath}`);
 		const first = await host.status();
 		expect(first.seats).toEqual([]);
@@ -48,12 +50,9 @@ describe("shared pilot host: pi shared-host", () => {
 		expect(statSync(join(seat.socketDir, "grants")).mode & 0o777).toBe(0o700);
 		expect(statSync(host.socketPath).mode & 0o777).toBe(0o600);
 		expect(statSync(`${host.socketPath}.lock`).mode & 0o777).toBe(0o600);
-		expect(readFileSync(`${host.socketPath}.lock`, "utf8")).toBe(String(first.pid));
+		expect(readFileSync(`${host.socketPath}.lock`, "utf8")).toMatch(new RegExp(`^${first.pid} \\d+\\n$`)); // pid and start time
 
-		const again = pi(hostArgs(seat, { faux: true }), seat.env({}), seat.cwd);
-		expect(again.code).toBe(0);
-		expect(again.stdout).toContain("already served");
-		expect((await host.status()).pid).toBe(first.pid);
+		await expectAlreadyServed(seat, host, first.pid);
 
 		await host.stop();
 		expect(existsSync(host.socketPath)).toBe(false);
@@ -61,7 +60,7 @@ describe("shared pilot host: pi shared-host", () => {
 	});
 
 	it("prints usage and exits 64 without --sessions", async () => {
-		const seat = newSeat();
+		const seat = seatOf();
 		const run = pi(["shared-host", "--socket-dir", seat.socketDir], seat.env({}), seat.cwd);
 		expect(run.code).toBe(64);
 		expect(run.stderr).toContain("--sessions");
@@ -69,7 +68,7 @@ describe("shared pilot host: pi shared-host", () => {
 	});
 
 	it("refuses to start without an owner authority module", async () => {
-		const seat = newSeat();
+		const seat = seatOf();
 		const run = pi(
 			["shared-host", "--sessions", seat.sessionDir, "--socket-dir", seat.socketDir, "--agent-dir", seat.agentDir],
 			seat.env({}),
@@ -82,21 +81,21 @@ describe("shared pilot host: pi shared-host", () => {
 	});
 
 	it("replaces the lock of a dead host and removes the socket it left", async () => {
-		const seat = newSeat();
+		const seat = seatOf();
 		// A host that was killed left its socket file and a lock that names a dead pid.
-		writeFileSync(join(seat.socketDir, "host.sock"), "not a socket");
-		writeFileSync(join(seat.socketDir, "host.sock.lock"), String(deadPid()));
+		leaveStaleSocket(join(seat.socketDir, "host.sock"));
+		writeFileSync(join(seat.socketDir, "host.sock.lock"), `${deadPid()} 1\n`);
 		const host = await startHost(seat, { faux: true });
-		cleanups.push(() => host.stop());
+		teardown.push(() => host.stop());
 		expect(host.start.stdout).toContain("listening");
 		const owner = await host.pid();
 		expect(running(owner)).toBe(true);
-		expect(readFileSync(join(seat.socketDir, "host.sock.lock"), "utf8")).toBe(String(owner));
+		expect(readFileSync(join(seat.socketDir, "host.sock.lock"), "utf8")).toMatch(new RegExp(`^${owner} \\d+\\n$`));
 	});
 
 	it("refuses a socket path whose lock names a live host", async () => {
-		const seat = newSeat();
-		writeFileSync(join(seat.socketDir, "host.sock.lock"), String(process.pid));
+		const seat = seatOf();
+		writeFileSync(join(seat.socketDir, "host.sock.lock"), `${process.pid} 1\n`);
 		const run = pi(hostArgs(seat, { faux: true }), seat.env({}), seat.cwd);
 		expect(run.code).toBe(70);
 		expect(run.stderr).toContain("exited 1 before it listened");
@@ -104,11 +103,11 @@ describe("shared pilot host: pi shared-host", () => {
 		expect(readFileSync(join(seat.socketDir, "host.log"), "utf8")).toContain(`is held by pid ${process.pid}`);
 		expect(existsSync(join(seat.socketDir, "host.sock"))).toBe(false);
 		// The lock of the live owner is untouched.
-		expect(readFileSync(join(seat.socketDir, "host.sock.lock"), "utf8")).toBe(String(process.pid));
+		expect(readFileSync(join(seat.socketDir, "host.sock.lock"), "utf8")).toBe(`${process.pid} 1\n`);
 	});
 
 	it("refuses an unknown extension set before it listens", async () => {
-		const seat = newSeat();
+		const seat = seatOf();
 		const run = pi(
 			[
 				"shared-host",

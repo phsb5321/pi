@@ -41,6 +41,25 @@ import type {
 
 const require = createRequire(import.meta.url);
 
+/**
+ * jiti's transpile cache. A standalone Pi leaves it at jiti's default (`os.tmpdir()/jiti`, or off when JITI_FS_CACHE / JITI_CACHE say
+ * so). A SHARED HOST turns the disk cache OFF (`disableExtensionTranspileCache`, called once by the pilot host): jiti chooses the
+ * directory at every createJiti call from `os.tmpdir()`, which follows process.env.TMPDIR, and a shared host's seats run as one OS user
+ * with tools that can write anywhere that user can, so no cache directory could be trusted (the cache holds executable code and its keys
+ * do not authenticate it) nor kept out of a seat's scratch root. The price is that every seat transpiles its extensions again on each
+ * load; see RS5-A/RESULT.md for the measured cost.
+ */
+let transpileCacheOff = false;
+
+export function disableExtensionTranspileCache(): void {
+	transpileCacheOff = true;
+}
+
+/** What to hand to jiti: nothing (its default) or `fsCache: false`. */
+export function extensionTranspileCacheOption(): { fsCache: false } | Record<string, never> {
+	return transpileCacheOff ? { fsCache: false } : {};
+}
+
 const isNodeSeaBinary =
 	("sea" in process.features && process.features.sea === true) ||
 	process.getBuiltinModule("node:sea")?.isSea() === true;
@@ -607,6 +626,7 @@ async function loadExtensionModule(extensionPath: string, cacheToken?: Extension
 			: { alias: getAliases() };
 	const jiti = createJitiImpl(import.meta.url, {
 		moduleCache: false,
+		...extensionTranspileCacheOption(),
 		...resolutionOptions,
 	});
 
