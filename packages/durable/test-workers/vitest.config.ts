@@ -8,7 +8,8 @@ const source = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 export default defineConfig({
 	root: source("."),
 	plugins: [cloudflareTest({ wrangler: { configPath: source("./wrangler.jsonc") } })],
-	test: { include: ["*.test.ts"] },
+	// CI only: the shared runner is slower than the 5000 ms default allows (run 655: one eviction test needed more on every attempt).
+	test: { include: ["*.test.ts"], testTimeout: process.env.CI ? 30000 : 5000 },
 	resolve: {
 		conditions: ["source"],
 		alias: [

@@ -782,7 +782,8 @@ export async function loadExtensionsCached(
 	eventBus?: EventBus,
 	runtime?: ExtensionRuntime,
 ): Promise<LoadExtensionsResult> {
-	return loadExtensionsInternal(paths, cwd, eventBus, runtime, true);
+	// In a shared host, even sessions in the same cwd must not reuse a factory's module state.
+	return loadExtensionsInternal(paths, cwd, eventBus, runtime, !transpileCacheOff);
 }
 
 function isExtensionFile(name: string): boolean {

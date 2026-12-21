@@ -7,10 +7,19 @@ import {
 	disableExtensionTranspileCache,
 	extensionTranspileCacheOption,
 	loadExtensions,
+	loadExtensionsCached,
 } from "../src/core/extensions/loader.ts";
 
 // The bundled modules are not what this test is about, and they pull in the whole workspace (generated model data included).
 vi.mock("../src/core/extensions/virtual-modules.ts", () => ({ VIRTUAL_MODULES: {} }));
+
+// The counting extension below writes here at module scope, so the counts show how often jiti evaluated it.
+type ModuleCounts = { loads?: number; factories?: number };
+
+function moduleCounts(): ModuleCounts | undefined {
+	return (globalThis as typeof globalThis & { __transpileCacheModuleCounts?: ModuleCounts })
+		.__transpileCacheModuleCounts;
+}
 
 // RS1 (shared-host start stall) and RS5-A item 3. A shared host runs many seats in one process and an extension may re-point
 // process.env.TMPDIR per seat. jiti's default transpile cache (os.tmpdir()/jiti) then landed in an arbitrary seat's scratch root, and
@@ -21,6 +30,7 @@ describe("extension transpile cache", () => {
 	let firstTmp: string;
 	let seatTmp: string;
 	let extension: string;
+	let counting: string;
 
 	beforeEach(() => {
 		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-transpile-cache-"));
@@ -34,11 +44,21 @@ describe("extension transpile cache", () => {
 			'export default function (pi: any) { pi.registerCommand("x", { handler: async () => {} }); }\n',
 		);
 		vi.stubEnv("TMPDIR", firstTmp);
+		counting = path.join(tempDir, "counting.ts");
+		fs.writeFileSync(
+			counting,
+			`const counts = (globalThis.__transpileCacheModuleCounts ??= {});
+counts.loads = (counts.loads ?? 0) + 1;
+export default function () { counts.factories = (counts.factories ?? 0) + 1; }
+`,
+		);
 	});
 
 	afterEach(() => {
 		vi.unstubAllEnvs();
 		clearExtensionCache();
+		delete (globalThis as typeof globalThis & { __transpileCacheModuleCounts?: ModuleCounts })
+			.__transpileCacheModuleCounts;
 		fs.rmSync(tempDir, { recursive: true, force: true });
 	});
 
@@ -52,6 +72,10 @@ describe("extension transpile cache", () => {
 		expect(extensionTranspileCacheOption()).toEqual({});
 		await load();
 		expect(fs.readdirSync(firstTmp)).toEqual(["jiti"]); // jiti's own default, in the current TMPDIR
+		// Standalone keeps the same-cwd reuse: one evaluation, one factory run per load.
+		await loadExtensionsCached([counting], tempDir);
+		await loadExtensionsCached([counting], tempDir);
+		expect(moduleCounts()).toEqual({ loads: 1, factories: 2 });
 	});
 
 	it("writes no cache anywhere once the host has turned it off, whatever TMPDIR becomes", async () => {
@@ -71,5 +95,20 @@ describe("extension transpile cache", () => {
 		expect(extensionTranspileCacheOption()).toEqual({ fsCache: false });
 		await load();
 		expect(fs.readdirSync(firstTmp)).toEqual([]);
+	});
+
+	// pedro/pi#64. Two hosted sessions in one working directory started their extension counters at 1,2,1: the same-cwd
+	// factory cache handed the second session the module the first one had evaluated, module state included. Once the host
+	// has turned the cache off, a cached load must evaluate the module again. Standalone reuse is covered by
+	// test/suite/regressions/extension-factory-cache.test.ts.
+	it("evaluates the module again for same-cwd cached loads once the host has turned the cache off", async () => {
+		disableExtensionTranspileCache();
+
+		const first = await loadExtensionsCached([counting], tempDir);
+		const second = await loadExtensionsCached([counting], tempDir);
+
+		expect(first.errors).toEqual([]);
+		expect(second.errors).toEqual([]);
+		expect(moduleCounts()).toEqual({ loads: 2, factories: 2 });
 	});
 });
