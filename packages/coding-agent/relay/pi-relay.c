@@ -3,7 +3,7 @@
  * Attach:  pi-relay <socket> <grant-file>
  * Open:    pi-relay open <socket> <session-file> [--model <provider/model[:thinking]>] [--wait <ms>]
  *
- * "open" sends one line, "open " + JSON {sessionFile, cwd, env, model}, built from this process's
+ * "open" sends one line, "open " + JSON {sessionFile, cwd, env, model?}, built from this process's
  * own environment: the environment standalone Pi would have had. The host answers "ok <grant-file>"
  * or "refused <reason>" and closes. The grant is then used exactly like the attach form.
  *
@@ -140,13 +140,11 @@ static char *open_session(const char *socket_path, const char *session_file, con
 	bad = bad || buf_add_json(&request, session_file);
 	bad = bad || buf_addz(&request, "\",\"cwd\":\"");
 	bad = bad || buf_add_json(&request, cwd);
-	bad = bad || buf_addz(&request, "\",\"model\":");
 	if (model) {
-		bad = bad || buf_add(&request, "\"", 1);
+		bad = bad || buf_addz(&request, "\",\"model\":\"");
 		bad = bad || buf_add_json(&request, model);
-		bad = bad || buf_add(&request, "\"", 1);
-	} else bad = bad || buf_addz(&request, "null");
-	bad = bad || buf_addz(&request, ",\"env\":{");
+	}
+	bad = bad || buf_addz(&request, "\",\"env\":{");
 	for (char **entry = environ; *entry && !bad; entry++) {
 		const char *eq = strchr(*entry, '=');
 		char *key;

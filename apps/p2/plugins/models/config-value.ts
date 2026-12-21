@@ -4,16 +4,18 @@
  * Used by auth-storage.ts and model-registry.ts.
  */
 
-import { getTemplateEnvVarNames, parseConfigValueReference, resolveHeaderValues, renderConfigTemplate } from "@earendil-works/pi-ai/utils/config-template";
 import { execSync } from "node:child_process";
+import {
+	getTemplateEnvVarNames,
+	parseConfigValueReference,
+	renderConfigTemplate,
+	resolveHeaderValues,
+} from "@earendil-works/pi-ai/utils/config-template";
 import { processLogs } from "@p2/app/v1/node";
 
 function resolveEnvConfigValue(name: string, env?: Record<string, string>): string | undefined {
 	return env?.[name] || process.env[name] || undefined;
 }
-
-
-
 
 export function getConfigValueEnvVarNames(config: string): string[] {
 	const reference = parseConfigValueReference(config);
@@ -52,7 +54,9 @@ function executeCommandUncached(commandConfig: string): string | undefined {
 export function resolveConfigValueUncached(config: string, env?: Record<string, string>): string | undefined {
 	const reference = parseConfigValueReference(config);
 	const resolved =
-		reference.type === "command" ? executeCommandUncached(reference.config) : renderConfigTemplate(reference.parts, (name) => resolveEnvConfigValue(name, env));
+		reference.type === "command"
+			? executeCommandUncached(reference.config)
+			: renderConfigTemplate(reference.parts, (name) => resolveEnvConfigValue(name, env));
 	// Protect actual values, not only their environment/template/command references in the config files.
 	if (resolved !== undefined) processLogs.redactor.addSecret(resolved);
 	return resolved;
@@ -87,5 +91,7 @@ export function resolveHeadersOrThrow(
 	description: string,
 	env?: Record<string, string>,
 ): Record<string, string> | undefined {
-	return resolveHeaderValues(headers, (key, value) => resolveConfigValueOrThrow(value, `${description} header "${key}"`, env));
+	return resolveHeaderValues(headers, (key, value) =>
+		resolveConfigValueOrThrow(value, `${description} header "${key}"`, env),
+	);
 }

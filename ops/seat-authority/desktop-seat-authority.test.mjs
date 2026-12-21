@@ -6,16 +6,15 @@ import {
 	chmodSync,
 	lstatSync,
 	mkdirSync,
-	mkdtempSync,
 	readFileSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { makeTrustedRoot } from "../../packages/coding-agent/test/fixtures/trusted-root.ts";
 import { loadSeatAuthority } from "./desktop-seat-authority.mjs";
 
 assert(process.env.PI_OFFLINE === "1", "Run the package test offline");
@@ -26,7 +25,7 @@ const source = fileURLToPath(new URL("./desktop-seat-authority.mjs", import.meta
 const importPackage = (path) => import(pathToFileURL(join(pkg, path)).href);
 
 function setup(t) {
-	const root = mkdtempSync(join(tmpdir(), "seat-authority-"));
+	const root = makeTrustedRoot("seat-authority-");
 	const assignments = join(root, "assignments");
 	const sessions = join(root, "sessions");
 	const agentDir = join(root, "agent");
@@ -293,6 +292,7 @@ test(
 		const symlink = join(f.root, "host-entry");
 		symlinkSync(hostEntry, symlink);
 		const socketDir = join(f.root, "socket");
+		mkdirSync(socketDir, { mode: 0o700 });
 		const child = spawn(
 			process.execPath,
 			[
@@ -326,9 +326,22 @@ test(
 		});
 		try {
 			await ready;
-			const socket = lstatSync(join(socketDir, "host.sock"));
+			const socketPath = join(socketDir, "host.sock");
+			const socket = lstatSync(socketPath);
 			assert.ok(socket.isSocket());
 			assert.equal(socket.mode & 0o777, 0o600);
+
+			// Without --model the relay must still reach the owner, not fail request parsing.
+			const file = join(f.sessions, "unassigned.jsonl");
+			const relay = spawnSync(join(pkg, "dist/relay/pi-relay"), ["open", socketPath, file], {
+				cwd: f.cwd,
+				env: {},
+				encoding: "utf8",
+				timeout: 5000,
+			});
+			assert.equal(relay.status, 77, relay.stderr);
+			assert.match(relay.stderr, /no owner binding for this seat/);
+			assert.throws(() => lstatSync(file), { code: "ENOENT" });
 		} finally {
 			clearTimeout(timer);
 			child.kill("SIGTERM");
