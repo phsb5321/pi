@@ -69,8 +69,22 @@ function renderSourceLines(frame: LayoutFrame, scrollView: ScrollView): readonly
 	const node = getLayoutNode(box.component);
 	if (node?.type !== "scroll") return undefined;
 	const content = node.component;
+	const width = node.state.getContentWidth(frame.width);
+	// Windowed content (rows built only near the viewport) renders its own source without a cache reset.
+	const source = (content as { renderSource?: (width: number) => readonly string[] }).renderSource;
+	if (typeof source === "function") return source.call(content, width);
 	invalidateRenderCaches(content);
-	return content.render(node.state.getContentWidth(frame.width));
+	return content.render(width);
+}
+
+/**
+ * Source lines for a whole scroll view (search, prompt jumps). Passes the frame lines through
+ * unless they hold evicted non-blank stub rows; only then are real lines materialized.
+ */
+export function resolveScrollSourceLines(frame: LayoutFrame, scrollView: ScrollView): readonly string[] | undefined {
+	const frameLines = getScrollViewBox(frame, scrollView)?.scrollContentLines;
+	if (!frameLines || !frameLines.includes(STUB_ROW)) return frameLines;
+	return resolveSelectionSourceLines(frame, scrollView, 0, frameLines.length - 1);
 }
 
 /**

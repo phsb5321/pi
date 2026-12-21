@@ -154,6 +154,10 @@ export class ToolExecutionComponent extends Container {
 		// clearing only the components would reuse a dropped Image as undefined.
 		this.imageSources = [];
 		this.clearImageChildren();
+		// The next paint rebuilds the caches from the call and result. Without this a plain
+		// re-render (a scroll, a theme change, a windowed row coming back) paints the row
+		// without its images until some update arrives.
+		this.argsPending = true;
 	}
 
 	private clearImageChildren(): void {
