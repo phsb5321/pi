@@ -413,6 +413,8 @@ class LruSession {
 	async evict(): Promise<boolean> {
 		const live = this.live;
 		if (!live || this.closed || this.eviction || this.busy > 0 || this.loading || !live.session.isIdle) return false;
+		// `busy` covers prompts from a pane. A run that an extension started settles without it.
+		if (live.session.isSettling) return false;
 		const manager = live.session.sessionManager;
 		const entries = manager.getEntries();
 		const last = entries.at(-1)?.id;

@@ -13,6 +13,7 @@
  * Modes use this class and add their own I/O layer on top.
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync } from "node:fs";
 import { basename, dirname } from "node:path";
 import {
@@ -471,6 +472,10 @@ export class AgentSession {
 	private _isBeforeSettle = false;
 	private _abortDuringBeforeSettle = false;
 	private _isEmittingAgentSettled = false;
+	/** Settlements in progress: the settled hooks and the prompts they deferred, which settle in turn. */
+	private _settlementDepth = 0;
+	/** Set for code that a settlement runs, which therefore cannot wait for that settlement to end. */
+	private readonly _insideSettlement = new AsyncLocalStorage<true>();
 	private readonly _deferredSettledActions: Array<() => Promise<void>> = [];
 
 	private _resourceLoader: ResourceLoader;
@@ -1148,6 +1153,16 @@ export class AgentSession {
 	}
 
 	private async _emitAgentSettled(): Promise<void> {
+		this._settlementDepth++;
+		try {
+			await this._insideSettlement.run(true, () => this._settle());
+		} finally {
+			this._settlementDepth--;
+			this._resolveIdleWaitIfIdle();
+		}
+	}
+
+	private async _settle(): Promise<void> {
 		this._cacheWarmer?.onAgentSettled();
 		this._isAgentRunActive = false;
 		this._isEmittingAgentSettled = true;
@@ -1158,17 +1173,7 @@ export class AgentSession {
 		} finally {
 			this._isEmittingAgentSettled = false;
 		}
-
-		const deferred = this._deferredSettledActions.splice(0);
-		if (deferred.length > 0) {
-			try {
-				for (const action of deferred) await action();
-			} finally {
-				this._resolveIdleWaitIfIdle();
-			}
-			return;
-		}
-		this._resolveIdleWaitIfIdle();
+		for (const action of this._deferredSettledActions.splice(0)) await action();
 	}
 
 	/** Internal handler for agent events - shared by subscribe and reconnect */
@@ -1561,6 +1566,11 @@ export class AgentSession {
 	/** Whether the session has no active agent run, compaction, branch summary, retry, or queued continuation. */
 	get isIdle(): boolean {
 		return !this._isAgentRunActive && !this.isCompacting;
+	}
+
+	/** Whether settled hooks, or prompts they deferred, still have to finish. `isIdle` is already true in between. */
+	get isSettling(): boolean {
+		return this._settlementDepth > 0;
 	}
 
 	/** Current effective system prompt, including changes not yet sent to the model. */
@@ -2633,14 +2643,14 @@ export class AgentSession {
 		this.abortBranchSummary();
 		if (this._isBeforeSettle) this._abortDuringBeforeSettle = true;
 		this.agent.abort();
-		await this.waitForIdle();
+		// Not waitForIdle(): a slow settled hook must not hold up abort, which quit, /new and compaction start with.
+		if (!this.isIdle) await this._getIdleWaitPromise();
 	}
 
+	/** Wait for the active run and its settlement: the settled hooks and every prompt they deferred. */
 	async waitForIdle(): Promise<void> {
-		if (this.isIdle) {
-			return;
-		}
-		await this._getIdleWaitPromise();
+		const inside = this._insideSettlement.getStore() !== undefined;
+		while (!this.isIdle || (!inside && this._settlementDepth > 0)) await this._getIdleWaitPromise();
 	}
 
 	// =========================================================================
