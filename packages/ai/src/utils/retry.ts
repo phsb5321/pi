@@ -34,6 +34,14 @@ const NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN = buildProviderErrorPattern([
 	'"code"\\s*:\\s*"?1308(?![0-9])',
 ]);
 
+// MiniMax uses HTTP 429 for both transient throttles and exhausted plan allowances.
+// Match explicit code fields or message suffixes, not request IDs or longer numbers.
+const MINIMAX_USAGE_LIMIT_ERROR_PATTERN = buildProviderErrorPattern([
+	String.raw`"(?:code|status_code)"\s*:\s*(?:"(?:2056|2067)"|(?:2056|2067)(?=\s*[,}]))`,
+	String.raw`"(?:message|status_msg)"\s*:\s*"(?:[^"\\]|\\.)*\((?:2056|2067)\)\s*"`,
+	String.raw`^[^{\r\n]*\((?:2056|2067)\)\s*$`,
+]);
+
 const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
 	// Generic provider load, HTTP status, and server-side transient failures.
 	"overloaded",
@@ -316,5 +324,11 @@ export function isRetryableAssistantError(message: AssistantMessage): boolean {
 	if (message.stopReason !== "error" || !message.errorMessage) return false;
 	const errorMessage = message.errorMessage;
 	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return false;
+	if (
+		(message.provider === "minimax" || message.provider === "minimax-cn") &&
+		MINIMAX_USAGE_LIMIT_ERROR_PATTERN.test(errorMessage)
+	) {
+		return false;
+	}
 	return RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage);
 }
