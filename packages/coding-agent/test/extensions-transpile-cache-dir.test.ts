@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as JitiLoader from "../src/core/extensions/jiti-loader.ts";
 import {
 	clearExtensionCache,
 	disableExtensionTranspileCache,
@@ -12,6 +13,25 @@ import {
 
 // The bundled modules are not what this test is about, and they pull in the whole workspace (generated model data included).
 vi.mock("../src/core/extensions/virtual-modules.ts", () => ({ VIRTUAL_MODULES: {} }));
+
+// The host's own misses go through `jiti.transform` of an instance without a custom transform.
+const transpiledFiles = vi.hoisted((): string[] => []);
+vi.mock("../src/core/extensions/jiti-loader.ts", async (importOriginal) => {
+	const { createJiti } = await importOriginal<typeof JitiLoader>();
+	return {
+		createJiti: ((id, options = {}) => {
+			const jiti = createJiti(id, options);
+			if (options.transform) return jiti;
+			const { transform } = jiti;
+			return Object.assign(jiti, {
+				transform: (source: Parameters<typeof transform>[0]) => {
+					transpiledFiles.push(path.basename(source.filename ?? ""));
+					return transform(source);
+				},
+			});
+		}) as typeof createJiti,
+	};
+});
 
 // The counting extension below writes here at module scope, so the counts show how often jiti evaluated it.
 type ModuleCounts = { loads?: number; factories?: number };
@@ -110,5 +130,29 @@ export default function () { counts.factories = (counts.factories ?? 0) + 1; }
 		expect(first.errors).toEqual([]);
 		expect(second.errors).toEqual([]);
 		expect(moduleCounts()).toEqual({ loads: 2, factories: 2 });
+	});
+
+	// Opening a seat took about 4 s on a loaded desktop, nearly all of it transpiling files the host had transpiled before.
+	it("transpiles a file once per host, evaluates it for every load, and sees an edit", async () => {
+		disableExtensionTranspileCache();
+		transpiledFiles.length = 0;
+		const seats = ["a", "b", "c"].map((name) => path.join(tempDir, name));
+		for (const cwd of seats) expect((await loadExtensionsCached([counting], cwd)).errors).toEqual([]);
+		expect(transpiledFiles).toEqual(["counting.ts"]);
+		expect(moduleCounts()).toEqual({ loads: 3, factories: 3 });
+
+		fs.writeFileSync(
+			counting,
+			fs.readFileSync(counting, "utf8").replace("?? 0) + 1;\nexport", "?? 0) + 10;\nexport"),
+		);
+		for (const cwd of seats) expect((await loadExtensionsCached([counting], cwd)).errors).toEqual([]);
+		expect(transpiledFiles).toEqual(["counting.ts", "counting.ts"]);
+		expect(moduleCounts()).toEqual({ loads: 33, factories: 6 });
+
+		// An error must not stick: the repaired file loads.
+		fs.writeFileSync(counting, "export default function ( {\n");
+		expect((await loadExtensionsCached([counting], tempDir)).errors).toHaveLength(1);
+		fs.writeFileSync(counting, "export default function () {}\n");
+		expect((await loadExtensionsCached([counting], tempDir)).errors).toEqual([]);
 	});
 });

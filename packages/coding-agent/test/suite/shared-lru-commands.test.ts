@@ -189,9 +189,10 @@ describe("shared session host: commands and abort on an evicted session", () => 
 		expect(aborts).toHaveBeenCalledTimes(1);
 	});
 
-	it("answers messages() with nothing while cold and forwards the loaded session's messages", async () => {
+	it("answers messages() from the transcript while cold and forwards the loaded session's messages", async () => {
 		const { attachment, loads } = await setup();
-		expect(attachment.messages()).toEqual([]);
+		expect(attachment.messages().map((message) => getMessageText(message))).toEqual(["seed question", "seed answer"]);
+		expect(loads).toHaveLength(0);
 		await attachment.command("/name loaded");
 		expect(loads).toHaveLength(1);
 		expect(attachment.messages()).toEqual(loads[0].session.messages);

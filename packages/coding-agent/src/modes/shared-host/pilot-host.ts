@@ -32,6 +32,8 @@
  * (`SessionLru`). The seat, its grant, its environment, its scratch root and the pane's screen and draft stay in
  * the host. The session goes only when its transcript has everything: a running or queued turn, a question for
  * the pane, a connected MCP server or an extension that has not answered `session_before_unload` keeps it.
+ * A pane that comes back after a restart of the host asks for an unloaded seat (`unloaded: true`), so a host
+ * with many seats starts at once instead of loading them all.
  *
  * ponytail: one bash tool per seat carries the spawn hook. MCP, skills and packages load as in a
  * standalone Pi. There is no transcript lock against a standalone Pi on the same file.
@@ -56,7 +58,7 @@ import { createAgentSession } from "../../core/sdk.ts";
 import { SessionManager } from "../../core/session-manager.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
 import { bindSharedExtensions, type SharedClientContext, SharedSessionHost } from "../../core/shared-session-host.ts";
-import { SessionLru } from "../../core/shared-session-lru.ts";
+import { readSessionHeader, SessionLru } from "../../core/shared-session-lru.ts";
 import { createBashToolDefinition } from "../../core/tools/bash.ts";
 import { prepareHostDirectory, prepareScratchParent } from "../../core/trusted-directory.ts";
 import { builtInExtensions } from "../../extensions/index.ts";
@@ -230,12 +232,12 @@ function parseModel(model: string | undefined): { provider: string; id: string; 
 /** Opens the file like the standalone `--session <file>`: the header keeps its id and cwd. */
 export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDependencies): PilotSessionPlan {
 	const exists = existsSync(request.sessionFile);
-	let sessionManager: SessionManager | undefined = SessionManager.open(
-		request.sessionFile,
-		undefined,
-		exists ? undefined : request.cwd,
-	);
-	const cwd = sessionManager.getCwd();
+	// An unloaded seat needs only the header now; without a file there is nothing to come back to.
+	const unloaded = request.unloaded === true && exists;
+	let sessionManager: SessionManager | undefined = unloaded
+		? undefined
+		: SessionManager.open(request.sessionFile, undefined, exists ? undefined : request.cwd);
+	const cwd = sessionManager?.getCwd() ?? readSessionHeader(request.sessionFile).cwd;
 	// The resident plan needs the selector, not the original request and its second environment.
 	const requestedModel = request.model;
 	const identity = { sessionFile: request.sessionFile, clientId: request.clientId ?? "" };
@@ -282,14 +284,16 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 	return {
 		cwd,
 		async assertReattach(selector) {
-			if (!checkOwner) throw new Error("Seat has no resident assignment");
-			checkOwner(await resolveBinding(selector));
+			if (!checkOwner && !unloaded) throw new Error("Seat has no resident assignment");
+			const binding = await resolveBinding(selector);
+			// Before the first load there is no resident assignment to compare with; that load checks the authority.
+			checkOwner?.(binding);
 		},
 		async create(context) {
 			// Transfer the single manager to the hosted session. A retained plan must not
 			// own its history after disposal: a session the host unloaded is opened again from its file.
 			const again = checkOwner !== undefined;
-			if (!sessionManager && !again) throw new Error("Pilot plan already consumed");
+			if (!sessionManager && !again && !unloaded) throw new Error("Pilot plan already consumed");
 			const manager = sessionManager ?? SessionManager.open(identity.sessionFile);
 			sessionManager = undefined;
 			const settingsManager = SettingsManager.create(cwd, deps.agentDir);
@@ -371,7 +375,7 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 /** Checks the shape of a pane's open request; anything else is a refusal before a file is named. */
 export function parseOpenRequest(request: unknown): PilotOpenRequest {
 	if (!request || typeof request !== "object") throw new Error("open request must be an object");
-	const { sessionFile, cwd, env, model } = request as Record<string, unknown>;
+	const { sessionFile, cwd, env, model, unloaded } = request as Record<string, unknown>;
 	if (
 		typeof sessionFile !== "string" ||
 		typeof cwd !== "string" ||
@@ -385,7 +389,9 @@ export function parseOpenRequest(request: unknown): PilotOpenRequest {
 		if (value !== undefined) snapshot[key] = String(value);
 	}
 	if (model !== undefined && typeof model !== "string") throw new Error("open request model must be a string");
-	return { sessionFile, cwd, env: Object.freeze(snapshot), model };
+	if (unloaded !== undefined && typeof unloaded !== "boolean")
+		throw new Error("open request unloaded must be a boolean");
+	return { sessionFile, cwd, env: Object.freeze(snapshot), model, unloaded };
 }
 
 export async function startPilotHost(options: PilotHostOptions): Promise<PilotHost> {
@@ -449,10 +455,13 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 				const load = async (_file: string, context: SharedClientContext) => ({
 					session: await seat.create(context),
 				});
+				const cold = request.unloaded === true && existsSync(request.sessionFile);
+				// Nothing is built for an unloaded seat, so the owner is asked here whether it exists at all.
+				if (cold) await seat.assertReattach(request.model);
 				return {
 					cwd: seat.cwd,
 					assertReattach: (model) => seat.assertReattach(model),
-					create: sessions.openLoaded(request.sessionFile, load),
+					create: cold ? sessions.open(request.sessionFile, load) : sessions.openLoaded(request.sessionFile, load),
 				};
 			},
 			onRefusal: (file, reason) => log(`refused ${file}: ${reason}`),

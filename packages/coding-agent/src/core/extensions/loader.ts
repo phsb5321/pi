@@ -3,6 +3,7 @@
  *
  */
 
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
@@ -46,8 +47,8 @@ const require = createRequire(import.meta.url);
  * so). A SHARED HOST turns the disk cache OFF (`disableExtensionTranspileCache`, called once by the pilot host): jiti chooses the
  * directory at every createJiti call from `os.tmpdir()`, which follows process.env.TMPDIR, and a shared host's seats run as one OS user
  * with tools that can write anywhere that user can, so no cache directory could be trusted (the cache holds executable code and its keys
- * do not authenticate it) nor kept out of a seat's scratch root. The price is that every seat transpiles its extensions again on each
- * load; see RS5-A/RESULT.md for the measured cost.
+ * do not authenticate it) nor kept out of a seat's scratch root. Such a host keeps the transpiled text in its own memory instead
+ * (`transpileOnce`), where only code that already runs in the host can reach it.
  */
 let transpileCacheOff = false;
 
@@ -58,6 +59,29 @@ export function disableExtensionTranspileCache(): void {
 /** What to hand to jiti: nothing (its default) or `fsCache: false`. */
 export function extensionTranspileCacheOption(): { fsCache: false } | Record<string, never> {
 	return transpileCacheOff ? { fsCache: false } : {};
+}
+
+type JitiTransform = NonNullable<NonNullable<Parameters<typeof createJiti>[1]>["transform"]>;
+
+/** Per file and transpile options: the hash of the source it was made from, and the result. An edited file replaces its entry. */
+const transpiled = new Map<string, { readonly source: string; readonly code: string }>();
+
+/**
+ * A shared host transpiles an extension file once, not once per session and per load. Only the text is shared: jiti still evaluates
+ * the module for every load, so each session has its own module state, and V8 keeps one compiled copy of equal text.
+ */
+function transpileOnce(transpile: (options: Parameters<JitiTransform>[0]) => string): JitiTransform {
+	return (options) => {
+		const { source, ...rest } = options;
+		const key = JSON.stringify(rest);
+		const hash = createHash("sha256").update(source).digest("hex");
+		let entry = transpiled.get(key);
+		if (entry?.source !== hash) {
+			entry = { source: hash, code: transpile(options) };
+			transpiled.set(key, entry);
+		}
+		return { code: entry.code };
+	};
 }
 
 const isNodeSeaBinary =
@@ -624,10 +648,13 @@ async function loadExtensionModule(extensionPath: string, cacheToken?: Extension
 		: isTypeScriptSourceRuntime
 			? { virtualModules: await getVirtualModules(), tsconfigPaths: true }
 			: { alias: getAliases() };
+	const options = { moduleCache: false, ...extensionTranspileCacheOption(), ...resolutionOptions };
 	const jiti = createJitiImpl(import.meta.url, {
-		moduleCache: false,
-		...extensionTranspileCacheOption(),
-		...resolutionOptions,
+		...options,
+		// On a miss a plain instance transpiles, with jiti's own transform.
+		...(transpileCacheOff
+			? { transform: transpileOnce((missing) => createJitiImpl(import.meta.url, options).transform(missing)) }
+			: {}),
 	});
 
 	const module = await jiti.import(canonicalizePath(extensionPath), { default: true });

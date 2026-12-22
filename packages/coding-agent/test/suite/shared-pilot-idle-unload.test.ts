@@ -69,14 +69,19 @@ describe("shared pilot host: idle sessions are unloaded", () => {
 		realm.__unloadProbe = undefined;
 	});
 
-	/** A host whose unloading a test triggers itself, unless it asks for a time. */
-	async function start(options: Partial<PilotHostOptions> = {}, extension = PROBE) {
-		const probe: Probe = { events: [] };
-		realm.__unloadProbe = probe;
+	function newRoot(): string {
 		const root = makeTrustedRoot("pi-unload-");
 		undo.push(() => rmSync(root, { recursive: true, force: true }));
+		return root;
+	}
+
+	/** A host whose unloading a test triggers itself, unless it asks for a time. */
+	async function start(options: Partial<PilotHostOptions> = {}, extension = PROBE, root = newRoot()) {
+		const probe: Probe = { events: [] };
+		realm.__unloadProbe = probe;
 		const at = (name: string) => join(root, name);
-		for (const dir of ["agent", "cwd", "sessions", "sock", "scratch"]) mkdirSync(at(dir), { mode: 0o700 });
+		for (const dir of ["agent", "cwd", "sessions", "sock", "scratch"])
+			mkdirSync(at(dir), { recursive: true, mode: 0o700 });
 		writeFileSync(at("extension.ts"), extension);
 		const binding: PilotSeatBinding = { provider: "faux", model: "echo", authorize: () => true };
 		const owner = { binding };
@@ -108,10 +113,10 @@ describe("shared pilot host: idle sessions are unloaded", () => {
 			...options,
 		});
 		undo.push(() => host.close());
-		const open = async (name: string) => {
+		const open = async (name: string, unloaded?: boolean) => {
 			const sessionFile = join(host.sessionsDir, `${name}.jsonl`);
 			const attach = async (): Promise<SharedAttachment> => {
-				const credentials = await host.opener.open({ sessionFile, cwd: at("cwd"), env: { SEAT: name } });
+				const credentials = await host.opener.open({ sessionFile, cwd: at("cwd"), env: { SEAT: name }, unloaded });
 				try {
 					return host.host.attach(credentials);
 				} finally {
@@ -337,6 +342,41 @@ describe("shared pilot host: idle sessions are unloaded", () => {
 		const off = await start({ unloadAfterMs: 0 });
 		expect(off.host.sessions).toBeUndefined();
 		await (await off.open("a")).pane.prompt("first");
+	});
+
+	it("brings a seat back unloaded after the host restarted", async () => {
+		const root = newRoot();
+		const before = await start({}, PROBE, root);
+		const seat = await before.open("a");
+		await seat.pane.prompt("first");
+		const written = entries(seat.sessionFile);
+		await before.host.close();
+
+		const { host, sessions, probe, owner, loaded, open, requests, seatStatus } = await start({}, PROBE, root);
+		const { pane, sessionFile } = await open("a", true);
+		expect(pane.messages(20).map((message) => getMessageText(message))).toEqual(
+			expect.arrayContaining(["first", "echo: first"]),
+		);
+		expect(seatStatus()).toMatchObject({ loaded: false });
+		expect(loaded).toHaveLength(0);
+		expect(probe.events).toEqual([]);
+		expect(entries(sessionFile)).toEqual(written);
+
+		await pane.prompt("second");
+		expect(probe.events).toEqual(["start:resume"]);
+		expect(requests.at(-1)).toEqual(expect.arrayContaining(["first", "echo: first", "second"]));
+		expect(await sessions.evictIdle()).toBe(1);
+		await pane.prompt("third");
+
+		// A pane without a transcript has nothing to come back to: it opens as always.
+		await open("new", true);
+		expect(loaded).toHaveLength(3);
+		// The owner is asked although nothing is built.
+		const assigned = owner.binding;
+		owner.binding = undefined as unknown as PilotSeatBinding;
+		writeFileSync(join(host.sessionsDir, "b.jsonl"), readFileSync(sessionFile, "utf8"));
+		await expect(open("b", true)).rejects.toThrow(/no owner binding/);
+		owner.binding = assigned;
 	});
 
 	it("asks the owner again before an unloaded seat attaches or loads", async () => {

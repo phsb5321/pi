@@ -26,6 +26,8 @@ export interface PilotOpenRequest {
 	readonly env: Readonly<Record<string, string>>;
 	/** `provider/model` or `provider/model:thinking`, like the standalone `--model` flag. Never trusted. */
 	readonly model?: string;
+	/** The pane comes back after a restart of the host: show the end of its chat and load the session on the next input. */
+	readonly unloaded?: boolean;
 	/** Set by the admitted open path: the client id derived from the canonical file. */
 	readonly clientId?: string;
 }

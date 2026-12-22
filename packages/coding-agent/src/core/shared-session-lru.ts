@@ -86,7 +86,8 @@ const TAIL_BYTES = 64 * 1024;
 /** How much of its transcript an evicted session reads for a pane that attaches to it. */
 const SCREEN_BYTES = 256 * 1024;
 
-function readHeader(file: string): SessionHeader {
+/** The header line of a session file, without reading the transcript. */
+export function readSessionHeader(file: string): SessionHeader {
 	const fd = openSync(file, "r");
 	try {
 		const buffer = Buffer.alloc(TAIL_BYTES);
@@ -232,7 +233,7 @@ class LruSession {
 		this.loadedBefore = loaded !== undefined;
 		const manager = loaded?.session.sessionManager;
 		// A new session has no file before its first answer; the loaded session knows its id and cwd.
-		const header = manager ? { id: manager.getSessionId(), cwd: manager.getCwd() } : readHeader(sessionFile);
+		const header = manager ? { id: manager.getSessionId(), cwd: manager.getCwd() } : readSessionHeader(sessionFile);
 		this.sessionId = header.id;
 		this.sessionFile = sessionFile;
 		this.cwd = header.cwd;
@@ -345,9 +346,9 @@ class LruSession {
 	 * PORT-HARDEN F8: the members a host command uses.
 	 *
 	 * Cold semantics are explicit, because a stand-in must stay cold to keep the live bound:
-	 * - `messages` and `getCommands()` are reads and load nothing. Before the first load they are empty. After an
-	 *   eviction they are the end of the transcript and the commands the session had, so a pane that attaches
-	 *   sees the same screen as with a loaded session.
+	 * - `messages` and `getCommands()` are reads and load nothing. A cold stand-in answers with the end of the
+	 *   transcript, so a pane that attaches sees the chat, and with the commands the session had at its last
+	 *   eviction. Before the first load a pane lists the host's own commands only.
 	 * - `prepareCommand()` pins the session and loads it, and returns the release. The host holds the pin
 	 *   across prepare and execute, so an eviction queued behind the same load cannot take the session a
 	 *   command is about to mutate. The caller releases it in a `finally`.
@@ -357,7 +358,7 @@ class LruSession {
 	 */
 	get messages(): AgentMessage[] {
 		if (this.live) return this.live.session.messages;
-		return this.evictedFile ? recentMessages(this.sessionFile) : [];
+		return recentMessages(this.sessionFile);
 	}
 
 	getCommands(): SlashCommandInfo[] {
@@ -595,11 +596,13 @@ export class SessionLru {
 	}
 
 	/** The `open` callback for `SharedSessionHost.register`: a cold session on `sessionFile`. */
-	open(sessionFile: string): (context: SharedClientContext) => Promise<SharedHostedSession> {
+	open(
+		sessionFile: string,
+		load: SessionLruLoader | undefined = this.options.load?.bind(this.options),
+	): (context: SharedClientContext) => Promise<SharedHostedSession> {
 		return async (context) => {
-			const { load } = this.options;
-			if (!load) throw new Error("SessionLru.open needs the load option");
-			const session = new LruSession(this, sessionFile, context, load.bind(this.options));
+			if (!load) throw new Error("SessionLru.open needs a load function");
+			const session = new LruSession(this, sessionFile, context, load);
 			if (this.sessions.has(session.sessionId)) throw new Error(`Session ${session.sessionId} is already open`);
 			this.sessions.set(session.sessionId, session);
 			return session as unknown as SharedHostedSession;
