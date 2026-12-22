@@ -321,6 +321,19 @@ describe("shared pilot host: idle sessions are unloaded", () => {
 		expect(bounded.sessions.record(b.pane.sessionId)?.live).toBe(false);
 		await b.pane.prompt("second");
 
+		// Seats that wake together unload the surplus once, not each other.
+		const crowd = await start({ maxLoaded: 3 });
+		const seats = [];
+		for (const name of ["a", "b", "c", "d", "e", "f"]) {
+			seats.push(await crowd.open(name));
+			await seats.at(-1)!.pane.prompt("first");
+		}
+		expect(crowd.sessions.liveCount).toBe(3);
+		const woken = seats.slice(0, 3);
+		await Promise.all(woken.map(({ pane }) => pane.prompt("together")));
+		expect(woken.map(({ pane }) => crowd.sessions.record(pane.sessionId)?.live)).toEqual([true, true, true]);
+		expect(crowd.sessions.liveCount).toBe(3);
+
 		const off = await start({ unloadAfterMs: 0 });
 		expect(off.host.sessions).toBeUndefined();
 		await (await off.open("a")).pane.prompt("first");

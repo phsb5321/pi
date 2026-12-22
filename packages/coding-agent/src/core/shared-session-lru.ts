@@ -586,6 +586,7 @@ export class SessionLru {
 	readonly options: SessionLruOptions;
 	readonly screenChars: number;
 	private readonly sessions = new Map<string, LruSession>();
+	private trimming: Promise<void> = Promise.resolve();
 
 	constructor(options: SessionLruOptions) {
 		if (!(options.maxLive >= 1)) throw new Error("SessionLru needs maxLive >= 1");
@@ -670,11 +671,17 @@ export class SessionLru {
 	}
 
 	/** @internal Evict least recently used idle sessions above `maxLive`, never `keep`. */
-	async enforceBound(keep: LruSession): Promise<void> {
-		let live = this.liveCount;
+	enforceBound(keep: LruSession): Promise<void> {
+		// One at a time: loads that finish together would each work off the same surplus and unload each other.
+		const trimmed = this.trimming.then(() => this.trim(keep));
+		this.trimming = trimmed.catch(() => undefined);
+		return trimmed;
+	}
+
+	private async trim(keep: LruSession): Promise<void> {
 		for (const session of [...this.sessions.values()]) {
-			if (live <= this.options.maxLive) return;
-			if (session !== keep && session.isLive && (await session.evict())) live--;
+			if (this.liveCount <= this.options.maxLive) return;
+			if (session !== keep) await session.evict();
 		}
 	}
 }
