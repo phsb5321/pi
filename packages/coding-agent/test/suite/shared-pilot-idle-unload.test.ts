@@ -89,6 +89,7 @@ describe("shared pilot host: idle sessions are unloaded", () => {
 		const requests: string[][] = [];
 		const loaded: WeakRef<AgentSession>[] = [];
 		const contexts: SharedClientContext[] = [];
+		const loads = { now: 0, most: 0 };
 		const host = await startPilotHost({
 			sessionsDir: at("sessions"),
 			socketDir: at("sock"),
@@ -103,10 +104,15 @@ describe("shared pilot host: idle sessions are unloaded", () => {
 				return {
 					...inner,
 					create: async (context) => {
-						const session = await inner.create(context);
-						loaded.push(new WeakRef(session));
-						contexts.push(context);
-						return session;
+						loads.most = Math.max(loads.most, ++loads.now);
+						try {
+							const session = await inner.create(context);
+							loaded.push(new WeakRef(session));
+							contexts.push(context);
+							return session;
+						} finally {
+							loads.now--;
+						}
 					},
 				};
 			},
@@ -129,7 +135,7 @@ describe("shared pilot host: idle sessions are unloaded", () => {
 		/** The session that is loaded now. */
 		const session = () => loaded.at(-1)!.deref()!;
 		const seatStatus = () => (host.status() as { seats: Array<{ loaded: boolean; heldBy?: string }> }).seats[0];
-		return { host, sessions: host.sessions!, probe, owner, requests, loaded, open, session, seatStatus };
+		return { host, sessions: host.sessions!, probe, owner, requests, loaded, loads, open, session, seatStatus };
 	}
 
 	function entries(file: string): SessionEntry[] {
@@ -377,6 +383,18 @@ describe("shared pilot host: idle sessions are unloaded", () => {
 		writeFileSync(join(host.sessionsDir, "b.jsonl"), readFileSync(sessionFile, "utf8"));
 		await expect(open("b", true)).rejects.toThrow(/no owner binding/);
 		owner.binding = assigned;
+	});
+
+	it("loads at most two seats at once, and every seat gets its turn", async () => {
+		const { sessions, loads, open, requests } = await start();
+		const names = ["a", "b", "c", "d", "e"];
+		const seats = await Promise.all(names.map((name) => open(name)));
+		expect(loads).toEqual({ now: 0, most: 2 });
+		for (const { pane } of seats) await pane.prompt("first");
+		expect(await sessions.evictIdle()).toBe(5);
+		await Promise.all(seats.map(({ pane }, index) => pane.prompt(`woken ${names[index]}`)));
+		expect(loads).toEqual({ now: 0, most: 2 });
+		for (const name of names) expect(requests.flat()).toContain(`woken ${name}`);
 	});
 
 	it("asks the owner again before an unloaded seat attaches or loads", async () => {

@@ -62,6 +62,8 @@ export interface SessionLruOptions {
 	readonly maxLive: number;
 	/** Create the session for `sessionFile`. Called on first use and after every eviction. `open` needs it. */
 	load?(sessionFile: string, context: SharedClientContext): Promise<SessionLruLoad>;
+	/** Most loads at the same time; the others wait for their turn. Default: no limit. */
+	readonly maxLoading?: number;
 	/** What an eviction would lose that neither the session nor the host can see, or undefined. Asked before each one. */
 	objection?(session: AgentSession): Promise<string | undefined>;
 	/** Characters of the last assistant text kept as the idle screen. Default 2000. */
@@ -493,17 +495,20 @@ class LruSession {
 	}
 
 	private async loadLive(): Promise<Live> {
-		// PORT-HARDEN F7: custody was checked once, at registration. After an eviction another process may
-		// have taken the file (the stub path resumes `--session <file>` through the old launcher), and loading
-		// it would be a second writer: a file that changed since the eviction is refused, not loaded.
-		if (this.fileChangedSinceEviction())
-			throw new Error(
-				`Session ${this.sessionId} changed on disk since it was evicted; ${this.sessionFile} may have another writer`,
-			);
-		// Also after a load that failed half way: it may have registered providers.
-		if (this.loadedBefore) this.context.renewProviders?.();
-		this.loadedBefore = true;
-		const loaded = await this.inSeat(() => this.load(this.sessionFile, this.context));
+		const loaded = await this.pool.loadInTurn(async () => {
+			if (this.closed) throw new Error(`Session ${this.sessionId} is closed`);
+			// PORT-HARDEN F7: custody was checked once, at registration. After an eviction another process may
+			// have taken the file (the stub path resumes `--session <file>` through the old launcher), and loading
+			// it would be a second writer: a file that changed since the eviction is refused, not loaded.
+			if (this.fileChangedSinceEviction())
+				throw new Error(
+					`Session ${this.sessionId} changed on disk since it was evicted; ${this.sessionFile} may have another writer`,
+				);
+			// Also after a load that failed half way: it may have registered providers.
+			if (this.loadedBefore) this.context.renewProviders?.();
+			this.loadedBefore = true;
+			return await this.inSeat(() => this.load(this.sessionFile, this.context));
+		});
 		const { session, release } = loaded;
 		if (this.closed) {
 			// Disposal owns this late resource and is waiting for loading to settle.
@@ -588,6 +593,8 @@ export class SessionLru {
 	readonly screenChars: number;
 	private readonly sessions = new Map<string, LruSession>();
 	private trimming: Promise<void> = Promise.resolve();
+	private loading = 0;
+	private readonly loadQueue: Array<() => void> = [];
 
 	constructor(options: SessionLruOptions) {
 		if (!(options.maxLive >= 1)) throw new Error("SessionLru needs maxLive >= 1");
@@ -618,7 +625,8 @@ export class SessionLru {
 		load: SessionLruLoader,
 	): (context: SharedClientContext) => Promise<SharedHostedSession> {
 		return async (context) => {
-			const session = new LruSession(this, sessionFile, context, load, await load(sessionFile, context));
+			const loaded = await this.loadInTurn(() => load(sessionFile, context));
+			const session = new LruSession(this, sessionFile, context, load, loaded);
 			// Two files can carry one session id. The host refuses the second, which must not replace the first here.
 			if (!this.sessions.has(session.sessionId)) this.sessions.set(session.sessionId, session);
 			await this.enforceBound(session);
@@ -671,6 +679,20 @@ export class SessionLru {
 	/** @internal */
 	forget(session: LruSession): void {
 		if (this.sessions.get(session.sessionId) === session) this.sessions.delete(session.sessionId);
+	}
+
+	/** @internal Run a load now, or when one of the `maxLoading` loads before it has ended. */
+	async loadInTurn<T>(load: () => Promise<T>): Promise<T> {
+		if (this.loading < (this.options.maxLoading ?? Number.POSITIVE_INFINITY)) this.loading++;
+		else await new Promise<void>((resolve) => this.loadQueue.push(resolve));
+		try {
+			return await load();
+		} finally {
+			// The next in line takes over this turn, so nobody can slip in between.
+			const next = this.loadQueue.shift();
+			if (next) next();
+			else this.loading--;
+		}
 	}
 
 	/** @internal Evict least recently used idle sessions above `maxLive`, never `keep`. */
