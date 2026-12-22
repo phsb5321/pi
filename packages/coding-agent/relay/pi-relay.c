@@ -10,7 +10,16 @@
  * Attach sends "<grant> <cols> <rows>\n", then frames [type u8][len u16 BE][payload]:
  * 'd' = input bytes, 'r' = resize (cols u16, rows u16). Host bytes go to stdout unframed.
  * Exit (or kill) closes the socket; the host detaches and the session keeps running.
- * Exit: 64 usage, 66 grant, 69 connect, 74 protocol, 77 refused by the host. */
+ *
+ * Losing the host: a host that ends a seat on purpose sends GOODBYE as its last bytes. A socket that closes without
+ * it means that the host crashed or restarts. A relay started with "open" then keeps its pane: it says so, keeps what
+ * is typed (up to MAX_TYPED), and opens the same session again as soon as a host answers. Ctrl+C leaves.
+ *
+ * A pane runs the same relay for weeks while hosts are replaced, so this protocol must stay compatible: a new host
+ * serves old relays.
+ *
+ * Exit: 0 the pane closed or the host said goodbye, 64 usage, 66 grant, 69 connect, 74 protocol, 75 the host is gone
+ * and this relay stopped waiting for it, 77 refused by the host. */
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -30,6 +39,13 @@ extern char **environ;
 static const char USAGE[] =
 	"usage: pi-relay <socket> <grant-file> | pi-relay open <socket> <session-file> [--model <provider/model[:thinking]>] [--wait <ms>]\n";
 static const long MAX_REQUEST = 4L * 1024 * 1024;
+/* The host's last bytes on a seat it ends on purpose. Terminals ignore this sequence. Same text as RELAY_GOODBYE in protocol.ts. */
+static const char GOODBYE[] = "\x1b_pi-relay:bye\x1b\\";
+#define GOODBYE_LEN (sizeof GOODBYE - 1)
+/* Most input kept while no host answers. */
+static const size_t MAX_TYPED = 64 * 1024;
+/* Pause between two tries: from RETRY_MIN_MS, doubled up to RETRY_MAX_MS, or up to REFUSED_MAX_MS after a refusal. */
+static const long RETRY_MIN_MS = 100, RETRY_MAX_MS = 2000, REFUSED_MAX_MS = 30000;
 
 static volatile sig_atomic_t resized;
 static struct termios saved;
@@ -53,6 +69,9 @@ static int write_all(int fd, const void *data, size_t n) {
 	}
 	return 0;
 }
+
+/* Writes a string to the pane. */
+static int put(const char *s) { return write_all(1, s, strlen(s)); }
 
 static int frame(int fd, char type, const void *data, size_t len) {
 	unsigned char head[3] = { (unsigned char)type, (unsigned char)(len >> 8), (unsigned char)len };
@@ -129,74 +148,248 @@ static int read_line(int fd, char *out, size_t cap) {
 	}
 }
 
-/* Asks the host to seat this pane's session file. Returns a malloc'ed grant file path, or NULL with *code set. */
-static char *open_session(const char *socket_path, const char *session_file, const char *model, long wait_ms, int *code) {
-	struct buf request = { 0 }, line = { 0 };
-	char cwd[4096], reply[4096];
-	int bad = 0, s;
-	char *grant;
-	if (!getcwd(cwd, sizeof cwd)) { perror("pi-relay: getcwd"); *code = 74; return NULL; }
-	bad = bad || buf_addz(&request, "{\"sessionFile\":\"");
-	bad = bad || buf_add_json(&request, session_file);
-	bad = bad || buf_addz(&request, "\",\"cwd\":\"");
-	bad = bad || buf_add_json(&request, cwd);
+/* Builds the line "open {...}\n" that seats this pane's session file. Returns 0, or -1 when it cannot be built. */
+static int build_request(struct buf *line, const char *session_file, const char *model) {
+	char cwd[4096];
+	int bad = 0;
+	if (!getcwd(cwd, sizeof cwd)) { perror("pi-relay: getcwd"); return -1; }
+	bad = bad || buf_addz(line, "open {\"sessionFile\":\"");
+	bad = bad || buf_add_json(line, session_file);
+	bad = bad || buf_addz(line, "\",\"cwd\":\"");
+	bad = bad || buf_add_json(line, cwd);
 	if (model) {
-		bad = bad || buf_addz(&request, "\",\"model\":\"");
-		bad = bad || buf_add_json(&request, model);
+		bad = bad || buf_addz(line, "\",\"model\":\"");
+		bad = bad || buf_add_json(line, model);
 	}
-	bad = bad || buf_addz(&request, "\",\"env\":{");
+	bad = bad || buf_addz(line, "\",\"env\":{");
 	for (char **entry = environ; *entry && !bad; entry++) {
 		const char *eq = strchr(*entry, '=');
 		char *key;
 		if (!eq || eq == *entry) continue;
 		key = strndup(*entry, (size_t)(eq - *entry));
 		if (!key) { bad = 1; break; }
-		if (request.data[request.len - 1] != '{') bad = bad || buf_add(&request, ",", 1);
-		bad = bad || buf_add(&request, "\"", 1);
-		bad = bad || buf_add_json(&request, key);
-		bad = bad || buf_addz(&request, "\":\"");
-		bad = bad || buf_add_json(&request, eq + 1);
-		bad = bad || buf_add(&request, "\"", 1);
+		if (line->data[line->len - 1] != '{') bad = bad || buf_add(line, ",", 1);
+		bad = bad || buf_add(line, "\"", 1);
+		bad = bad || buf_add_json(line, key);
+		bad = bad || buf_addz(line, "\":\"");
+		bad = bad || buf_add_json(line, eq + 1);
+		bad = bad || buf_add(line, "\"", 1);
 		free(key);
 	}
-	bad = bad || buf_addz(&request, "}}");
-	if (bad || (long)request.len > MAX_REQUEST) {
+	bad = bad || buf_addz(line, "}}\n");
+	if (bad || (long)line->len > MAX_REQUEST) {
 		fputs("pi-relay: open request could not be built or is too large\n", stderr);
-		free(request.data);
-		*code = 74;
-		return NULL;
+		return -1;
 	}
-	s = connect_host(socket_path, wait_ms);
-	if (s < 0) { perror("pi-relay: connect"); free(request.data); *code = 69; return NULL; }
-	bad = buf_addz(&line, "open ") || buf_add(&line, request.data, request.len) || buf_add(&line, "\n", 1);
-	free(request.data);
-	if (bad || write_all(s, line.data, line.len)) { free(line.data); close(s); *code = 74; return NULL; }
-	free(line.data);
+	return 0;
+}
+
+/* What is typed while no host answers. `waiting` is set after the first attach: before that, input stays in the terminal. */
+static struct buf typed;
+static int waiting;
+
+/* Keeps one read of input for the next host. A key such as an arrow or Escape was meant for a screen that is gone, so a
+ * read that starts with an escape is dropped, except for the markers of a paste. */
+static void keep_typed(const char *data, size_t n) {
+	if (data[0] == 0x1b && !(n >= 6 && (memcmp(data, "\x1b[200~", 6) == 0 || memcmp(data, "\x1b[201~", 6) == 0))) return;
+	if (typed.len + n > MAX_TYPED || buf_add(&typed, data, n)) put("\a");
+}
+
+/* Waits up to ms until s is readable; s < 0 waits for the time only. While waiting for a host it also keeps what is typed.
+ * Returns 1 when s is readable, 0 when the time is over, -1 when the pane closed or the person pressed Ctrl+C. */
+static int wait_for(int s, long ms) {
+	long deadline = now_ms() + ms;
+	for (;;) {
+		struct pollfd fds[2] = { { .fd = s, .events = POLLIN }, { .fd = waiting ? 0 : -1, .events = POLLIN } };
+		long left = deadline - now_ms();
+		int k = poll(fds, 2, left > 0 ? (int)left : 0);
+		if (k < 0 && errno != EINTR) return -1;
+		if (k <= 0) { if (now_ms() >= deadline) return 0; continue; }
+		if (fds[1].revents) {
+			char chunk[4096];
+			ssize_t n = read(0, chunk, sizeof chunk);
+			if (n <= 0 || memchr(chunk, 3, (size_t)n)) return -1;
+			keep_typed(chunk, (size_t)n);
+		}
+		if (fds[0].revents) return 1;
+	}
+}
+
+/* One try to reach a host and seat the session. *code is an exit code; `why` holds the reason of a refusal. */
+enum { LEFT = -2, FAILED = -1 };
+
+/* Sends the request and returns the grant file (malloc'ed), or NULL with *code set; *code is LEFT when the person left. */
+static char *ask_grant(const char *socket_path, const struct buf *request, long wait_ms, char *why, size_t why_len, int *code) {
+	char reply[4096];
+	char *grant;
+	int ready, s = connect_host(socket_path, wait_ms);
+	if (s < 0) { snprintf(why, why_len, "connect: %s", strerror(errno)); *code = 69; return NULL; }
+	if (write_all(s, request->data, request->len)) { snprintf(why, why_len, "the host closed the connection"); close(s); *code = 74; return NULL; }
+	/* A host that restarts seats many panes one after another, so the answer can take minutes. */
+	while ((ready = wait_for(s, 60000)) == 0) ;
+	if (ready < 0) { close(s); *code = LEFT; return NULL; }
 	if (read_line(s, reply, sizeof reply)) {
 		close(s);
-		fputs("pi-relay: host closed without an answer\n", stderr);
+		snprintf(why, why_len, "host closed without an answer");
 		*code = 69;
 		return NULL;
 	}
 	close(s);
-	if (strncmp(reply, "refused ", 8) == 0) { fprintf(stderr, "pi-relay: %s\n", reply); *code = 77; return NULL; }
-	if (strncmp(reply, "ok ", 3) != 0) { fprintf(stderr, "pi-relay: unexpected host answer: %s\n", reply); *code = 69; return NULL; }
-	grant = strdup(reply + 3);
-	if (!grant) *code = 74;
-	return grant;
+	if (strncmp(reply, "ok ", 3) == 0) {
+		grant = strdup(reply + 3);
+		if (!grant) *code = 74;
+		return grant;
+	}
+	if (strncmp(reply, "refused ", 8) == 0) { snprintf(why, why_len, "%.250s", reply); *code = 77; return NULL; }
+	snprintf(why, why_len, "unexpected host answer: %.200s", reply);
+	*code = 69;
+	return NULL;
+}
+
+/* Attaches with a grant and draws the first bytes. Returns the socket, FAILED with *code and `why` set, or LEFT. */
+static int attach(const char *socket_path, const char *grant_file, char *why, size_t why_len, int *code) {
+	char grant[65] = { 0 }, hello[96], first[8192];
+	unsigned cols, rows;
+	int g = open(grant_file, O_RDONLY), s, n, ready;
+	if (g < 0 || read(g, grant, 64) != 64) {
+		snprintf(why, why_len, "grant: %s", strerror(errno));
+		if (g >= 0) close(g);
+		*code = 66;
+		return FAILED;
+	}
+	close(g);
+	s = connect_host(socket_path, 0);
+	if (s < 0) { snprintf(why, why_len, "connect: %s", strerror(errno)); *code = 69; return FAILED; }
+	get_size(&cols, &rows);
+	n = snprintf(hello, sizeof hello, "%s %u %u\n", grant, cols, rows);
+	if (write_all(s, hello, (size_t)n)) { snprintf(why, why_len, "the host closed the connection"); close(s); *code = 74; return FAILED; }
+	while ((ready = wait_for(s, 60000)) == 0) ;
+	if (ready < 0) { close(s); return LEFT; }
+	/* The host answers a refused attach in plain text on the socket. A screen starts with an escape. */
+	n = (int)read(s, first, sizeof first);
+	if (n <= 0) { snprintf(why, why_len, "host closed without a screen"); close(s); *code = 69; return FAILED; }
+	if ((size_t)n >= 15 && memcmp(first, "pi-shared-host:", 15) == 0) {
+		while (n > 0 && (first[n - 1] == '\n' || first[n - 1] == '\r')) n--;
+		snprintf(why, why_len, "%.*s", n, first);
+		close(s);
+		*code = 77;
+		return FAILED;
+	}
+	if (waiting) put("\r\x1b[2K");
+	if (write_all(1, first, (size_t)n)) { close(s); return LEFT; }
+	return s;
+}
+
+static char shown[512]; /* the waiting line on the screen; empty when there is none */
+static void say_nothing(void) { shown[0] = 0; }
+
+/* One line at the bottom of the pane. It is written only when its text changes, so a pane that waits for hours draws nothing. */
+static void say(const char *text) {
+	char line[512];
+	unsigned cols, rows;
+	get_size(&cols, &rows);
+	snprintf(line, sizeof line, "%s", text);
+	/* One row only: a wrapped line could not be erased again. */
+	if (cols > 1 && cols - 1 < sizeof line) line[cols - 1] = 0;
+	if (strcmp(line, shown) == 0) return;
+	/* The first line goes below the old screen, which stays readable. */
+	if (!shown[0]) put("\x1b[0m\x1b[?25h\x1b[999;1H\r\n");
+	snprintf(shown, sizeof shown, "%s", line);
+	put("\r\x1b[2K");
+	put(line);
+}
+
+/* The host is gone: keep the pane until a host seats the same session again. Returns the new socket, or -1 to leave. */
+static int reattach(const char *socket_path, const struct buf *request) {
+	char since[16] = "", why[300], text[512];
+	time_t now = time(NULL);
+	struct tm local;
+	long pause = RETRY_MIN_MS;
+	if (localtime_r(&now, &local)) strftime(since, sizeof since, "%H:%M", &local);
+	srand((unsigned)getpid() ^ (unsigned)now);
+	waiting = 1;
+	why[0] = 0;
+	for (;;) {
+		int s = FAILED, code = 0;
+		char *grant;
+		if (why[0]) snprintf(text, sizeof text, "Pi host stopped at %s and does not seat this pane yet (%.200s). Still trying. Ctrl+C leaves.", since, why);
+		else snprintf(text, sizeof text, "Pi host stopped at %s. Waiting for it; this pane comes back by itself. Ctrl+C leaves.", since);
+		say(text);
+		/* Half to all of the pause: the panes of one host must not come back in step. */
+		if (wait_for(-1, pause / 2 + rand() % (pause / 2 + 1)) < 0) break;
+		grant = ask_grant(socket_path, request, 0, why, sizeof why, &code);
+		if (grant) { s = attach(socket_path, grant, why, sizeof why, &code); free(grant); }
+		if (s >= 0) { waiting = 0; say_nothing(); return s; }
+		if (s == LEFT || code == LEFT) break;
+		if (code != 77) why[0] = 0; /* nobody listens yet: the plain message is the useful one */
+		pause *= 2;
+		if (pause > (code == 77 ? REFUSED_MAX_MS : RETRY_MAX_MS)) pause = code == 77 ? REFUSED_MAX_MS : RETRY_MAX_MS;
+	}
+	return -1;
+}
+
+/* Sends input as frames; one frame holds at most 65535 bytes. */
+static int send_input(int s, const char *data, size_t n) {
+	while (n > 0) {
+		size_t part = n > 32768 ? 32768 : n;
+		if (frame(s, 'd', data, part)) return -1;
+		data += part; n -= part;
+	}
+	return 0;
+}
+
+/* Relays until one side ends. Returns 1 when the host went away without a goodbye, 0 otherwise. */
+static int relay(int s) {
+	struct pollfd fds[2] = { { .fd = 0, .events = POLLIN }, { .fd = s, .events = POLLIN } };
+	char buf[8192], tail[GOODBYE_LEN];
+	size_t have = 0;
+	unsigned cols, rows;
+	for (;;) {
+		if (resized) {
+			unsigned char size[4];
+			resized = 0;
+			get_size(&cols, &rows);
+			size[0] = (unsigned char)(cols >> 8); size[1] = (unsigned char)cols;
+			size[2] = (unsigned char)(rows >> 8); size[3] = (unsigned char)rows;
+			if (frame(s, 'r', size, 4)) return 1;
+		}
+		if (poll(fds, 2, -1) < 0) { if (errno == EINTR) continue; return 0; }
+		if (fds[1].revents) {
+			ssize_t k = read(s, buf, sizeof buf);
+			size_t n;
+			if (k <= 0) return !(have == GOODBYE_LEN && memcmp(tail, GOODBYE, GOODBYE_LEN) == 0);
+			if (write_all(1, buf, (size_t)k)) return 0;
+			/* Keep the last GOODBYE_LEN bytes of the stream: the goodbye can arrive in pieces. */
+			n = (size_t)k;
+			if (n >= GOODBYE_LEN) { memcpy(tail, buf + n - GOODBYE_LEN, GOODBYE_LEN); have = GOODBYE_LEN; }
+			else {
+				size_t keep = have + n > GOODBYE_LEN ? GOODBYE_LEN - n : have;
+				memmove(tail, tail + have - keep, keep);
+				memcpy(tail + keep, buf, n);
+				have = keep + n;
+			}
+		}
+		if (fds[0].revents) {
+			ssize_t k = read(0, buf, sizeof buf);
+			if (k <= 0) return 0;
+			if (send_input(s, buf, (size_t)k)) {
+				/* The host went away before it could read this: it is kept for the next one. */
+				keep_typed(buf, (size_t)k);
+				return 1;
+			}
+		}
+	}
 }
 
 int main(int argc, char **argv) {
-	const char *socket_path, *grant_file;
-	char grant[65] = { 0 };
-	char hello[96];
-	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	const char *socket_path;
+	char *grant_file = NULL;
+	struct buf request = { 0 };
 	struct sigaction sa = { 0 };
-	struct pollfd fds[2] = { { .fd = 0, .events = POLLIN }, { .fd = -1, .events = POLLIN } };
-	char buf[8192];
-	unsigned cols, rows;
-	int g, s, n;
+	char why[300] = "";
+	int s, code = 0, can_reopen = 0;
 
+	signal(SIGPIPE, SIG_IGN);
 	if (argc >= 4 && strcmp(argv[1], "open") == 0) {
 		const char *model = NULL;
 		long wait_ms = 0;
@@ -206,31 +399,19 @@ int main(int argc, char **argv) {
 			else { fputs(USAGE, stderr); return 64; }
 		}
 		socket_path = argv[2];
-		grant_file = open_session(socket_path, argv[3], model, wait_ms, &g);
-		if (!grant_file) return g;
+		if (build_request(&request, argv[3], model)) return 74;
+		grant_file = ask_grant(socket_path, &request, wait_ms, why, sizeof why, &code);
+		if (!grant_file) { fprintf(stderr, "pi-relay: %s\n", why); return code; }
+		can_reopen = 1;
 	} else if (argc == 3) {
 		socket_path = argv[1];
-		grant_file = argv[2];
+		grant_file = strdup(argv[2]);
+		if (!grant_file) return 74;
 	} else { fputs(USAGE, stderr); return 64; }
 
-	g = open(grant_file, O_RDONLY);
-	if (g < 0 || read(g, grant, 64) != 64) { perror("pi-relay: grant"); return 66; }
-	close(g);
-	strncpy(addr.sun_path, socket_path, sizeof addr.sun_path - 1);
-	s = socket(AF_UNIX, SOCK_STREAM, 0);
-	if (s < 0 || connect(s, (struct sockaddr *)&addr, sizeof addr) < 0) { perror("pi-relay: connect"); return 69; }
-	get_size(&cols, &rows);
-	n = snprintf(hello, sizeof hello, "%s %u %u\n", grant, cols, rows);
-	if (write_all(s, hello, (size_t)n)) return 74;
-	/* The host answers a refused attach in plain text on the socket. A screen starts with an escape. */
-	n = (int)read(s, buf, sizeof buf);
-	if (n <= 0) return 69;
-	if ((size_t)n >= 15 && memcmp(buf, "pi-shared-host:", 15) == 0) {
-		write_all(2, buf, (size_t)n);
-		fputs("\n", stderr);
-		return 77;
-	}
-	if (write_all(1, buf, (size_t)n)) return 74;
+	s = attach(socket_path, grant_file, why, sizeof why, &code);
+	free(grant_file);
+	if (s < 0) { fprintf(stderr, code == 77 ? "%s\n" : "pi-relay: %s\n", why); return code ? code : 74; }
 	if (isatty(0) && tcgetattr(0, &saved) == 0) {
 		struct termios t = saved;
 		cfmakeraw(&t);
@@ -238,28 +419,18 @@ int main(int argc, char **argv) {
 		raw = 1;
 		atexit(restore);
 	}
-	signal(SIGPIPE, SIG_IGN);
 	sa.sa_handler = on_winch; /* no SA_RESTART: poll returns EINTR on resize */
 	sigaction(SIGWINCH, &sa, NULL);
-	fds[1].fd = s;
 	for (;;) {
-		if (resized) {
-			unsigned char size[4];
-			resized = 0;
-			get_size(&cols, &rows);
-			size[0] = (unsigned char)(cols >> 8); size[1] = (unsigned char)cols;
-			size[2] = (unsigned char)(rows >> 8); size[3] = (unsigned char)rows;
-			if (frame(s, 'r', size, 4)) break;
+		if (!relay(s)) return 0;
+		close(s);
+		s = can_reopen ? reattach(socket_path, &request) : -1;
+		if (s < 0) {
+			/* The host could not put the terminal back: leave paste mode, show the cursor, start a new line. */
+			put("\x1b[?2004l\x1b[?25h\x1b[0m\r\n");
+			return 75;
 		}
-		if (poll(fds, 2, -1) < 0) { if (errno == EINTR) continue; break; }
-		if (fds[1].revents) {
-			ssize_t k = read(s, buf, sizeof buf);
-			if (k <= 0 || write_all(1, buf, (size_t)k)) break;
-		}
-		if (fds[0].revents) {
-			ssize_t k = read(0, buf, sizeof buf);
-			if (k <= 0 || frame(s, 'd', buf, (size_t)k)) break;
-		}
+		if (typed.len && send_input(s, typed.data, typed.len)) continue;
+		typed.len = 0;
 	}
-	return 0;
 }
