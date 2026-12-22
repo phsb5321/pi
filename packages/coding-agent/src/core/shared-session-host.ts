@@ -132,6 +132,8 @@ export interface SharedInterfacePane {
 	readonly terminal: Terminal;
 	/** Disconnects the pane: its user quit. */
 	readonly leave: () => void;
+	/** The end of the chat, for a seat that was never loaded in this host and so has no last screen. */
+	readonly messages: () => readonly AgentMessage[];
 	/** Loads the session if the host unloaded it, and keeps it loaded until the returned release is called. Counts as use. */
 	readonly wake: () => Promise<() => void>;
 }
@@ -717,7 +719,8 @@ export class SharedSessionHost {
 					// The interface follows the session itself. Nobody reads this attachment's events, so keep none.
 					state.buffer = undefined;
 					const wake = async () => (await session.prepareCommand?.()) ?? (() => {});
-					return ui.connect({ terminal, leave, wake });
+					const messages = () => session.messages.slice(-20);
+					return ui.connect({ terminal, leave, messages, wake });
 				}),
 			draftKey: () => (!this.closed && attached() ? draft : undefined),
 			replyDrafts: () => (!this.closed && attached() ? replies : undefined),

@@ -30,6 +30,8 @@ import type {
 } from "../../core/shared-session-host.ts";
 import { type BashOperations, type BashSpawnHook, createLocalBashOperations } from "../../core/tools/bash.ts";
 import { seedTerminalFocusFromHerdr } from "../../utils/herdr-focus.ts";
+import { AssistantMessageComponent } from "../interactive/components/assistant-message.ts";
+import { UserMessageComponent } from "../interactive/components/user-message.ts";
 import { InteractiveMode } from "../interactive/interactive-mode.ts";
 import { onThemeChange } from "../interactive/theme/theme.ts";
 
@@ -48,6 +50,20 @@ const UNFOCUSED_RENDER_MS = 500;
 const USE_REPORT_MS = 30_000;
 /** What a terminal sends on its own: focus, mouse, colors, sizes and capability replies. None of it is a user. */
 const TERMINAL_REPORT = /^\x1b(?:\[[IO]$|\[<|\[M|\]|P|_|\[\?|\[\d+;\d+(?:;\d+)?[tRn]$)/;
+
+/** The end of the chat as plain lines, for a seat that comes back unloaded after a restart of the host. */
+function chatLines({ terminal, messages }: SharedInterfacePane): string[] {
+	const lines = messages().flatMap((message) => {
+		if (message.role === "user") {
+			const { content } = message;
+			const text =
+				typeof content === "string" ? content : content.map((c) => (c.type === "text" ? c.text : "")).join("");
+			return [...new UserMessageComponent(text).render(terminal.columns)];
+		}
+		return message.role === "assistant" ? [...new AssistantMessageComponent(message).render(terminal.columns)] : [];
+	});
+	return [...lines.slice(-(terminal.rows - 2)), "", "This seat is asleep. Any key wakes it."];
+}
 
 /** The seats whose interface runs, for a change of the theme that they share. */
 const liveSeats = new Set<HostedInterface>();
@@ -410,7 +426,10 @@ export class HostedInterface implements SharedInterface {
 				() => this.attach(pane),
 				(error: unknown) => this.fail(error),
 			);
-		else this.waitForKey(pane, SHOW_LAST_SCREEN);
+		else {
+			if (this.lastScreen.length === 0) this.lastScreen = chatLines(pane);
+			this.waitForKey(pane, SHOW_LAST_SCREEN);
+		}
 		return {
 			redraw: () => {
 				if (this.pane !== pane) return;
