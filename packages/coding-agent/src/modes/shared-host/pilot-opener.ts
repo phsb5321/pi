@@ -37,6 +37,8 @@ export interface PilotSessionPlan {
 	readonly cwd: string;
 	/** Loads the session. Called again when the host unloaded it and new input arrives. */
 	create(context: SharedClientContext): Promise<AgentSession>;
+	/** Gives the seat its interface before a session is loaded. */
+	mount?(context: SharedClientContext): void;
 	/** Recheck the original seat's authority before returning credentials for a detached session. */
 	assertReattach(model?: string): void | Promise<void>;
 }

@@ -57,12 +57,13 @@ import { DefaultResourceLoader } from "../../core/resource-loader.ts";
 import { createAgentSession } from "../../core/sdk.ts";
 import { SessionManager } from "../../core/session-manager.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
-import { bindSharedExtensions, type SharedClientContext, SharedSessionHost } from "../../core/shared-session-host.ts";
+import { mountSharedInterface, type SharedClientContext, SharedSessionHost } from "../../core/shared-session-host.ts";
 import { readSessionHeader, SessionLru } from "../../core/shared-session-lru.ts";
 import { createBashToolDefinition } from "../../core/tools/bash.ts";
 import { prepareHostDirectory, prepareScratchParent } from "../../core/trusted-directory.ts";
 import { builtInExtensions } from "../../extensions/index.ts";
 import { initTheme } from "../interactive/theme/theme.ts";
+import { HostedInterface } from "./hosted-interface.ts";
 import { PilotOpener, type PilotOpenRequest, type PilotSessionPlan } from "./pilot-opener.ts";
 import { SharedSocketServer } from "./socket-server.ts";
 
@@ -121,6 +122,7 @@ export interface PilotPlanDependencies {
 	readonly assertSeatAvailable: () => void;
 	readonly extensions: PilotExtensionSet;
 	readonly extensionPaths: readonly string[];
+	readonly log?: (line: string) => void;
 }
 
 export interface PilotHostOptions {
@@ -279,10 +281,23 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 		};
 	}
 	let checkOwner: ((current: PilotSeatBinding) => void) | undefined;
+	let ui: HostedInterface | undefined;
+	/** The seat's one interface. A seat that comes back unloaded gets it before it has a session. */
+	function mount(context: SharedClientContext): HostedInterface {
+		ui ??= new HostedInterface({
+			spawnHook: context.spawnHook,
+			run: context.run,
+			env: context.env,
+			log: deps.log,
+		});
+		context.mountInterface?.(ui);
+		return ui;
+	}
 	// The pane may change the assigned level (/thinking); an unload must not change it back.
 	let thinkingLevel: ThinkingLevel | undefined;
 	return {
 		cwd,
+		mount,
 		async assertReattach(selector) {
 			if (!checkOwner && !unloaded) throw new Error("Seat has no resident assignment");
 			const binding = await resolveBinding(selector);
@@ -356,13 +371,19 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 				// The same bash tool, with the seat's environment for everything it spawns.
 				customTools: [createBashToolDefinition(cwd, { spawnHook: context.spawnHook }) as ToolDefinition],
 			});
-			// Extensions bind here: `bindExtensions()` is the only place AgentSession emits its
-			// `sessionStartEvent`, so without this call `_extensionsBound` stays false, no extension in a
-			// hosted session ever sees `session_start`, and `reload()` never restarts extensions. It runs
-			// inside `create()`, before the pane can attach and prompt, and a session refused earlier
-			// never reaches this line. The host has no in-process UI, so the bindings are empty: the
-			// runner keeps its no-op UI context and "print" mode.
-			await bindSharedExtensions(session, revalidate);
+			// The interface starts the extensions, exactly as a normal Pi does: with a user interface and in "tui" mode.
+			// One interface per seat: a session that is loaded again gets the same one.
+			const seatUi = mount(context);
+			await mountSharedInterface(context, session, revalidate, seatUi, () =>
+				seatUi.adopt(session, {
+					cwd,
+					agentDir: deps.agentDir,
+					modelRuntime,
+					settingsManager,
+					resourceLoader: loader,
+					diagnostics: [],
+				}),
+			);
 			session.subscribe((event) => {
 				if (event.type === "thinking_level_changed") thinkingLevel = event.level;
 			});
@@ -396,6 +417,8 @@ export function parseOpenRequest(request: unknown): PilotOpenRequest {
 
 export async function startPilotHost(options: PilotHostOptions): Promise<PilotHost> {
 	const log = options.log ?? (() => {});
+	// Every seat's screen listens for the process exit, so the default warning at 11 listeners means nothing here.
+	process.setMaxListeners(0);
 	// The host renders every pane's screen; the theme is host-wide, like InteractiveMode's.
 	initTheme("dark");
 	// Fail closed BEFORE anything is created, chmod'ed or removed: a custom socketDir must already exist and be trusted.
@@ -427,6 +450,7 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 		assertSeatAvailable,
 		extensions: options.extensions ?? "launcher",
 		extensionPaths: [...(options.extensionPaths ?? [])],
+		log,
 	};
 	const plan = options.plan ?? planPilotSession;
 	// The jiti disk cache is off in a shared host: its directory follows a TMPDIR that seats can re-point and holds unauthenticated code.
@@ -461,7 +485,13 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 				return {
 					cwd: seat.cwd,
 					assertReattach: (model) => seat.assertReattach(model),
-					create: cold ? sessions.open(request.sessionFile, load) : sessions.openLoaded(request.sessionFile, load),
+					create: (context) => {
+						seat.mount?.(context);
+						const open = cold
+							? sessions.open(request.sessionFile, load)
+							: sessions.openLoaded(request.sessionFile, load);
+						return open(context);
+					},
 				};
 			},
 			onRefusal: (file, reason) => log(`refused ${file}: ${reason}`),

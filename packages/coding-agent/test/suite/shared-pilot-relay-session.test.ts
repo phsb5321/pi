@@ -11,6 +11,7 @@ import {
 import { basename, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+	ATTACHED,
 	entryIds,
 	makeRoot,
 	makeSeat,
@@ -63,7 +64,7 @@ describe("shared pilot relay session: a seat attached through the flag", () => {
 		const paneA = pane(first.socketPath, seat, file);
 		await waitUntil(async () => (await first.status()).seats.length === 1, "one seated session");
 		const sessionId = (await first.status()).seats[0].sessionId;
-		await paneA.waitFor(`shared session ${sessionId}`);
+		await paneA.waitFor(ATTACHED);
 		await paneA.type("hello one");
 		await paneA.waitFor("echo: hello one");
 		await onDisk(file, "hello one");
@@ -144,8 +145,8 @@ describe("shared pilot relay session: a seat attached through the flag", () => {
 		const host = await start(seat);
 		const paneA = pane(host.socketPath, seat, fileA);
 		const paneB = pane(host.socketPath, seat, fileB);
-		await paneA.waitFor("shared session");
-		await paneB.waitFor("shared session");
+		await paneA.waitFor(ATTACHED);
+		await paneB.waitFor(ATTACHED);
 		const seats = (await host.status()).seats;
 		expect(seats).toHaveLength(2);
 		expect(new Set(seats.map((entry) => entry.sessionId)).size).toBe(2);

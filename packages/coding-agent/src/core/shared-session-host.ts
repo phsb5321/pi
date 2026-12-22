@@ -20,7 +20,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { createApiProviderScope } from "@earendil-works/pi-ai/compat";
-import type { Editor } from "@earendil-works/pi-tui";
+import type { Editor, Terminal } from "@earendil-works/pi-tui";
 import type { AgentSession, AgentSessionEvent } from "./agent-session.ts";
 import {
 	createRecordedSeatScratch,
@@ -48,6 +48,8 @@ export interface SharedClientContext {
 	readonly spawnHook: BashSpawnHook;
 	/** Trusted pilot factory only; capture its transports before loading extensions. */
 	readonly keepHostProviders?: () => void;
+	/** Gives this client its own interface. It is kept by the client, whatever session stands behind it later. */
+	readonly mountInterface?: (ui: SharedInterface) => void;
 	/** The session was unloaded: the next load starts from the host's transports, without the old extensions' ones. */
 	readonly renewProviders?: () => void;
 	/** Runs work of this client in its provider scope, for work that does not start in one of its own calls. */
@@ -118,6 +120,36 @@ export interface SharedAttachOptions {
 
 type SharedDraft = ReturnType<Editor["snapshotDraft"]>;
 
+/** A pane's connection to a seat's own interface. */
+export interface SharedInterfaceConnection {
+	stop(): void;
+	/** Repaint in full, for a transport that dropped output. */
+	redraw(): void;
+}
+
+/** What a seat's interface needs from the host for one pane. */
+export interface SharedInterfacePane {
+	readonly terminal: Terminal;
+	/** Disconnects the pane: its user quit. */
+	readonly leave: () => void;
+	/** The end of the chat, for a seat that was never loaded in this host and so has no last screen. */
+	readonly messages: () => readonly AgentMessage[];
+	/** Loads the session if the host unloaded it, and keeps it loaded until the returned release is called. Counts as use. */
+	readonly wake: () => Promise<() => void>;
+}
+
+/** A seat's own interface. It belongs to the seat: it outlives every pane, and an unload of the session. */
+export interface SharedInterface {
+	connect(pane: SharedInterfacePane): SharedInterfaceConnection;
+	/**
+	 * The session is about to go. "quit": for good. "reload": unloaded while idle, so drop everything but leave the
+	 * last screen on the pane; the next key wakes the seat.
+	 */
+	release(reason: "quit" | "reload"): void;
+	/** What an unload would lose, or undefined. */
+	heldBy(): string | undefined;
+}
+
 export interface SharedAttachment {
 	/** A writer-scoped view of the registration's draft, invalidated on detach. */
 	draftKey?(): { snapshot: SharedDraft | undefined } | undefined;
@@ -132,6 +164,8 @@ export interface SharedAttachment {
 	readonly sessionId: string;
 	readonly cwd: string;
 	readonly env: Readonly<Record<string, string>>;
+	/** Connect a terminal to the seat's own interface. Absent when the session came without one. */
+	readonly present?: (terminal: Terminal, leave: () => void) => SharedInterfaceConnection;
 	/** Entries after `options.after` up to attach time (all when no cursor), read on each access. */
 	readonly missed: readonly SessionEntry[];
 	subscribe(listener: (event: SharedAttachmentEvent) => void): () => void;
@@ -184,6 +218,8 @@ interface HostedClient {
 	readonly unsubscribe: () => void;
 	/** The questions the pane has not answered yet (F8). */
 	readonly pendingUI: Map<string, PendingUi>;
+	/** The seat's own interface, when its session came with one. */
+	readonly ui: SharedInterface | undefined;
 	current?: AttachmentState;
 }
 
@@ -321,6 +357,31 @@ function tailOf(session: SharedHostedSession): string | undefined {
 // Only sessions started here owe a quit event. Do not retain them or touch cold stand-ins.
 const started = new WeakMap<SharedHostedSession, () => void>();
 
+/** The interface to tell when a session goes. */
+const interfaces = new WeakMap<SharedHostedSession, SharedInterface>();
+
+/**
+ * Give a session the seat's own interface, and wait until `start` has started it. The interface starts the session's
+ * extensions, so this belongs to opening the session: no prompt may run before the guards among them are up, and a
+ * session can be loaded to go on with a turn while no pane is there.
+ */
+export async function mountSharedInterface(
+	context: SharedClientContext,
+	session: AgentSession,
+	assertOwner: () => void,
+	ui: SharedInterface,
+	start: () => Promise<void>,
+): Promise<void> {
+	started.set(session, assertOwner);
+	interfaces.set(session, ui);
+	context.mountInterface?.(ui);
+	try {
+		await start();
+	} catch (error) {
+		return rejectSharedSession(session, error);
+	}
+}
+
 export async function bindSharedExtensions(session: AgentSession, assertOwner: () => void): Promise<void> {
 	started.set(session, assertOwner);
 	try {
@@ -346,6 +407,9 @@ export async function disposeSharedSession(
 	reason: "quit" | "reload" = "quit",
 ): Promise<void> {
 	try {
+		// Before the shutdown event, so extension cleanup cannot repaint a screen that is gone.
+		interfaces.get(session)?.release(reason);
+		interfaces.delete(session);
 		if (started.delete(session) && session.extensionRunner?.hasHandlers("session_shutdown")) {
 			await session.extensionRunner.emit({ type: "session_shutdown", reason });
 		}
@@ -436,8 +500,12 @@ export class SharedSessionHost {
 		};
 		const scope = this.options.isolateApiProviders ? createApiProviderScope() : undefined;
 		const run = scope?.run ?? (<T>(action: () => T) => action());
+		let ui: SharedInterface | undefined;
 		const context: SharedClientContext = Object.freeze({
 			keepHostProviders: scope?.keepHostProviders,
+			mountInterface: (mounted: SharedInterface) => {
+				ui = mounted;
+			},
 			renewProviders: scope?.renew,
 			run,
 			heldBy: () => this.heldBy(clientId),
@@ -481,6 +549,7 @@ export class SharedSessionHost {
 			session,
 			unsubscribe: run(() => session.subscribe((event) => this.deliver(hosted, event))),
 			pendingUI: new Map(),
+			ui,
 		};
 		this.clients.set(clientId, hosted);
 		return session.sessionManager.getSessionId();
@@ -494,7 +563,7 @@ export class SharedSessionHost {
 		if (hosted.inputs > 0) return "input is being handled";
 		if (hosted.pendingUI.size > 0) return "a question waits for the pane";
 		if (hosted.reloadState !== "ready") return "a reload is running or has failed";
-		return undefined;
+		return hosted.ui?.heldBy();
 	}
 
 	/** Whether a client currently has an attachment. */
@@ -618,6 +687,7 @@ export class SharedSessionHost {
 			}
 		};
 		const tail = () => tailOf(session);
+		const { ui } = hosted;
 		const host = this;
 		const draft = {
 			get snapshot() {
@@ -642,6 +712,16 @@ export class SharedSessionHost {
 			sessionId: session.sessionId,
 			cwd: context.cwd,
 			env: context.env,
+			present:
+				ui &&
+				((terminal, leave) => {
+					if (this.closed || !attached()) throw new Error("Shared client is detached");
+					// The interface follows the session itself. Nobody reads this attachment's events, so keep none.
+					state.buffer = undefined;
+					const wake = async () => (await session.prepareCommand?.()) ?? (() => {});
+					const messages = () => session.messages.slice(-20);
+					return ui.connect({ terminal, leave, messages, wake });
+				}),
 			draftKey: () => (!this.closed && attached() ? draft : undefined),
 			replyDrafts: () => (!this.closed && attached() ? replies : undefined),
 			get missed() {
@@ -741,6 +821,8 @@ export class SharedSessionHost {
 	private releaseClient(clientId: string, hosted: HostedClient): Promise<void> {
 		hosted.releasing ??= (async () => {
 			this.refusePendingUI(hosted, "Shared client is released");
+			// An unloaded session is not there to tell its interface.
+			hosted.ui?.release("quit");
 			await hosted.run(async () => {
 				hosted.unsubscribe();
 				await hosted.session.waitForIdle();

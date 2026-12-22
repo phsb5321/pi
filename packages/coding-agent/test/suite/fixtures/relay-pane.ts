@@ -55,6 +55,11 @@ export class RelayPane {
 		return lines.join("\n");
 	}
 
+	/** Whether the program in the pane drew on the alternate screen and has not given the normal one back. */
+	onAlternateScreen(): boolean {
+		return this.screen.buffer.active.type === "alternate";
+	}
+
 	waitFor(text: string): Promise<void> {
 		return waitUntil(() => this.text().includes(text), `pane text ${JSON.stringify(text)}`);
 	}

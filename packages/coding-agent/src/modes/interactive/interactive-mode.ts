@@ -128,6 +128,7 @@ import {
 import type { FullscreenExitOutput, TuiMode } from "../../core/settings-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../../core/slash-commands.ts";
 import { getSourcePackageKey, type SourceInfo } from "../../core/source-info.ts";
+import type { BashOperations } from "../../core/tools/bash.ts";
 import { withBuiltInRenderers } from "../../core/tools/renderers/index.ts";
 import type { TruncationResult } from "../../core/tools/truncate.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
@@ -559,9 +560,9 @@ function getDroppedReasoning(message: AssistantMessage): DroppedReasoning | unde
 
 export class InteractiveMode {
 	private runtimeHost: AgentSessionRuntime;
-	private renderer: TuiMainScreen | TuiAltScreen;
+	protected renderer: TuiMainScreen | TuiAltScreen;
 	private renderCacheEvictionTimer: ReturnType<typeof setTimeout> | undefined;
-	private ui: TUI;
+	protected ui: TUI;
 	private mainScreenRenderState: TuiMainScreenRenderState | undefined;
 	private loadedResourcesContainer: Container;
 	private chatContainer: Container;
@@ -571,13 +572,13 @@ export class InteractiveMode {
 	private pendingMessagesContainer: Container;
 	private statusContainer: Container;
 	private defaultEditor: CustomEditor;
-	private editor: ActiveEditor;
+	protected editor: ActiveEditor;
 	private editorComponentFactory: EditorFactory | undefined;
 	private autocompleteProvider: AutocompleteProvider | undefined;
 	private autocompleteProviderWrappers: AutocompleteProviderFactory[] = [];
 	private fdPath: string | undefined;
 	private editorContainer: Container;
-	private activeSelectorToken?: object;
+	protected activeSelectorToken?: object;
 	private activeSelectorDispose?: () => void;
 	private footer: FooterComponent;
 	private footerContainer: Container;
@@ -655,10 +656,10 @@ export class InteractiveMode {
 	private retryEscapeHandler?: () => void;
 
 	// Messages queued while compaction is running
-	private compactionQueuedMessages: CompactionQueuedMessage[] = [];
+	protected compactionQueuedMessages: CompactionQueuedMessage[] = [];
 
 	// Shutdown state
-	private shutdownRequested = false;
+	protected shutdownRequested = false;
 
 	/** Reports working, blocked, done, and error states to terminals that support OSC 7501. */
 	private readonly programStatus = new ProgramStatusReporter(
@@ -676,7 +677,7 @@ export class InteractiveMode {
 	// Extension UI state
 	// Extension dialogs shown in the editor slot (select, confirm, input, editor, inline custom).
 	// The last entry is visible; see pushExtensionDialog().
-	private extensionDialogs: Array<{ component: ExtensionDialogComponent; blocked: BlockedStatus | undefined }> = [];
+	protected extensionDialogs: Array<{ component: ExtensionDialogComponent; blocked: BlockedStatus | undefined }> = [];
 	/** Numbers the program status sources of blocking overlays, so closing one keeps the others. */
 	private nextBlockingOverlayId = 0;
 	/**
@@ -1278,7 +1279,7 @@ export class InteractiveMode {
 	/**
 	 * Update terminal title with session name and cwd.
 	 */
-	private updateTerminalTitle(): void {
+	protected updateTerminalTitle(): void {
 		const cwdBasename = path.basename(this.sessionManager.getCwd());
 		const sessionName = this.sessionManager.getSessionName();
 		if (sessionName) {
@@ -2330,7 +2331,7 @@ export class InteractiveMode {
 		this.updateTerminalTitle();
 	}
 
-	private async handleFatalRuntimeError(prefix: string, error: unknown): Promise<never> {
+	protected async handleFatalRuntimeError(prefix: string, error: unknown): Promise<never> {
 		const message = error instanceof Error ? error.message : String(error);
 		this.showError(`${prefix}: ${message}`);
 		const extensionHint = this.getCrashExtensionHint(error);
@@ -3452,7 +3453,7 @@ export class InteractiveMode {
 		}
 	}
 
-	private handleStartupSubmit(text: string): void {
+	protected handleStartupSubmit(text: string): void {
 		this.editor.setText(text);
 		this.showStatus("Startup is still in progress");
 	}
@@ -4133,7 +4134,7 @@ export class InteractiveMode {
 	 * If multiple status messages are emitted back-to-back (without anything else being added to the chat),
 	 * we update the previous status line instead of appending new ones to avoid log spam.
 	 */
-	private showStatus(message: string): void {
+	protected showStatus(message: string): void {
 		const children = this.chatContainer.children;
 		const last = children.length > 0 ? children[children.length - 1] : undefined;
 		const secondLast = children.length > 1 ? children[children.length - 2] : undefined;
@@ -4632,7 +4633,7 @@ export class InteractiveMode {
 	 */
 	private isShuttingDown = false;
 
-	private async shutdown(options?: { fromSignal?: boolean; idleTtlMin?: number }): Promise<void> {
+	protected async shutdown(options?: { fromSignal?: boolean; idleTtlMin?: number }): Promise<void> {
 		if (this.isShuttingDown) return;
 		this.isShuttingDown = true;
 		// Keep signal handlers registered until terminal cleanup has completed.
@@ -4688,7 +4689,7 @@ export class InteractiveMode {
 	/**
 	 * Opt-in idle TTL for worker panes (PI_PANE_TTL_MIN, see core/pane-ttl.ts). Unset means no timer.
 	 */
-	private startPaneTtl(): void {
+	protected startPaneTtl(): void {
 		const parsed = parsePaneTtl(process.env);
 		if (parsed.warning) this.showWarning(parsed.warning);
 		if (!parsed.config || this.paneTtl) return;
@@ -4792,7 +4793,7 @@ export class InteractiveMode {
 		await this.shutdown();
 	}
 
-	private registerSignalHandlers(): void {
+	protected registerSignalHandlers(): void {
 		this.unregisterSignalHandlers();
 
 		const signals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP"];
@@ -4844,7 +4845,7 @@ export class InteractiveMode {
 		this.signalCleanupHandlers = [];
 	}
 
-	private handleCtrlZ(): void {
+	protected handleCtrlZ(): void {
 		if (process.platform === "win32") {
 			this.showStatus("Suspend to background is not supported on Windows");
 			return;
@@ -4923,7 +4924,7 @@ export class InteractiveMode {
 		}
 	}
 
-	private updateEditorBorderColor(): void {
+	protected updateEditorBorderColor(): void {
 		if (this.isBashMode) {
 			this.editor.borderColor = theme.getBashModeBorderColor();
 		} else {
@@ -5003,7 +5004,7 @@ export class InteractiveMode {
 		this.showStatus(`Thinking blocks: ${this.hideThinkingBlock ? "hidden" : "visible"}`);
 	}
 
-	private async handleOpenExternalEditor(): Promise<void> {
+	protected async handleOpenExternalEditor(): Promise<void> {
 		const editorCmd = this.settingsManager.getExternalEditorCommand();
 		const content = this.editor.getExpandedText?.() ?? this.editor.getText();
 		this.ui.stop();
@@ -7401,6 +7402,11 @@ export class InteractiveMode {
 		this.ui.requestRender();
 	}
 
+	/** How `!` commands run when no extension takes them. Undefined: in this process's own environment. */
+	protected get bashOperations(): BashOperations | undefined {
+		return undefined;
+	}
+
 	private async handleBashCommand(command: string, excludeFromContext = false): Promise<void> {
 		const extensionRunner = this.session.extensionRunner;
 
@@ -7475,7 +7481,7 @@ export class InteractiveMode {
 						this.ui.requestRender();
 					}
 				},
-				{ excludeFromContext, operations: eventResult?.operations },
+				{ excludeFromContext, operations: eventResult?.operations ?? this.bashOperations },
 			);
 
 			if (this.bashComponent) {

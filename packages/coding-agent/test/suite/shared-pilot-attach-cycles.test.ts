@@ -24,6 +24,7 @@ import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "no
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+	ATTACHED,
 	control,
 	entryIds,
 	hostArgs,
@@ -423,10 +424,10 @@ describe("shared pilot attach cycles: attach, turn, reload and detach retain not
 			const started = Date.now();
 			const pane = new Pane(relayArgs(host.socketPath, file), seat.env({}), { cwd: seat.cwd });
 			cleanups.push(() => pane.close());
-			await pane.waitFor("shared session");
+			await pane.waitFor(ATTACHED);
 			if (cycle === 1) {
 				sessionId = (await host.status()).seats[0].sessionId;
-				await pane.waitFor(`shared session ${sessionId}`);
+				await pane.waitFor(ATTACHED);
 			} else {
 				// A reattach redraws the chat: the previous cycle's turn is on the screen.
 				await pane.waitFor(`echo: cycle ${cycle - 1}`);

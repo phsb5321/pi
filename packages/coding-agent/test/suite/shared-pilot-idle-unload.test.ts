@@ -28,7 +28,7 @@ import {
 	planPilotSession,
 	startPilotHost,
 } from "../../src/modes/shared-host/pilot-host.ts";
-import { presentSharedSession, RemoteTerminal } from "../../src/modes/shared-host/presentation.ts";
+import { RemoteTerminal } from "../../src/modes/shared-host/presentation.ts";
 import { makeTrustedRoot } from "../fixtures/trusted-root.ts";
 import { getMessageText } from "./harness.ts";
 
@@ -268,9 +268,10 @@ describe("shared pilot host: idle sessions are unloaded", () => {
 				entry.type === "message" && entry.message.role === "user" ? [getMessageText(entry.message)] : [],
 			);
 		const terminal = new RemoteTerminal(() => {}, 80, 24);
-		const screen = presentSharedSession(pane, terminal);
+		const screen = pane.present!(terminal, () => {});
 		terminal.input("half a thought");
-		expect(await sessions.evictIdle()).toBe(1);
+		// Typing counts as use for a moment.
+		await vi.waitFor(async () => expect(await sessions.evictIdle()).toBe(1), { timeout: 30_000 });
 		terminal.input(", finished\r");
 		await vi.waitFor(() => expect(sent()).toContain("half a thought, finished"), { timeout: 30_000 });
 		await vi.waitFor(async () => expect(await sessions.evictIdle()).toBe(1), { timeout: 30_000 });
@@ -282,9 +283,8 @@ describe("shared pilot host: idle sessions are unloaded", () => {
 		});
 		const next = await attach();
 		const nextTerminal = new RemoteTerminal(() => {}, 80, 24);
-		const nextScreen = presentSharedSession(next, nextTerminal);
+		const nextScreen = next.present!(nextTerminal, () => {});
 		undo.push(() => nextScreen.stop());
-		expect(sessions.liveCount).toBe(0);
 		nextTerminal.input("\r");
 		await vi.waitFor(() => expect(sent()).toContain("typed before the pane went"), { timeout: 30_000 });
 	});
@@ -377,6 +377,35 @@ describe("shared pilot host: idle sessions are unloaded", () => {
 		writeFileSync(join(host.sessionsDir, "b.jsonl"), readFileSync(sessionFile, "utf8"));
 		await expect(open("b", true)).rejects.toThrow(/no owner binding/);
 		owner.binding = assigned;
+	});
+
+	it("shows a seat that comes back unloaded on pi's own interface, and typing wakes it", async () => {
+		const root = newRoot();
+		const before = await start({}, PROBE, root);
+		const seat = await before.open("a");
+		await seat.pane.prompt("first");
+		await before.host.close();
+
+		const { sessions, open, requests } = await start({}, PROBE, root);
+		const { pane } = await open("a", true);
+		let shown = "";
+		const terminal = new RemoteTerminal(
+			(data) => {
+				shown += data;
+			},
+			80,
+			24,
+		);
+		const screen = pane.present!(terminal, () => {});
+		undo.push(() => screen.stop());
+		expect(shown).toContain("echo: first");
+		expect(shown).toContain("This seat is asleep");
+		expect(sessions.liveCount).toBe(0);
+
+		terminal.input("typed into a sleeping seat\r");
+		await vi.waitFor(() => expect(requests.at(-1)).toContain("typed into a sleeping seat"), { timeout: 30_000 });
+		// The context meter in the footer of pi's own interface.
+		await vi.waitFor(() => expect(shown).toContain("(auto)"), { timeout: 30_000 });
 	});
 
 	it("asks the owner again before an unloaded seat attaches or loads", async () => {
