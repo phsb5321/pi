@@ -308,10 +308,22 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 	}
 	let checkOwner: ((current: PilotSeatBinding) => void) | undefined;
 	let ui: HostedInterface | undefined;
+	/** The seat's one interface. A seat that comes back unloaded gets it before it has a session. */
+	function mount(context: SharedClientContext): HostedInterface {
+		ui ??= new HostedInterface({
+			spawnHook: context.spawnHook,
+			run: context.run,
+			env: context.env,
+			log: deps.log,
+		});
+		context.mountInterface?.(ui);
+		return ui;
+	}
 	// The pane may change the assigned level (/thinking); an unload must not change it back.
 	let thinkingLevel: ThinkingLevel | undefined;
 	return {
 		cwd,
+		mount,
 		async assertReattach(selector) {
 			if (!checkOwner && !unloaded) throw new Error("Seat has no resident assignment");
 			const binding = await resolveBinding(selector);
@@ -399,13 +411,7 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 			const recover = deps.turns?.keep(context.clientId, session);
 			// The interface starts the extensions, exactly as a normal Pi does: with a user interface and in "tui" mode.
 			// One interface per seat: a session that is loaded again gets the same one.
-			ui ??= new HostedInterface({
-				spawnHook: context.spawnHook,
-				run: context.run,
-				env: context.env,
-				log: deps.log,
-			});
-			const seatUi = ui;
+			const seatUi = mount(context);
 			await mountSharedInterface(context, session, revalidate, seatUi, () =>
 				seatUi.adopt(session, {
 					cwd,
@@ -533,7 +539,13 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 				return {
 					cwd: seat.cwd,
 					assertReattach: (model) => seat.assertReattach(model),
-					create: cold ? sessions.open(request.sessionFile, load) : sessions.openLoaded(request.sessionFile, load),
+					create: (context) => {
+						seat.mount?.(context);
+						const open = cold
+							? sessions.open(request.sessionFile, load)
+							: sessions.openLoaded(request.sessionFile, load);
+						return open(context);
+					},
 				};
 			},
 			onRefusal: (file, reason) => log(`refused ${file}: ${reason}`),
