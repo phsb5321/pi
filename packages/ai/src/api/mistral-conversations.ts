@@ -19,6 +19,7 @@ import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { shortHash } from "../utils/hash.ts";
 import { headersToRecord } from "../utils/headers.ts";
 import { getIdentityHeaders } from "../utils/identity.ts";
+import { recordServerWait } from "../utils/provider-retry.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 import { SseDecoder } from "../utils/sse.ts";
 import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
@@ -171,6 +172,7 @@ export const stream: StreamFunction<"mistral-conversations", MistralOptions> = (
 		} catch (error) {
 			output.stopReason = options?.signal?.aborted ? "aborted" : "error";
 			output.errorMessage = formatMistralError(error);
+			recordServerWait(output, error);
 			stream.push({ type: "error", reason: output.stopReason, error: output });
 			stream.end();
 		}
@@ -324,7 +326,7 @@ async function requestMistralStream(
 
 	if (!response.ok) {
 		const body = await response.text();
-		throw new MistralHttpError(response.status, body, response.statusText);
+		throw new MistralHttpError(response.status, body, response.statusText, response.headers);
 	}
 	if (!response.body) {
 		throw new Error("Mistral response has no body");
@@ -336,12 +338,14 @@ async function requestMistralStream(
 class MistralHttpError extends Error {
 	statusCode: number;
 	body: string;
+	headers: Headers;
 
-	constructor(statusCode: number, body: string, statusText: string) {
+	constructor(statusCode: number, body: string, statusText: string, headers: Headers) {
 		super(statusText || `Request failed with status ${statusCode}`);
 		this.name = "MistralHttpError";
 		this.statusCode = statusCode;
 		this.body = body;
+		this.headers = headers;
 	}
 }
 

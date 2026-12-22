@@ -29,6 +29,7 @@ import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { headersToRecord, providerHeadersToRecord } from "../utils/headers.ts";
 import { getIdentityHeaders } from "../utils/identity.ts";
 import { getProviderEnvValue } from "../utils/provider-env.ts";
+import { recordServerWait } from "../utils/provider-retry.ts";
 import { SseDecoder } from "../utils/sse.ts";
 import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
 import { ownedSlice } from "../utils/text.ts";
@@ -103,12 +104,14 @@ type PiMessagesErrorBody = {
 export class PiMessagesResponseError extends Error {
 	code?: string;
 	readonly diagnosticDetails: JsonObject;
+	readonly headers: Headers;
 
-	constructor(message: string, code: string | undefined, diagnosticDetails: JsonObject) {
+	constructor(message: string, code: string | undefined, diagnosticDetails: JsonObject, headers: Headers) {
 		super(message);
 		this.name = "PiMessagesResponseError";
 		this.code = code;
 		this.diagnosticDetails = diagnosticDetails;
+		this.headers = headers;
 	}
 }
 
@@ -147,17 +150,22 @@ function createPiMessagesResponseError(
 ): PiMessagesResponseError {
 	const errorBody = parsePiMessagesErrorBody(body);
 	const code = typeof errorBody?.error?.code === "string" ? errorBody.error.code : undefined;
-	return new PiMessagesResponseError(formatPiMessagesResponseError(response, body, errorBody), code, {
-		version: 1,
-		provider: model.provider,
-		model: model.id,
-		url: url.toString(),
-		status: response.status,
-		statusText: response.statusText,
-		...(errorBody?.error === undefined ? {} : { error: errorBody.error as JsonValue }),
-		...(errorBody ? {} : { body: truncateDiagnosticString(body) }),
-		timestampMs: Date.now(),
-	});
+	return new PiMessagesResponseError(
+		formatPiMessagesResponseError(response, body, errorBody),
+		code,
+		{
+			version: 1,
+			provider: model.provider,
+			model: model.id,
+			url: url.toString(),
+			status: response.status,
+			statusText: response.statusText,
+			...(errorBody?.error === undefined ? {} : { error: errorBody.error as JsonValue }),
+			...(errorBody ? {} : { body: truncateDiagnosticString(body) }),
+			timestampMs: Date.now(),
+		},
+		response.headers,
+	);
 }
 
 function createEmptyUsage(): PiMessagesUsage {
@@ -331,6 +339,8 @@ function createErrorEvent(model: Model<"pi-messages">, error: unknown, aborted: 
 		errorMessage: error instanceof Error ? error.message : String(error),
 		timestamp: Date.now(),
 	};
+
+	recordServerWait(assistantMessage, error);
 
 	if (!aborted && error instanceof PiMessagesResponseError) {
 		appendAssistantMessageDiagnostic(
