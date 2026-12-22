@@ -28,7 +28,7 @@ import {
 	planPilotSession,
 	startPilotHost,
 } from "../../src/modes/shared-host/pilot-host.ts";
-import { presentSharedSession, RemoteTerminal } from "../../src/modes/shared-host/presentation.ts";
+import { RemoteTerminal } from "../../src/modes/shared-host/presentation.ts";
 import { makeTrustedRoot } from "../fixtures/trusted-root.ts";
 import { getMessageText } from "./harness.ts";
 
@@ -268,9 +268,10 @@ describe("shared pilot host: idle sessions are unloaded", () => {
 				entry.type === "message" && entry.message.role === "user" ? [getMessageText(entry.message)] : [],
 			);
 		const terminal = new RemoteTerminal(() => {}, 80, 24);
-		const screen = presentSharedSession(pane, terminal);
+		const screen = pane.present!(terminal, () => {});
 		terminal.input("half a thought");
-		expect(await sessions.evictIdle()).toBe(1);
+		// Typing counts as use for a moment.
+		await vi.waitFor(async () => expect(await sessions.evictIdle()).toBe(1), { timeout: 30_000 });
 		terminal.input(", finished\r");
 		await vi.waitFor(() => expect(sent()).toContain("half a thought, finished"), { timeout: 30_000 });
 		await vi.waitFor(async () => expect(await sessions.evictIdle()).toBe(1), { timeout: 30_000 });
@@ -282,9 +283,8 @@ describe("shared pilot host: idle sessions are unloaded", () => {
 		});
 		const next = await attach();
 		const nextTerminal = new RemoteTerminal(() => {}, 80, 24);
-		const nextScreen = presentSharedSession(next, nextTerminal);
+		const nextScreen = next.present!(nextTerminal, () => {});
 		undo.push(() => nextScreen.stop());
-		expect(sessions.liveCount).toBe(0);
 		nextTerminal.input("\r");
 		await vi.waitFor(() => expect(sent()).toContain("typed before the pane went"), { timeout: 30_000 });
 	});

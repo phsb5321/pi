@@ -12,6 +12,7 @@
  */
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { endFailedSeat } from "./modes/shared-host/hosted-interface.ts";
 import { getPilotHostAuthority, type PilotExtensionSet, startPilotHost } from "./modes/shared-host/pilot-host.ts";
 
 const USAGE =
@@ -64,6 +65,12 @@ async function main(argv: string[]): Promise<number> {
 		return 64;
 	}
 	const log = (line: string) => console.log(`${new Date().toISOString()} ${line}`);
+	// An error that nobody caught belongs to one seat, if it can be told which. Without that the host's state is unknown.
+	process.on("uncaughtException", (error) => {
+		if (endFailedSeat(error)) return;
+		log(`uncaught exception: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
+		process.exit(1);
+	});
 	const host = await startPilotHost({
 		sessionsDir: resolve(values.sessions),
 		socketDir: values["socket-dir"] ? resolve(values["socket-dir"]) : undefined,

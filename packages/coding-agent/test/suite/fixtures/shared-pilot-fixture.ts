@@ -250,13 +250,16 @@ export async function openProbePanes(
 			cwd,
 		});
 		onFinish(() => pane.close());
-		await pane.waitFor("shared session");
+		await pane.waitFor(ATTACHED);
 		return pane;
 	};
 	const paneA = await attach("a", "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", seat.cwd);
 	const paneB = await attach("b", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", cwdB);
 	return { root, receiptPath, seat, cwdB, host, paneA, paneB };
 }
+
+/** Always on the screen of an attached pane: the context meter in the footer of Pi's own interface. */
+export const ATTACHED = "(auto)";
 
 export function relayArgs(socketPath: string, sessionFile: string, model = "faux/echo"): string[] {
 	return ["--shared-host", socketPath, "--session", sessionFile, "--model", model];

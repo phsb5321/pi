@@ -35,7 +35,7 @@ import { ensurePrivateDirectory } from "../../core/seat-scratch.ts";
 import type { SharedAttachment, SharedClientCredentials, SharedSessionHost } from "../../core/shared-session-host.ts";
 import { assertSocketPathSafe } from "../../core/trusted-directory.ts";
 import { presentSharedSession, RemoteTerminal, type SharedPresentation } from "./presentation.ts";
-import { SHARED_HOST_PROTOCOL } from "./protocol.ts";
+import { RELAY_GOODBYE, SHARED_HOST_PROTOCOL } from "./protocol.ts";
 import { claimLock, releaseLock } from "./socket-lock.ts";
 
 const HELLO = /^([0-9a-f]{64}) (\d{1,4}) (\d{1,4})$/;
@@ -54,6 +54,8 @@ export const MAX_ROWS = 200;
 /** How long a grant waits for the previous relay of its client to detach (F11). */
 const ATTACH_WAIT_MS = 2000;
 const ATTACH_POLL_MS = 25;
+/** How long a closing host waits for a relay to take its last output. */
+const CLOSE_FLUSH_MS = 500;
 
 export interface SharedSocketServerOptions {
 	host: SharedSessionHost;
@@ -171,6 +173,8 @@ export class SharedSocketServer {
 	private readonly terminals = new Map<string, RemoteTerminal>();
 	private readonly outputs = new Map<string, BoundedOutput>();
 	private readonly sockets = new Set<Socket>();
+	/** Restores the terminal of an attached relay and detaches it. */
+	private readonly detaches = new Map<Socket, () => void>();
 	private readonly server: Server;
 
 	private constructor(options: SharedSocketServerOptions, grantDir: string, lock: string) {
@@ -239,7 +243,13 @@ export class SharedSocketServer {
 
 	async close(): Promise<void> {
 		for (const key of [...this.grants.keys()]) this.revoke(key);
-		for (const socket of this.sockets) socket.destroy();
+		// An attached pane may be on the alternate screen with mouse reporting on. Give its shell a normal terminal back
+		// before the socket goes; a relay that does not read is not waited for.
+		for (const detach of [...this.detaches.values()]) detach();
+		for (const socket of this.sockets) {
+			socket.destroySoon();
+			setTimeout(() => socket.destroy(), CLOSE_FLUSH_MS).unref();
+		}
 		await new Promise<void>((resolve) => this.server.close(() => resolve()));
 		rmSync(this.options.socketPath, { force: true });
 		releaseLock(this.lock);
@@ -367,13 +377,21 @@ export class SharedSocketServer {
 			);
 			terminal = remote;
 			this.terminals.set(clientId, remote);
-			presentation = presentSharedSession(attachment, remote);
+			presentation = attachment.present
+				? // A user who quits gets the shell back: restore the terminal, then end the relay on purpose.
+					attachment.present(remote, () => {
+						presentation?.stop();
+						socket.end(RELAY_GOODBYE);
+					})
+				: presentSharedSession(attachment, remote);
 			detach = () => {
+				this.detaches.delete(socket);
 				presentation?.stop();
 				attachment.detach();
 				if (this.terminals.get(clientId) === remote) this.terminals.delete(clientId);
 				if (this.outputs.get(clientId) === output) this.outputs.delete(clientId);
 			};
+			this.detaches.set(socket, detach);
 			notify("attached");
 		};
 

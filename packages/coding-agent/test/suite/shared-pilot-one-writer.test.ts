@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+	ATTACHED,
 	entryIds,
 	expectAlreadyServed,
 	makeRoot,
@@ -49,7 +50,7 @@ describe("shared pilot one writer: one pane writes one session file", () => {
 		const file = join(seat.sessionDir, "2026-12-05T00-00-00-000Z_22222222-2222-4222-8222-222222222222.jsonl");
 		const host = await start(seat);
 		const first = pane(host.socketPath, seat, file);
-		await first.waitFor("shared session");
+		await first.waitFor(ATTACHED);
 		await first.type("first question");
 		await first.waitFor("echo: first question");
 		await settled(file, "first question");
@@ -58,7 +59,7 @@ describe("shared pilot one writer: one pane writes one session file", () => {
 		const second = pane(host.socketPath, seat, file);
 		expect(await second.exited).toBe(77);
 		expect(second.text()).toContain("already has a writer");
-		expect(second.text()).not.toContain("shared session");
+		expect(second.text()).not.toContain(ATTACHED);
 		expect(entryIds(file)).toEqual(before);
 		expect((await host.status()).seats).toHaveLength(1);
 
@@ -81,7 +82,7 @@ describe("shared pilot one writer: one pane writes one session file", () => {
 		]);
 		expect(loser.code).toBe(77);
 		const winner = loser.pane === a ? b : a;
-		await winner.waitFor("shared session");
+		await winner.waitFor(ATTACHED);
 		expect(winner.process.exitCode).toBeNull();
 		expect((await host.status()).seats).toHaveLength(1);
 		await winner.type("won the race");
@@ -96,13 +97,13 @@ describe("shared pilot one writer: one pane writes one session file", () => {
 		const first = pane(host.socketPath, seat, file);
 		await waitUntil(async () => (await host.status()).seats.length === 1, "the first seat");
 		const sessionId = (await host.status()).seats[0].sessionId;
-		await first.waitFor(`shared session ${sessionId}`);
+		await first.waitFor(ATTACHED);
 		first.kill();
 		expect(await first.exited).toBe(128 + 9);
 		await waitUntil(async () => (await host.status()).seats[0]?.attached === false, "the host to detach");
 
 		const second = pane(host.socketPath, seat, file);
-		await second.waitFor(`shared session ${sessionId}`);
+		await second.waitFor(ATTACHED);
 		expect((await host.status()).seats).toMatchObject([{ sessionId, attached: true }]);
 	});
 
@@ -111,7 +112,7 @@ describe("shared pilot one writer: one pane writes one session file", () => {
 		const file = join(seat.sessionDir, "2026-12-05T00-00-00-000Z_55555555-5555-4555-8555-555555555555.jsonl");
 		const first = await start(seat);
 		const paneA = pane(first.socketPath, seat, file);
-		await paneA.waitFor("shared session");
+		await paneA.waitFor(ATTACHED);
 		const owner = await first.pid();
 
 		await expectAlreadyServed(seat, first, owner);

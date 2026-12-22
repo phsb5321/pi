@@ -3,6 +3,7 @@ import { connect } from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+	ATTACHED,
 	entryIds,
 	frame,
 	makeRoot,
@@ -37,7 +38,7 @@ describe("shared pilot reattach: detach and reattach lose no entry", () => {
 		cleanups.push(() => host.stop());
 		const first = new Pane(relayArgs(host.socketPath, file), seat.env({}), { cwd: seat.cwd });
 		cleanups.push(() => first.close());
-		await first.waitFor("shared session");
+		await first.waitFor(ATTACHED);
 		await first.type("before detach");
 		await first.waitFor("echo: before detach");
 		await waitUntil(() => readFileSync(file, "utf8").includes("before detach"), "the first turn on disk");
@@ -80,7 +81,7 @@ describe("shared pilot reattach: detach and reattach lose no entry", () => {
 		cleanups.push(() => second.close());
 		await second.waitFor("echo: while detached");
 		const screen = second.text();
-		for (const text of [`shared session ${sessionId}`, "before detach", "echo: before detach", "while detached"]) {
+		for (const text of [ATTACHED, "before detach", "echo: before detach", "while detached"]) {
 			expect(screen).toContain(text);
 		}
 		const ids2 = entryIds(file);
