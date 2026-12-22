@@ -1,8 +1,73 @@
 import assert from "node:assert";
 import { describe, it } from "node:test";
-import { visibleWidth, wrapTextWithAnsi } from "../src/utils.ts";
+import { sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "../src/utils.ts";
+
+describe("grapheme fast path", () => {
+	it("measures, truncates and slices on the same clusters as Intl.Segmenter", () => {
+		const units = [
+			"a",
+			" ",
+			"é",
+			"e\u0301",
+			"漢",
+			"か\u3099",
+			"👩‍💻",
+			"🇧🇷",
+			"🇧",
+			"│",
+			"▇",
+			"…",
+			"한",
+			"ก็",
+			"नि",
+			"\u200d",
+			"️",
+			"✈️",
+			"ﾊﾟ",
+		];
+		const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+		let seed = 11;
+		const next = (n: number) => {
+			seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+			return seed % n;
+		};
+		for (let i = 0; i < 4000; i++) {
+			const text = Array.from({ length: 1 + next(12) }, () => units[next(units.length)]).join("");
+			const clusters = [...segmenter.segment(text)].map(({ segment }) => segment);
+			assert.strictEqual(
+				visibleWidth(text),
+				clusters.reduce((sum, cluster) => sum + visibleWidth(cluster), 0),
+				text,
+			);
+			const width = 1 + next(12);
+			let fit = "";
+			let used = 0;
+			for (const cluster of clusters) {
+				if (used + visibleWidth(cluster) > width) break;
+				fit += cluster;
+				used += visibleWidth(cluster);
+			}
+			const cut = truncateToWidth(text, width, "");
+			assert.strictEqual(
+				cut === text ? cut : cut.replace("\x1b[0m", ""),
+				visibleWidth(text) <= width ? text : fit,
+				text,
+			);
+			assert.ok(visibleWidth(sliceByColumn(text, 0, width, true)) <= width, text);
+		}
+	});
+});
 
 describe("wrapTextWithAnsi", () => {
+	it("keeps combining marks, CJK breaks, and joined emoji in mixed styled prose", () => {
+		assert.deepStrictEqual(wrapTextWithAnsi("café café 漢字 👩‍💻 é é", 7), ["café", "café 漢", "字 👩‍💻 é", "é"]);
+		assert.deepStrictEqual(wrapTextWithAnsi("ab \x1b[4m漢字 👩‍💻 é\x1b[24m xyz", 6), [
+			"ab \x1b[4m漢\x1b[24m",
+			"\x1b[4m字 👩‍💻\x1b[24m",
+			"\x1b[4mé\x1b[24m xyz",
+		]);
+	});
+
 	describe("underline styling", () => {
 		it("should not apply underline style before the styled text", () => {
 			const underlineOn = "\x1b[4m";

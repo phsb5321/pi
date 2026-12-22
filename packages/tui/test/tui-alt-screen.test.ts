@@ -1879,6 +1879,50 @@ describe("TuiAltScreen", () => {
 		assert.ok(terminal.events.some((event) => event.type === "write" && event.data.includes("\x1b[?1004l")));
 	});
 
+	it("draws fewer frames while unfocused and returns to full rate on focus", async () => {
+		const terminal = new RecordingTerminal(20, 4);
+		const tui = new TuiAltScreen(terminal);
+		tui.setUnfocusedRenderInterval(200);
+		const text = new Text("0", 0, 0);
+		tui.addChild(text);
+		tui.start();
+		await terminal.waitForRender();
+		const frames = () =>
+			terminal.events.filter((event) => event.type === "write" && event.data.includes("\x1b[?2026h")).length;
+		const stream = async (label: string) => {
+			const before = frames();
+			for (let i = 0; i < 20; i++) {
+				text.setText(`${label} ${i}`);
+				tui.requestRender();
+				await new Promise((resolve) => setTimeout(resolve, 20));
+			}
+			return frames() - before;
+		};
+
+		const focused = await stream("focused");
+		terminal.sendInput("\x1b[O");
+		assert.strictEqual(tui.isTerminalFocused(), false);
+		const unfocused = await stream("unfocused");
+		assert.ok(unfocused <= focused / 2, `unfocused ${unfocused} vs focused ${focused} frames`);
+
+		terminal.sendInput("\x1b[I");
+		assert.strictEqual(tui.isTerminalFocused(), true);
+		assert.ok((await stream("again")) > unfocused, "focus restores the full rate");
+		tui.stop();
+	});
+
+	it("leaves the seeded unfocused state on the first focus report", () => {
+		const terminal = new RecordingTerminal(20, 4);
+		const tui = new TuiAltScreen(terminal);
+		tui.setUnfocusedRenderInterval(200);
+		tui.start();
+		tui.seedTerminalFocus(false);
+		assert.strictEqual(tui.isTerminalFocused(), false);
+		terminal.sendInput("\x1b[I");
+		assert.strictEqual(tui.isTerminalFocused(), true);
+		tui.stop();
+	});
+
 	it("clears an active visible selection on focus loss and ignores orphan events", async () => {
 		const terminal = new RecordingTerminal(20, 4);
 		const tui = new TuiAltScreen(terminal);

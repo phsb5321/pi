@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Fixed the unfocused frame interval doing nothing in fullscreen mode: focus reports were consumed for the mouse and never reached the frame scheduler, and a terminal that started unfocused stayed at the slow interval after it gained focus
+- Reduced the cost of measuring, truncating, slicing and wrapping text with non-ASCII characters: runs of standalone graphemes no longer go through `Intl.Segmenter`
+
 ## [1.7.0] - 2026-11-27
 
 ### Added

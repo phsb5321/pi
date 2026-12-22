@@ -1179,7 +1179,7 @@ export abstract class TuiBase extends Container implements TUI {
 
 	/**
 	 * Ask the terminal for focus events (CSI ?1004) only while a slower unfocused interval is configured.
-	 * Fullscreen mode already owns ?1004 for its mouse handling and keeps doing so.
+	 * Fullscreen mode already owns ?1004 for its mouse handling and reports focus from there.
 	 */
 	private syncFocusReporting(): void {
 		if (this.mode !== "regular") return;
@@ -1208,12 +1208,12 @@ export abstract class TuiBase extends Container implements TUI {
 		if (!this.focusEventSeen) this.terminalFocused = focused;
 	}
 
-	private setTerminalFocused(focused: boolean): void {
+	protected setTerminalFocused(focused: boolean): void {
 		this.focusEventSeen = true;
 		if (this.terminalFocused === focused) return;
 		this.terminalFocused = focused;
-		// Regaining focus repaints now instead of waiting out the slower interval.
-		if (focused) this.requestImmediateRender();
+		// Regaining focus draws a waiting frame now instead of waiting out the slower interval.
+		if (focused && this.renderRequested) this.requestImmediateRender();
 	}
 
 	renderNow(force = false): void {
