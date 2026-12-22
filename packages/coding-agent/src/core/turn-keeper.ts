@@ -167,7 +167,8 @@ interface KeptSeat {
 export class TurnKeeper {
 	private readonly journal: TurnJournal;
 	private readonly onError: (clientId: string, error: unknown) => void;
-	private readonly seats = new Map<string, KeptSeat>();
+	/** Weak: a session holds its own seat, and a session that the host unloads must leave the memory. */
+	private readonly seats = new Map<string, WeakRef<KeptSeat>>();
 	private draining = false;
 
 	constructor(journal: TurnJournal, onError: (clientId: string, error: unknown) => void = () => {}) {
@@ -201,7 +202,7 @@ export class TurnKeeper {
 			recovering: left !== undefined,
 			stopped: false,
 		};
-		this.seats.set(clientId, seat);
+		this.seats.set(clientId, new WeakRef(seat));
 		// Every way to send a message ends here: the interface, an attachment and the extensions call `session.prompt`.
 		session.prompt = (text, options) => this.send(seat, text, options);
 		// The agent loop awaits this after the session saved the step, so a held turn has lost nothing.
@@ -302,7 +303,7 @@ export class TurnKeeper {
 	 */
 	async drain(ms: number): Promise<void> {
 		this.draining = true;
-		const seats = [...this.seats.values()];
+		const seats = [...this.seats.values()].flatMap((seat) => seat.deref() ?? []);
 		for (const seat of seats) if (seat.turn) this.save(seat, { ...seat.turn, planned: true });
 		const busy = () => seats.filter((seat) => !seat.release && !seat.session.isIdle);
 		const deadline = Date.now() + ms;
