@@ -221,6 +221,12 @@ export interface ScopedConfigValueOptions {
 	};
 }
 
+/** The scope of a hosted seat. The shell is the one `execSync` uses for the same command in a standalone pi. */
+export function seatConfigScope(cwd: string, env: Readonly<NodeJS.ProcessEnv>): ScopedConfigValueOptions {
+	const defined = Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined);
+	return { cwd, env: Object.fromEntries(defined), shell: { shell: "/bin/sh", args: ["-c"] } };
+}
+
 /**
  * Resolve configuration within one seat's explicit environment and cwd. Command results
  * belong to the resolver, not the process; discard the resolver when its identity changes.

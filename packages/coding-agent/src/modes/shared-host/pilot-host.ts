@@ -11,9 +11,9 @@
  * session with `createAgentSession`, so extensions, settings and tools load the usual way. The
  * socket server seats panes and renders their screens.
  *
- * The session's environment comes from the pane that opened it: extension contexts through
- * `runtime.sessionEnv` and the bash tool through the shared spawn hook. The rest of this process
- * (Node, settings, the extension modules per cwd) is the host's.
+ * The session's environment comes from the pane that opened it, through `runtime.sessionEnv`: extension
+ * contexts, the shell tools, MCP servers, key commands and output files all start from it. The rest of this
+ * process (Node, settings, the extension modules per cwd) is the host's.
  *
  * Provider authority: this host has none of its own. A trusted owner preload configures one
  * `PilotSeatBindingResolver`; without it the host does not start. For the canonical seat identity that
@@ -35,8 +35,9 @@
  * A pane that comes back after a restart of the host asks for an unloaded seat (`unloaded: true`), so a host
  * with many seats starts at once instead of loading them all.
  *
- * ponytail: one bash tool per seat carries the spawn hook. MCP, skills and packages load as in a
- * standalone Pi. There is no transcript lock against a standalone Pi on the same file.
+ * A pane sends no flags. Its launcher exports them in `PI_SEAT_ARGS` (see `seatFlags`).
+ *
+ * ponytail: there is no transcript lock against a standalone Pi on the same file.
  */
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -49,17 +50,19 @@ import {
 	registerApiProvider,
 	registerFauxProvider,
 } from "@earendil-works/pi-ai/compat";
+import { parseArgs } from "../../cli/args.ts";
 import { getAgentDir } from "../../config.ts";
-import type { ToolDefinition } from "../../core/extensions/index.ts";
 import { disableExtensionTranspileCache } from "../../core/extensions/loader.ts";
 import { ModelRuntime, type SharedProviderAuthority } from "../../core/model-runtime.ts";
+import { type ScopedConfigValueOptions, seatConfigScope } from "../../core/resolve-config-value.ts";
 import { DefaultResourceLoader } from "../../core/resource-loader.ts";
 import { createAgentSession } from "../../core/sdk.ts";
 import { SessionManager } from "../../core/session-manager.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
 import { mountSharedInterface, type SharedClientContext, SharedSessionHost } from "../../core/shared-session-host.ts";
 import { readSessionHeader, SessionLru } from "../../core/shared-session-lru.ts";
-import { createBashToolDefinition } from "../../core/tools/bash.ts";
+import { BUILTIN_PATH_PREFIX } from "../../core/source-info.ts";
+import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
 import { prepareHostDirectory, prepareScratchParent } from "../../core/trusted-directory.ts";
 import { builtInExtensions } from "../../extensions/index.ts";
 import { initTheme } from "../interactive/theme/theme.ts";
@@ -114,8 +117,8 @@ export function getPilotHostAuthority(): PilotSeatBindingResolver | undefined {
 
 export interface PilotPlanDependencies {
 	readonly agentDir: string;
-	/** A fresh runtime for one seat. Never shared between seats: each seat binds its own fence. */
-	readonly createModelRuntime: () => ModelRuntime | Promise<ModelRuntime>;
+	/** A fresh runtime for one seat. Never shared between seats: each seat binds its own fence and resolves keys in its own scope. */
+	readonly createModelRuntime: (scope: ScopedConfigValueOptions) => ModelRuntime | Promise<ModelRuntime>;
 	/** The trusted owner's assignment and authority for the canonical seat. Required. */
 	readonly resolveSeatBinding: PilotSeatBindingResolver;
 	/** Throws while the host is draining, so a closing host refuses an invocation. */
@@ -142,7 +145,7 @@ export interface PilotHostOptions {
 	/** The trusted owner's seat resolver. Required: the pilot host has no authority of its own. */
 	readonly resolveSeatBinding: PilotSeatBindingResolver;
 	/** Replaces the seat runtime factory. Tests use it to count provider calls. */
-	readonly createModelRuntime?: () => ModelRuntime | Promise<ModelRuntime>;
+	readonly createModelRuntime?: (scope: ScopedConfigValueOptions) => ModelRuntime | Promise<ModelRuntime>;
 	/** Replaces the real session plan. Tests use it to seat synthetic sessions. */
 	readonly plan?: (
 		request: PilotOpenRequest,
@@ -231,6 +234,20 @@ function parseModel(model: string | undefined): { provider: string; id: string; 
 	return { provider: match[1], id: match[2], thinking: match[3] as ThinkingLevel | undefined };
 }
 
+/**
+ * The launcher's flags for one seat. A pane runs only the relay, which sends no flags, so its launcher exports
+ * them as a JSON array in `PI_SEAT_ARGS`. Only the flags returned here count: the model comes from the owner's
+ * assignment and the extensions from the host's own command line.
+ */
+function seatFlags(env: Readonly<Record<string, string>>) {
+	if (!env.PI_SEAT_ARGS) return {};
+	const args: unknown = JSON.parse(env.PI_SEAT_ARGS);
+	if (!Array.isArray(args) || !args.every((arg) => typeof arg === "string"))
+		throw new Error("PI_SEAT_ARGS must be a JSON array of strings");
+	const { skills, noSkills, appendSystemPrompt, excludeTools } = parseArgs(args);
+	return { skills, noSkills, appendSystemPrompt, excludeTools };
+}
+
 /** Opens the file like the standalone `--session <file>`: the header keeps its id and cwd. */
 export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDependencies): PilotSessionPlan {
 	const exists = existsSync(request.sessionFile);
@@ -299,12 +316,17 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 			if (!sessionManager && !again && !unloaded) throw new Error("Pilot plan already consumed");
 			const manager = sessionManager ?? SessionManager.open(identity.sessionFile);
 			sessionManager = undefined;
-			const settingsManager = SettingsManager.create(cwd, deps.agentDir);
+			const flags = seatFlags(context.env);
+			// Nobody can answer a trust question here: an undecided project stays untrusted, as in print mode.
+			const projectTrusted =
+				new ProjectTrustStore(deps.agentDir).get(cwd) ?? !hasTrustRequiringProjectResources(cwd);
+			const settingsManager = SettingsManager.create(cwd, deps.agentDir, { projectTrusted });
 			const binding = await resolveBinding(requestedModel);
 			// An unload changes nothing about the seat: another assignment needs a new open, as for a resident one.
 			checkOwner?.(binding);
 			// One fresh runtime per seat: a shared runtime would let one seat's binding stand for another.
-			const modelRuntime = await deps.createModelRuntime();
+			// Key commands such as a privacy gate or an account choice look at the seat's directory and environment.
+			const modelRuntime = await deps.createModelRuntime(seatConfigScope(cwd, context.env));
 			const model = modelRuntime.getModel(binding.provider, binding.model);
 			if (!model) throw new Error(`Model ${binding.provider}/${binding.model} is not available in the shared host`);
 			if (binding.api !== undefined && model.api !== binding.api)
@@ -337,8 +359,15 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 				agentDir: deps.agentDir,
 				settingsManager,
 				extensionFactories: builtInExtensions,
+				// Discovery is off, and it is discovery that finds the built-ins, so name them.
 				noExtensions: true,
-				additionalExtensionPaths: deps.extensions === "builtin" ? [] : [...deps.extensionPaths],
+				additionalExtensionPaths: [
+					...(deps.extensions === "builtin" ? [] : deps.extensionPaths),
+					...builtInExtensions.map(({ name }) => `${BUILTIN_PATH_PREFIX}${name}`),
+				],
+				additionalSkillPaths: flags.skills,
+				noSkills: flags.noSkills,
+				appendSystemPrompt: flags.appendSystemPrompt,
 				extensionsOverride: (result) => {
 					result.runtime.sessionEnv = context.env;
 					return result;
@@ -355,9 +384,8 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 				model,
 				// The assigned thinking, never the caller's.
 				thinkingLevel: thinkingLevel ?? binding.thinking,
+				excludeTools: flags.excludeTools,
 				sessionStartEvent: { type: "session_start", reason: again ? "reload" : exists ? "resume" : "startup" },
-				// The same bash tool, with the seat's environment for everything it spawns.
-				customTools: [createBashToolDefinition(cwd, { spawnHook: context.spawnHook }) as ToolDefinition],
 			});
 			// The interface starts the extensions, exactly as a normal Pi does: with a user interface and in "tui" mode.
 			// One interface per seat: a session that is loaded again gets the same one.
@@ -429,8 +457,9 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 	};
 	const createModelRuntime =
 		options.createModelRuntime ??
-		(async () => {
+		(async (configScope: ScopedConfigValueOptions) => {
 			const runtime = await ModelRuntime.create({
+				configScope,
 				authPath: join(agentDir, "auth.json"),
 				modelsPath: join(agentDir, "models.json"),
 			});

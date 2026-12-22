@@ -13,10 +13,13 @@
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { endFailedSeat } from "./modes/shared-host/hosted-interface.ts";
+import { getAgentDir } from "./config.ts";
+import { applyHttpProxySettings, configureHttpDispatcher } from "./core/http-dispatcher.ts";
+import { SettingsManager } from "./core/settings-manager.ts";
 import { getPilotHostAuthority, type PilotExtensionSet, startPilotHost } from "./modes/shared-host/pilot-host.ts";
 
 const USAGE =
-	"usage: shared-pilot-host --sessions <dir> [--socket-dir <dir>] [--agent-dir <dir>] [--extensions launcher|builtin] [--extension <path>]... [--unload-after <seconds>] [--max-loaded <sessions>] [--faux]\n" +
+	"usage: shared-pilot-host --sessions <dir> [--socket-dir <dir>] [--scratch-dir <dir>] [--agent-dir <dir>] [--extensions launcher|builtin] [--extension <path>]... [--unload-after <seconds>] [--max-loaded <sessions>] [--faux]\n" +
 	"  the owner authority must be configured by a preload: node --import <owner module> shared-pilot-host ...";
 
 async function main(argv: string[]): Promise<number> {
@@ -25,6 +28,7 @@ async function main(argv: string[]): Promise<number> {
 		options: {
 			sessions: { type: "string" },
 			"socket-dir": { type: "string" },
+			"scratch-dir": { type: "string" },
 			"agent-dir": { type: "string" },
 			extensions: { type: "string", default: "launcher" },
 			extension: { type: "string", multiple: true },
@@ -71,18 +75,24 @@ async function main(argv: string[]): Promise<number> {
 		log(`uncaught exception: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
 		process.exit(1);
 	});
+	const agentDir = resolve(values["agent-dir"] ?? getAgentDir());
+	// Process-wide, as in main.ts: the user's proxy and idle timeout, and a dispatcher that a broken connection cannot crash.
+	const settings = SettingsManager.create(process.cwd(), agentDir, { projectTrusted: false });
+	applyHttpProxySettings(settings.getGlobalSettings().httpProxy);
+	configureHttpDispatcher(settings.getHttpIdleTimeoutMs());
 	const host = await startPilotHost({
-		sessionsDir: resolve(values.sessions),
-		socketDir: values["socket-dir"] ? resolve(values["socket-dir"]) : undefined,
-		agentDir: values["agent-dir"] ? resolve(values["agent-dir"]) : undefined,
-		extensions,
-		extensionPaths: values.extension ?? [],
-		unloadAfterMs: unloadAfter === undefined ? undefined : unloadAfter * 1000,
-		maxLoaded: whole("max-loaded", 1),
-		faux: values.faux,
-		resolveSeatBinding,
-		log,
-	});
+	sessionsDir: resolve(values.sessions),
+	socketDir: values["socket-dir"] ? resolve(values["socket-dir"]) : undefined,
+	scratchDir: values["scratch-dir"] ? resolve(values["scratch-dir"]) : undefined,
+	agentDir,
+	extensions,
+	extensionPaths: values.extension ?? [],
+	unloadAfterMs: unloadAfter === undefined ? undefined : unloadAfter * 1000,
+	maxLoaded: whole("max-loaded", 1),
+	faux: values.faux,
+	resolveSeatBinding,
+	log,
+});
 	log(`ready pid ${process.pid} socket ${host.socketPath}`);
 	let stopping = false;
 	let stopped = (): void => {};

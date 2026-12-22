@@ -2,7 +2,7 @@
  * Output files: files pi writes so the model can use output it was not shown in full, such as the
  * full text of truncated tool output, binary MCP resources, and images shown by codemode scripts.
  * Every output file is created here, so where they are stored can change in one place. Today they
- * go to the OS temp directory.
+ * go to the session's temp directory: the seat's own `TMPDIR` in a shared host, else the OS one.
  */
 
 import { randomBytes } from "node:crypto";
@@ -14,14 +14,22 @@ import { join } from "node:path";
 /** Output can carry private data, so only the user may read the files. */
 const OUTPUT_FILE_MODE = 0o600;
 
+/** Environment of the session that owns the file. */
+type SessionEnv = Readonly<NodeJS.ProcessEnv>;
+
 /** A new, unused path: `<dir>/<prefix>-<random hex><extension>`. `extension` includes the dot. */
-function createOutputFilePath(prefix: string, extension: string): string {
-	return join(tmpdir(), `${prefix}-${randomBytes(8).toString("hex")}${extension}`);
+function createOutputFilePath(prefix: string, extension: string, env: SessionEnv): string {
+	return join(env.TMPDIR || tmpdir(), `${prefix}-${randomBytes(8).toString("hex")}${extension}`);
 }
 
 /** Write `data` to a new output file and return its path. */
-export async function writeOutputFile(prefix: string, extension: string, data: string | Uint8Array): Promise<string> {
-	const path = createOutputFilePath(prefix, extension);
+export async function writeOutputFile(
+	prefix: string,
+	extension: string,
+	data: string | Uint8Array,
+	env: SessionEnv = process.env,
+): Promise<string> {
+	const path = createOutputFilePath(prefix, extension, env);
 	// `wx` never follows a link someone else placed at the path.
 	await writeFile(path, data, { mode: OUTPUT_FILE_MODE, flag: "wx" });
 	return path;
@@ -44,8 +52,12 @@ export interface OutputFileStream {
 }
 
 /** Open a new output file for streamed output. */
-export function createOutputFileStream(prefix: string, extension: string): OutputFileStream {
-	const path = createOutputFilePath(prefix, extension);
+export function createOutputFileStream(
+	prefix: string,
+	extension: string,
+	env: SessionEnv = process.env,
+): OutputFileStream {
+	const path = createOutputFilePath(prefix, extension, env);
 	const stream: WriteStream = createWriteStream(path, { mode: OUTPUT_FILE_MODE, flags: "wx" });
 	let result: OutputFileResult = { kind: "saved", path };
 	let opened = false;

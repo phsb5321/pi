@@ -21,6 +21,8 @@ export interface BashExecutorOptions {
 	onChunk?: (chunk: string) => void;
 	/** AbortSignal for cancellation */
 	signal?: AbortSignal;
+	/** Environment of the session, whose `TMPDIR` gets the full output. Default: `process.env`. */
+	env?: Readonly<NodeJS.ProcessEnv>;
 }
 
 export interface BashResult {
@@ -66,7 +68,7 @@ export async function executeBashWithOperations(
 		if (tempFile) {
 			return;
 		}
-		tempFile = createOutputFileStream("pi-bash", ".log");
+		tempFile = createOutputFileStream("pi-bash", ".log", options?.env);
 		for (const chunk of outputChunks) {
 			tempFile.write(chunk);
 		}

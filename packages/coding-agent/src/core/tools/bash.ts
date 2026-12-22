@@ -114,7 +114,12 @@ class ShellTimeoutError extends Error {
 }
 
 /** Shared process execution used by the built-in shell tools. */
-export function createLocalShellOperations(shellName: string, resolveShellConfig: () => ShellConfig): BashOperations {
+export function createLocalShellOperations(
+	shellName: string,
+	resolveShellConfig: () => ShellConfig,
+	/** Environment of a command that is started without one. Default: `process.env`. */
+	sessionEnv?: Readonly<NodeJS.ProcessEnv>,
+): BashOperations {
 	return {
 		exec: async (command, cwd, { onData, signal, timeout, env }) => {
 			const timeoutMs = resolveTimeoutMs(timeout);
@@ -130,7 +135,7 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
 
 			const transport = shellConfig.commandTransport ?? "argv";
 			const commandFromStdin = transport === "stdin";
-			const shellEnv = env ?? getShellEnv();
+			const shellEnv = env ?? getShellEnv(sessionEnv);
 			const child = spawn(
 				shellConfig.shell,
 				transport === "argv" ? [...shellConfig.args, command] : shellConfig.args,
@@ -212,10 +217,15 @@ export function createLocalShellOperations(shellName: string, resolveShellConfig
  * This is useful for extensions that intercept user_bash and still want pi's
  * standard local shell behavior while wrapping or rewriting commands.
  */
-export function createLocalBashOperations(options?: { shellPath?: string }): BashOperations {
+export function createLocalBashOperations(options?: {
+	shellPath?: string;
+	/** Environment of the session, for a command that is started without one. Default: `process.env`. */
+	env?: Readonly<NodeJS.ProcessEnv>;
+}): BashOperations {
 	return createLocalShellOperations(
 		"bash",
 		cacheShellConfig(() => getShellConfig(options?.shellPath)),
+		options?.env,
 	);
 }
 
@@ -234,7 +244,7 @@ function resolveSpawnContext(
 	exposeSessionEnvironment: boolean,
 	ctx: ExtensionContext | undefined,
 ): BashSpawnContext {
-	const env = { ...getShellEnv() };
+	const env = getShellEnv(ctx?.env);
 	delete env.PI_SESSION_ID;
 	delete env.PI_SESSION_FILE;
 	delete env.PI_PROVIDER;
@@ -317,7 +327,7 @@ export function createShellToolDefinition(
 				exposeSessionEnvironment,
 				ctx,
 			);
-			const output = new OutputAccumulator({ tempFilePrefix: config.tempFilePrefix });
+			const output = new OutputAccumulator({ tempFilePrefix: config.tempFilePrefix, env: ctx?.env });
 			let acceptingOutput = true;
 			let updateTimer: NodeJS.Timeout | undefined;
 			let updateDirty = false;

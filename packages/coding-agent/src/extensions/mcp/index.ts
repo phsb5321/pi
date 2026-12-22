@@ -352,6 +352,8 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		const startupWaitMs = options.startupWaitMs ?? DEFAULT_STARTUP_WAIT_MS;
 		/** Working directory of the session, for stdio servers. */
 		let sessionCwd = process.cwd();
+		/** Environment of the session, for stdio servers and config values. */
+		let sessionEnv: Readonly<NodeJS.ProcessEnv> = process.env;
 		let isSessionSettled: (() => boolean | undefined) | undefined;
 		/** A session of a shared host (its ctx.env is the seat's env, not process.env): the MCP config is read-only there. */
 		let hostedSession = false;
@@ -693,6 +695,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 				retainIdleConnections: options.retainIdleConnections,
 				isSessionSettled,
 				cwd: sessionCwd,
+				env: sessionEnv,
 				createTransport: options.createTransport ?? runtime.createDefaultTransport,
 				credentials: getCredentials(runtime),
 				providerToken: async (provider) => modelRegistry?.getApiKeyForProvider(provider),
@@ -1287,6 +1290,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			warnedUnreachable = false;
 			waitedForStartup = false;
 			sessionCwd = ctx.cwd;
+			sessionEnv = ctx.env;
 			hostedSession = isHostedSession(ctx.env);
 			modelRegistry = ctx.modelRegistry;
 			session = new AbortController();

@@ -431,10 +431,13 @@ function formatError(result: Extract<CodemodeResult, { ok: false }>, calls: read
 	return `${head}\n\n${formatCallSummary(calls)}`;
 }
 
+/** Environment of the session, whose `TMPDIR` gets the output files. Undefined without a session. */
+type SessionEnv = Readonly<NodeJS.ProcessEnv> | undefined;
+
 /** Write the full text output to a temp file, like bash does for truncated output. */
-async function spillOutput(text: string): Promise<{ path: string } | { error: string }> {
+async function spillOutput(text: string, env: SessionEnv): Promise<{ path: string } | { error: string }> {
 	try {
-		return { path: await writeOutputFile("pi-codemode", ".txt", text) };
+		return { path: await writeOutputFile("pi-codemode", ".txt", text, env) };
 	} catch (error) {
 		return { error: error instanceof Error ? error.message : String(error) };
 	}
@@ -453,7 +456,10 @@ const IMAGE_EXTENSIONS: Record<string, string> = {
  * image but has no other way to reach its bytes: scripts cannot write files, and `write` only takes
  * text. Images shown more than once are saved once.
  */
-async function saveImages(items: (TextContent | ImageContent)[]): Promise<(TextContent | ImageContent)[]> {
+async function saveImages(
+	items: (TextContent | ImageContent)[],
+	env: SessionEnv,
+): Promise<(TextContent | ImageContent)[]> {
 	const labels = new Map<string, Promise<string>>();
 	const label = async ({ data, mimeType }: ImageContent): Promise<string> => {
 		const bytes = Buffer.from(data, "base64");
@@ -463,7 +469,7 @@ async function saveImages(items: (TextContent | ImageContent)[]): Promise<(TextC
 		// A failed write (disk full, unwritable temp dir) must not discard the result of a script whose
 		// tool calls already ran, so it becomes part of the label.
 		try {
-			const path = await writeOutputFile("pi-codemode", extension, bytes);
+			const path = await writeOutputFile("pi-codemode", extension, bytes, env);
 			return `[Image saved to ${path} (${kind})]`;
 		} catch (error) {
 			return `[Image (${kind}) could not be saved: ${error instanceof Error ? error.message : String(error)}]`;
@@ -491,6 +497,7 @@ async function saveImages(items: (TextContent | ImageContent)[]): Promise<(TextC
 async function truncateOutput(
 	items: (TextContent | ImageContent)[],
 	maxTokens: number,
+	env: SessionEnv,
 ): Promise<{ items: (TextContent | ImageContent)[]; fullOutputPath?: string }> {
 	const texts = items.filter((item): item is TextContent => item.type === "text").map((item) => item.text);
 	const combined = texts.join("\n");
@@ -502,7 +509,7 @@ async function truncateOutput(
 	const head = sliceHead(combined, headChars);
 	const tail = sliceTail(combined, tailChars);
 	let text = `Warning: truncated output (original token count: ${Math.ceil(combined.length / CHARS_PER_TOKEN)})\nTotal output lines: ${combined.split("\n").length}\n\n${head}…${Math.ceil(removed / CHARS_PER_TOKEN)} tokens truncated…${tail}`;
-	const spilled = await spillOutput(combined);
+	const spilled = await spillOutput(combined, env);
 	text +=
 		"path" in spilled
 			? `\n\n[Full output: ${spilled.path} (read with offset/limit)]`
@@ -698,10 +705,11 @@ export async function executeCodemode(
 	const truncated = await truncateOutput(
 		joinAdjacentText(items),
 		sourceOptions.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+		ctx?.env,
 	);
 	// After truncation, which joins the text items and moves images after them, so each path stays
 	// next to its image and is never cut.
-	const output = joinAdjacentText(await saveImages(truncated.items));
+	const output = joinAdjacentText(await saveImages(truncated.items, ctx?.env));
 	const wallTime = ((performance.now() - startedAt) / 1000).toFixed(1);
 	const header = `${result.ok ? "Script completed" : "Script failed"}\nWall time ${wallTime} seconds\nOutput:\n`;
 	const details = snapshot();

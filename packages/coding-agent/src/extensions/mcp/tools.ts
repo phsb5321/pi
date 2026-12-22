@@ -60,8 +60,12 @@ export interface McpToolDetails {
 }
 
 /** Saves the full text of a truncated result, or a binary resource, to a temp file and returns its path. */
-export function saveToTempFile(data: string | Uint8Array, extension: string): Promise<string> {
-	return writeOutputFile("pi-mcp", extension, data);
+export function saveToTempFile(
+	data: string | Uint8Array,
+	extension: string,
+	env?: Readonly<NodeJS.ProcessEnv>,
+): Promise<string> {
+	return writeOutputFile("pi-mcp", extension, data, env);
 }
 
 export interface McpToolCaller {
@@ -146,7 +150,7 @@ export function createMcpToolDefinition(options: {
 		namespace: options.namespace,
 		...(annotations ? { annotations } : {}),
 		...createMcpToolRenderers(label),
-		async execute(_toolCallId, params, signal, onUpdate) {
+		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const client = await options.getClient();
 			const result = await client.callTool(tool.name, (params ?? {}) as Record<string, unknown>, {
 				signal,
@@ -157,7 +161,10 @@ export function createMcpToolDefinition(options: {
 					onUpdate?.({ content: [{ type: "text", text }], details: { server, tool: tool.name } });
 				},
 			});
-			return convertMcpResult(server, tool.name, result, { readableResources: options.readableResources?.() });
+			return convertMcpResult(server, tool.name, result, {
+				readableResources: options.readableResources?.(),
+				saveOutput: (data, extension) => saveToTempFile(data, extension, ctx?.env),
+			});
 		},
 	};
 }

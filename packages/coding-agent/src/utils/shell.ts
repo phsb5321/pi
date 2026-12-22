@@ -241,16 +241,17 @@ export function getPowerShellConfig(): ShellConfig {
 	return { shell, args: [...POWERSHELL_ARGS] };
 }
 
-export function getShellEnv(): NodeJS.ProcessEnv {
+/** `base` with pi's own tools on the PATH. `base` is the session's environment, which in a shared host is not `process.env`. */
+export function getShellEnv(base: Readonly<NodeJS.ProcessEnv> = process.env): NodeJS.ProcessEnv {
 	const binDir = getBinDir();
-	const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === "path") ?? "PATH";
-	const currentPath = process.env[pathKey] ?? "";
+	const pathKey = Object.keys(base).find((key) => key.toLowerCase() === "path") ?? "PATH";
+	const currentPath = base[pathKey] ?? "";
 	const pathEntries = currentPath.split(delimiter).filter(Boolean);
 	const hasBinDir = pathEntries.includes(binDir);
 	const updatedPath = hasBinDir ? currentPath : [binDir, currentPath].filter(Boolean).join(delimiter);
 
 	return {
-		...process.env,
+		...base,
 		[pathKey]: updatedPath,
 	};
 }

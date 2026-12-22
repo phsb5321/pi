@@ -40,7 +40,12 @@ import {
 } from "@earendil-works/pi-mcp/oauth";
 import { VERSION } from "../../config.ts";
 import { getMcpIdleTimeoutSeconds } from "../../core/mcp-servers.ts";
-import { resolveConfigValueOrThrow, resolveHeadersOrThrow } from "../../core/resolve-config-value.ts";
+import {
+	resolveConfigValueOrThrow,
+	resolveHeadersOrThrow,
+	type ScopedConfigValueOptions,
+	seatConfigScope,
+} from "../../core/resolve-config-value.ts";
 import { sliceTail } from "../../core/tools/truncate.ts";
 import type { McpServerConfig, McpServerEntry, McpStdioServerConfig } from "./config.ts";
 import type { McpServerLog } from "./log.ts";
@@ -89,6 +94,8 @@ export type McpTransportFactory = (
 	entry: McpServerEntry,
 	cwd: string,
 	authProvider: AuthProvider | undefined,
+	/** Environment of the session. In a shared host it is the seat's, not `process.env`. */
+	env: Readonly<NodeJS.ProcessEnv>,
 ) => McpTransport;
 
 function errorMessage(error: unknown): string {
@@ -128,28 +135,36 @@ export function isStdioConfig(config: McpServerConfig): config is McpStdioServer
 	return !("url" in config);
 }
 
+/** A hosted seat resolves `$VAR` and `!command` values in its own environment and directory. */
+function configScope(cwd: string, env: Readonly<NodeJS.ProcessEnv>): ScopedConfigValueOptions | undefined {
+	return env === process.env ? undefined : seatConfigScope(cwd, env);
+}
+
 export function createDefaultTransport(
 	entry: McpServerEntry,
 	cwd: string,
 	authProvider: AuthProvider | undefined,
+	sessionEnv: Readonly<NodeJS.ProcessEnv> = process.env,
 ): McpTransport {
 	const { config, name } = entry;
+	const scope = configScope(cwd, sessionEnv);
 	if (!isStdioConfig(config)) {
 		return new StreamableHttpTransport({
 			url: config.url,
-			headers: resolveHeadersOrThrow(config.headers, `MCP server "${name}"`),
+			headers: resolveHeadersOrThrow(config.headers, `MCP server "${name}"`, undefined, scope),
 			authProvider,
 		});
 	}
-	const env: Record<string, string> = {};
+	const env: Record<string, string> = { ...seatConfigScope(cwd, sessionEnv).env };
 	for (const [key, value] of Object.entries(config.env ?? {})) {
-		env[key] = resolveConfigValueOrThrow(value, `MCP server "${name}" env "${key}"`);
+		env[key] = resolveConfigValueOrThrow(value, `MCP server "${name}" env "${key}"`, undefined, scope);
 	}
 	return new StdioTransport({
 		command: expandHome(config.command),
 		args: config.args?.map(expandHome),
 		cwd: resolve(cwd, expandHome(config.cwd ?? ".")),
 		env,
+		inheritEnv: false,
 		stderr: "pipe",
 	});
 }
@@ -200,6 +215,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 	/** Stderr of the last stdio server that failed to connect. */
 	private stderrTail: string | undefined;
 	private readonly cwd: string;
+	private readonly env: Readonly<NodeJS.ProcessEnv>;
 	private readonly createTransport: McpTransportFactory;
 	private readonly resolveSpawnEntry: (() => McpServerEntry) | undefined;
 	private launchedEntry: McpServerEntry | undefined;
@@ -240,6 +256,8 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		/** The owner is settled. Undefined means its state is unavailable. */
 		isSessionSettled?: () => boolean | undefined;
 		cwd: string;
+		/** Environment of the session. Default: `process.env`. */
+		env?: Readonly<NodeJS.ProcessEnv>;
 		createTransport: McpTransportFactory;
 		/** Resolve an authorized launch recipe only when creating a transport. */
 		resolveSpawnEntry?: () => McpServerEntry;
@@ -258,6 +276,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 			this.ownershipKnown = true;
 		}
 		this.cwd = options.cwd;
+		this.env = options.env ?? process.env;
 		this.createTransport = options.createTransport;
 		this.resolveSpawnEntry = options.resolveSpawnEntry;
 		this.onTools = options.onTools;
@@ -309,7 +328,12 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 			clientSecret:
 				oauth.clientSecret === undefined
 					? undefined
-					: resolveConfigValueOrThrow(oauth.clientSecret, `MCP server "${this.entry.name}" oauth.clientSecret`),
+					: resolveConfigValueOrThrow(
+							oauth.clientSecret,
+							`MCP server "${this.entry.name}" oauth.clientSecret`,
+							undefined,
+							configScope(this.cwd, this.env),
+						),
 			callbackPort: oauth.callbackPort,
 			callbackUrl: oauth.callbackUrl,
 			scope: oauth.scope,
@@ -755,7 +779,7 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		try {
 			// A startup cache miss is eager discovery, even for a server configured as lazy.
 			const launchedEntry = (discoveringAtStartup ? undefined : this.resolveSpawnEntry?.()) ?? this.entry;
-			transport = this.createTransport(launchedEntry, this.cwd, this.authProvider);
+			transport = this.createTransport(launchedEntry, this.cwd, this.authProvider, this.env);
 			await client.connect(transport);
 			client.onNotification("notifications/tools/list_changed", () => {
 				void this.refreshTools(client);

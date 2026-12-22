@@ -16,6 +16,7 @@ import {
 	type ListResourcesResult,
 	type ListResourceTemplatesResult,
 	limitMcpContent,
+	type McpOutputSaver,
 	type McpRequestOptions,
 	type ReadResourceResult,
 	type Resource,
@@ -311,7 +312,8 @@ export function createMcpResourceToolDefinitions(options: {
 		outputSchema: READ_OUTPUT_SCHEMA as unknown as TSchema,
 		exposure: toToolExposure(options.exposure),
 		annotations: readOnly,
-		async execute(_toolCallId, params, signal) {
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			const saveOutput: McpOutputSaver = (data, extension) => saveToTempFile(data, extension, ctx?.env);
 			const serverName = stringArgument(params, "server");
 			const uri = stringArgument(params, "uri");
 			if (!serverName) throw new Error("server must be provided");
@@ -323,10 +325,10 @@ export function createMcpResourceToolDefinitions(options: {
 				...(result.contents.length > 1 ? [{ type: "text" as const, text: `${contents.uri}:` }] : []),
 				{ type: "resource" as const, resource: contents },
 			]);
-			const converted = await toMcpModelContent(server.name, { content: blocks }, { saveOutput: saveToTempFile });
+			const converted = await toMcpModelContent(server.name, { content: blocks }, { saveOutput });
 			const { content, fullOutputPath } = await limitMcpContent(
 				converted.length > 0 ? converted : [{ type: "text", text: `Resource ${uri} is empty.` }],
-				saveToTempFile,
+				saveOutput,
 			);
 			const contents = result.contents.map(({ _meta: _ignored, ...rest }) => rest);
 			return {
