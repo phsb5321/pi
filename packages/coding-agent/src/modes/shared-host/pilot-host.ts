@@ -168,6 +168,8 @@ export interface PilotHostOptions {
 
 const DEFAULT_UNLOAD_AFTER_MS = 10 * 60_000;
 const DEFAULT_MAX_LOADED = 64;
+/** Loading takes seconds of the host's only thread, and the process keeps the memory of the peak: 670 MiB after four at once. */
+const MAX_LOADING = 2;
 /** How often idle sessions are looked for, at most. */
 const UNLOAD_SWEEP_MS = 30_000;
 
@@ -517,6 +519,7 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 		unloadAfterMs > 0
 			? new SessionLru({
 					maxLive: options.maxLoaded ?? DEFAULT_MAX_LOADED,
+					maxLoading: MAX_LOADING,
 					objection: (session) => session.extensionRunner.findUnloadObjection(),
 				})
 			: undefined;
