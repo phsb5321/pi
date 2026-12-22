@@ -12,10 +12,10 @@
  */
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { endFailedSeat } from "./modes/shared-host/hosted-interface.ts";
 import { getAgentDir } from "./config.ts";
 import { applyHttpProxySettings, configureHttpDispatcher } from "./core/http-dispatcher.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
+import { endFailedSeat } from "./modes/shared-host/hosted-interface.ts";
 import { getPilotHostAuthority, type PilotExtensionSet, startPilotHost } from "./modes/shared-host/pilot-host.ts";
 
 const USAGE =
@@ -36,11 +36,12 @@ async function main(argv: string[]): Promise<number> {
 			authority: { type: "string" },
 			"unload-after": { type: "string" },
 			"max-loaded": { type: "string" },
+			"drain-seconds": { type: "string" },
 			faux: { type: "boolean" },
 			help: { type: "boolean" },
 		},
 	});
-	const whole = (name: "unload-after" | "max-loaded", least: number): number | undefined => {
+	const whole = (name: "unload-after" | "max-loaded" | "drain-seconds", least: number): number | undefined => {
 		const text = values[name];
 		if (text === undefined) return undefined;
 		if (!/^\d{1,9}$/.test(text) || Number(text) < least)
@@ -48,6 +49,7 @@ async function main(argv: string[]): Promise<number> {
 		return Number(text);
 	};
 	const unloadAfter = whole("unload-after", 0);
+	const drain = whole("drain-seconds", 0);
 	if (values.help) {
 		console.log(USAGE);
 		return 0;
@@ -81,18 +83,19 @@ async function main(argv: string[]): Promise<number> {
 	applyHttpProxySettings(settings.getGlobalSettings().httpProxy);
 	configureHttpDispatcher(settings.getHttpIdleTimeoutMs());
 	const host = await startPilotHost({
-	sessionsDir: resolve(values.sessions),
-	socketDir: values["socket-dir"] ? resolve(values["socket-dir"]) : undefined,
-	scratchDir: values["scratch-dir"] ? resolve(values["scratch-dir"]) : undefined,
-	agentDir,
-	extensions,
-	extensionPaths: values.extension ?? [],
-	unloadAfterMs: unloadAfter === undefined ? undefined : unloadAfter * 1000,
-	maxLoaded: whole("max-loaded", 1),
-	faux: values.faux,
-	resolveSeatBinding,
-	log,
-});
+		sessionsDir: resolve(values.sessions),
+		socketDir: values["socket-dir"] ? resolve(values["socket-dir"]) : undefined,
+		scratchDir: values["scratch-dir"] ? resolve(values["scratch-dir"]) : undefined,
+		agentDir,
+		extensions,
+		extensionPaths: values.extension ?? [],
+		unloadAfterMs: unloadAfter === undefined ? undefined : unloadAfter * 1000,
+		maxLoaded: whole("max-loaded", 1),
+		drainMs: drain === undefined ? undefined : drain * 1000,
+		faux: values.faux,
+		resolveSeatBinding,
+		log,
+	});
 	log(`ready pid ${process.pid} socket ${host.socketPath}`);
 	let stopping = false;
 	let stopped = (): void => {};

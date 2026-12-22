@@ -40,7 +40,7 @@
  * ponytail: there is no transcript lock against a standalone Pi on the same file.
  */
 import { existsSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import {
@@ -64,6 +64,7 @@ import { readSessionHeader, SessionLru } from "../../core/shared-session-lru.ts"
 import { BUILTIN_PATH_PREFIX } from "../../core/source-info.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
 import { prepareHostDirectory, prepareScratchParent } from "../../core/trusted-directory.ts";
+import { TurnJournal, TurnKeeper } from "../../core/turn-keeper.ts";
 import { builtInExtensions } from "../../extensions/index.ts";
 import { initTheme } from "../interactive/theme/theme.ts";
 import { HostedInterface } from "./hosted-interface.ts";
@@ -125,6 +126,8 @@ export interface PilotPlanDependencies {
 	readonly assertSeatAvailable: () => void;
 	readonly extensions: PilotExtensionSet;
 	readonly extensionPaths: readonly string[];
+	/** Continues the turns that an earlier host did not finish. */
+	readonly turns?: TurnKeeper;
 	readonly log?: (line: string) => void;
 }
 
@@ -155,13 +158,16 @@ export interface PilotHostOptions {
 	readonly unloadAfterMs?: number;
 	/** Most sessions loaded at once: past it, the least recently used one that can go is unloaded early. Default 64. */
 	readonly maxLoaded?: number;
+	/**
+	 * How long `close` lets running turns reach the end of their current step. Default 60 s. The service manager must wait
+	 * longer than this before it kills the host.
+	 */
+	readonly drainMs?: number;
 	readonly log?: (line: string) => void;
 }
 
 const DEFAULT_UNLOAD_AFTER_MS = 10 * 60_000;
 const DEFAULT_MAX_LOADED = 64;
-/** Loading takes seconds of the host's only thread, and the process keeps the memory of the peak: 670 MiB after four at once. */
-const MAX_LOADING = 2;
 /** How often idle sessions are looked for, at most. */
 const UNLOAD_SWEEP_MS = 30_000;
 
@@ -179,6 +185,7 @@ export interface PilotHost {
 }
 
 const FAUX_PROVIDER = "faux";
+const DEFAULT_DRAIN_MS = 60_000;
 
 function textOf(message: unknown): string {
 	if (!message || typeof message !== "object" || !("content" in message)) return "";
@@ -301,22 +308,10 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 	}
 	let checkOwner: ((current: PilotSeatBinding) => void) | undefined;
 	let ui: HostedInterface | undefined;
-	/** The seat's one interface. A seat that comes back unloaded gets it before it has a session. */
-	function mount(context: SharedClientContext): HostedInterface {
-		ui ??= new HostedInterface({
-			spawnHook: context.spawnHook,
-			run: context.run,
-			env: context.env,
-			log: deps.log,
-		});
-		context.mountInterface?.(ui);
-		return ui;
-	}
 	// The pane may change the assigned level (/thinking); an unload must not change it back.
 	let thinkingLevel: ThinkingLevel | undefined;
 	return {
 		cwd,
-		mount,
 		async assertReattach(selector) {
 			if (!checkOwner && !unloaded) throw new Error("Seat has no resident assignment");
 			const binding = await resolveBinding(selector);
@@ -401,9 +396,16 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 				excludeTools: flags.excludeTools,
 				sessionStartEvent: { type: "session_start", reason: again ? "reload" : exists ? "resume" : "startup" },
 			});
+			const recover = deps.turns?.keep(context.clientId, session);
 			// The interface starts the extensions, exactly as a normal Pi does: with a user interface and in "tui" mode.
 			// One interface per seat: a session that is loaded again gets the same one.
-			const seatUi = mount(context);
+			ui ??= new HostedInterface({
+				spawnHook: context.spawnHook,
+				run: context.run,
+				env: context.env,
+				log: deps.log,
+			});
+			const seatUi = ui;
 			await mountSharedInterface(context, session, revalidate, seatUi, () =>
 				seatUi.adopt(session, {
 					cwd,
@@ -418,6 +420,12 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 				if (event.type === "thinking_level_changed") thinkingLevel = event.level;
 			});
 			checkOwner = revalidate;
+			// Not awaited: a continued turn can run for hours, and the pane shows it from its start.
+			if (recover)
+				setImmediate(() => {
+					const recovered = context.run ? context.run(recover) : recover();
+					recovered.catch((error: unknown) => deps.log?.(`${context.clientId}: ${String(error)}`));
+				});
 			return session;
 		},
 	};
@@ -474,8 +482,13 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 			if (options.faux) registerFauxEchoModels(runtime);
 			return runtime;
 		});
+	// Beside the scratch roots: on disk, so a running turn is still known after a reboot.
+	const turns = new TurnKeeper(new TurnJournal(join(dirname(scratchParent), "turns")), (clientId, error) =>
+		log(`${clientId}: turn record: ${error instanceof Error ? error.message : String(error)}`),
+	);
 	const deps: PilotPlanDependencies = {
 		agentDir,
+		turns,
 		createModelRuntime,
 		resolveSeatBinding: options.resolveSeatBinding,
 		assertSeatAvailable,
@@ -498,7 +511,6 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 		unloadAfterMs > 0
 			? new SessionLru({
 					maxLive: options.maxLoaded ?? DEFAULT_MAX_LOADED,
-					maxLoading: MAX_LOADING,
 					objection: (session) => session.extensionRunner.findUnloadObjection(),
 				})
 			: undefined;
@@ -511,19 +523,17 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 				const load = async (_file: string, context: SharedClientContext) => ({
 					session: await seat.create(context),
 				});
-				const cold = request.unloaded === true && existsSync(request.sessionFile);
+				// A seat with a cut turn is loaded now: nobody may ever type into it again.
+				const cold =
+					request.unloaded === true &&
+					existsSync(request.sessionFile) &&
+					!(request.clientId !== undefined && turns.owes(request.clientId));
 				// Nothing is built for an unloaded seat, so the owner is asked here whether it exists at all.
 				if (cold) await seat.assertReattach(request.model);
 				return {
 					cwd: seat.cwd,
 					assertReattach: (model) => seat.assertReattach(model),
-					create: (context) => {
-						seat.mount?.(context);
-						const open = cold
-							? sessions.open(request.sessionFile, load)
-							: sessions.openLoaded(request.sessionFile, load);
-						return open(context);
-					},
+					create: cold ? sessions.open(request.sessionFile, load) : sessions.openLoaded(request.sessionFile, load),
 				};
 			},
 			onRefusal: (file, reason) => log(`refused ${file}: ${reason}`),
@@ -586,9 +596,11 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 		sessions,
 		status,
 		close: async () => {
-			closing = true;
 			clearInterval(sweep);
 			opener.close();
+			// Before `closing`: from then on a request is refused, and the refusal would be saved as the end of the turn.
+			await turns.drain(options.drainMs ?? DEFAULT_DRAIN_MS);
+			closing = true;
 			await server?.close();
 			await host.close();
 		},

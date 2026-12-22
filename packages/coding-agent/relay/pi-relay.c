@@ -13,7 +13,8 @@
  *
  * Losing the host: a host that ends a seat on purpose sends GOODBYE as its last bytes. A socket that closes without
  * it means that the host crashed or restarts. A relay started with "open" then keeps its pane: it says so, keeps what
- * is typed (up to MAX_TYPED), and opens the same session again as soon as a host answers. Ctrl+C leaves.
+ * is typed (up to MAX_TYPED), and opens the same session again as soon as a host answers. Ctrl+C leaves. That request
+ * carries "unloaded": true, which lets the host load an idle session only when it is used. A host may ignore it.
  *
  * A pane runs the same relay for weeks while hosts are replaced, so this protocol must stay compatible: a new host
  * serves old relays.
@@ -215,6 +216,19 @@ static int wait_for(int s, long ms) {
 	}
 }
 
+/* The last bytes of the host's stream. A goodbye can arrive in pieces, also right after the first screen. */
+static char tail[GOODBYE_LEN];
+static size_t tail_len;
+
+static void remember(const char *data, size_t n) {
+	size_t keep;
+	if (n >= GOODBYE_LEN) { memcpy(tail, data + n - GOODBYE_LEN, GOODBYE_LEN); tail_len = GOODBYE_LEN; return; }
+	keep = tail_len + n > GOODBYE_LEN ? GOODBYE_LEN - n : tail_len;
+	memmove(tail, tail + tail_len - keep, keep);
+	memcpy(tail + keep, data, n);
+	tail_len = keep + n;
+}
+
 /* One try to reach a host and seat the session. *code is an exit code; `why` holds the reason of a refusal. */
 enum { LEFT = -2, FAILED = -1 };
 
@@ -277,6 +291,8 @@ static int attach(const char *socket_path, const char *grant_file, char *why, si
 	}
 	if (waiting) put("\r\x1b[2K");
 	if (write_all(1, first, (size_t)n)) { close(s); return LEFT; }
+	tail_len = 0;
+	remember(first, (size_t)n);
 	return s;
 }
 
@@ -341,8 +357,7 @@ static int send_input(int s, const char *data, size_t n) {
 /* Relays until one side ends. Returns 1 when the host went away without a goodbye, 0 otherwise. */
 static int relay(int s) {
 	struct pollfd fds[2] = { { .fd = 0, .events = POLLIN }, { .fd = s, .events = POLLIN } };
-	char buf[8192], tail[GOODBYE_LEN];
-	size_t have = 0;
+	char buf[8192];
 	unsigned cols, rows;
 	for (;;) {
 		if (resized) {
@@ -356,18 +371,9 @@ static int relay(int s) {
 		if (poll(fds, 2, -1) < 0) { if (errno == EINTR) continue; return 0; }
 		if (fds[1].revents) {
 			ssize_t k = read(s, buf, sizeof buf);
-			size_t n;
-			if (k <= 0) return !(have == GOODBYE_LEN && memcmp(tail, GOODBYE, GOODBYE_LEN) == 0);
+			if (k <= 0) return !(tail_len == GOODBYE_LEN && memcmp(tail, GOODBYE, GOODBYE_LEN) == 0);
 			if (write_all(1, buf, (size_t)k)) return 0;
-			/* Keep the last GOODBYE_LEN bytes of the stream: the goodbye can arrive in pieces. */
-			n = (size_t)k;
-			if (n >= GOODBYE_LEN) { memcpy(tail, buf + n - GOODBYE_LEN, GOODBYE_LEN); have = GOODBYE_LEN; }
-			else {
-				size_t keep = have + n > GOODBYE_LEN ? GOODBYE_LEN - n : have;
-				memmove(tail, tail + have - keep, keep);
-				memcpy(tail + keep, buf, n);
-				have = keep + n;
-			}
+			remember(buf, (size_t)k);
 		}
 		if (fds[0].revents) {
 			ssize_t k = read(0, buf, sizeof buf);
@@ -424,6 +430,12 @@ int main(int argc, char **argv) {
 	for (;;) {
 		if (!relay(s)) return 0;
 		close(s);
+		if (can_reopen == 1) {
+			/* The request ends with "}\n"; every later one asks for a seat that may stay unloaded. */
+			request.len -= 2;
+			if (buf_addz(&request, ",\"unloaded\":true}\n")) return 74;
+			can_reopen = 2;
+		}
 		s = can_reopen ? reattach(socket_path, &request) : -1;
 		if (s < 0) {
 			/* The host could not put the terminal back: leave paste mode, show the cursor, start a new line. */
