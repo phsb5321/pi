@@ -663,6 +663,10 @@ export class Container implements Component {
 	children: Component[] = [];
 	private childLines?: ChildLines;
 
+	dropChildLines(): void {
+		this.childLines = undefined;
+	}
+
 	addChild(component: Component): void {
 		this.children.push(component);
 	}

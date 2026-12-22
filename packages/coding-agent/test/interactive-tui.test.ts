@@ -13,6 +13,7 @@ import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { FullscreenExitOutput, TuiMode } from "../src/core/settings-manager.ts";
 import { createChatViewport } from "../src/modes/interactive/chat-viewport.ts";
+import { TranscriptDocument } from "../src/modes/interactive/components/history-window.ts";
 import {
 	BranchSummaryStatusIndicator,
 	CompactionStatusIndicator,
@@ -147,6 +148,7 @@ describe("createInteractiveTui", () => {
 			};
 			renderer: ReturnType<typeof createInteractiveTui>;
 			ui: TUI;
+			documentContainer: TranscriptDocument;
 			fullscreenLayoutRoot: Component;
 			options: { tuiMode?: TuiMode };
 			themeController: { rebindTui: () => void };
@@ -160,6 +162,7 @@ describe("createInteractiveTui", () => {
 			},
 			renderer,
 			ui: undefined as unknown as TUI,
+			documentContainer: new TranscriptDocument(),
 			fullscreenLayoutRoot: component,
 			options: { tuiMode: "regular" as TuiMode },
 			themeController: { rebindTui: () => {} },
