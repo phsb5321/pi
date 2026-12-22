@@ -32,6 +32,8 @@ function parseHuggingFaceModel(value: string): { repository: string; quantizatio
 }
 
 export default async function llamaExtension(pi: ExtensionAPI): Promise<void> {
+	// The provider and the command are registered again by every load.
+	pi.on("session_before_unload", () => undefined);
 	const { createLlamaProvider, LLAMA_PROVIDER_ID } = await loadLlamaProvider();
 
 	async function configuredClient(ctx: ExtensionCommandContext): Promise<LlamaClient | undefined> {

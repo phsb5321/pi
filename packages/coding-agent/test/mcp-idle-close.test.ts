@@ -306,4 +306,17 @@ describe("per-server MCP idle close", () => {
 		expect(pids()).toHaveLength(1);
 		expect(isRunning(pids()[0])).toBe(true);
 	});
+
+	it("keeps a hosted session loaded while a server is connected, and lets it go after the idle close", async () => {
+		const objection = (harness: Harness) => harness.session.extensionRunner.findUnloadObjection();
+		const retained = await setup();
+		expect(await objection(retained.harness)).toMatch(/MCP server "fixture" is connected/);
+
+		const { harness, pids } = await setup(true);
+		await vi.waitFor(() => expect(isRunning(pids()[0])).toBe(false), { timeout: 3000 });
+		await vi.waitFor(async () => expect(await objection(harness)).toBeUndefined(), { timeout: 3000 });
+		harness.setResponses([callEcho("again"), fauxAssistantMessage("done")]);
+		await harness.session.prompt("Use the existing MCP tool.");
+		expect(await objection(harness)).toMatch(/MCP server "fixture" is connected/);
+	});
 });

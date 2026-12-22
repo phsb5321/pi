@@ -43,6 +43,8 @@ export function createCodemodeExtension(options: CodemodeExtensionOptions = {}):
 			}),
 			defaultActive: false,
 		});
+		// Scripts run inside a turn, and store() writes are session entries.
+		pi.on("session_before_unload", () => undefined);
 	};
 }
 

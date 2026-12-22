@@ -477,6 +477,8 @@ export class AgentSession {
 	/** Set for code that a settlement runs, which therefore cannot wait for that settlement to end. */
 	private readonly _insideSettlement = new AsyncLocalStorage<true>();
 	private readonly _deferredSettledActions: Array<() => Promise<void>> = [];
+	/** The active tools changed while idle; the next run records them in the transcript. */
+	private _toolSelectionUnrecorded = false;
 
 	private _resourceLoader: ResourceLoader;
 	private _customTools: ToolDefinition[];
@@ -1573,6 +1575,22 @@ export class AgentSession {
 		return this._settlementDepth > 0;
 	}
 
+	/**
+	 * What an idle session holds only in memory, or undefined when its transcript has everything. A shared
+	 * host asks before it unloads the session: whatever is named here would be lost. Extensions answer for
+	 * their own state in `session_before_unload`.
+	 */
+	get unrecordedState(): string | undefined {
+		if (!this.isIdle || this._promptPreflightCount > 0) return "a run is active or starting";
+		if (this.isSettling) return "a run is settling";
+		if (this.agent.hasQueuedMessages() || this._pendingNextTurnMessages.length > 0) return "a message is queued";
+		if (this.isBashRunning || this.hasPendingBashMessages) return "a shell command is running";
+		if (this._toolSelectionUnrecorded) return "the tool selection changed since the last run";
+		// Ends by itself: the warmer stops at the latest 30 minutes after the last request.
+		if (this._cacheWarmer && this._cacheWarmer.status.state !== "inactive") return "the prompt cache is kept warm";
+		return undefined;
+	}
+
 	/** Current effective system prompt, including changes not yet sent to the model. */
 	get systemPrompt(): string {
 		return buildSystemPrompt(this._runSystemPromptOptions ?? this._baseSystemPromptOptions);
@@ -1633,6 +1651,9 @@ export class AgentSession {
 		const active = new Set(this.getActiveToolNames());
 		if (previous.some((name) => !active.has(name) && this._restoredToolNames.has(name))) {
 			this._pendingToolNames.clear();
+		}
+		if (previous.length !== active.size || previous.some((name) => !active.has(name))) {
+			this._toolSelectionUnrecorded = true;
 		}
 	}
 
@@ -1857,6 +1878,7 @@ export class AgentSession {
 		messages: AgentMessage[] = this.agent.state.messages,
 	): SystemMessage | undefined {
 		options.selectedTools = this._applyToolLoadout(options.selectedTools).map((tool) => tool.name);
+		this._toolSelectionUnrecorded = false;
 		// The tool list and rules must match the declarations the request carries.
 		options.hiddenTools = [...this._hiddenDeclarations];
 		const sections = diffSystemPromptSections(
@@ -3471,6 +3493,8 @@ export class AgentSession {
 		await this._extensionRunner.emit(this._sessionStartEvent);
 		this._extensionRunner.reportUnhandledMcpServers();
 		await this.extendResourcesFromExtensions(this._sessionStartEvent.reason === "reload" ? "reload" : "startup");
+		// What session_start handlers select, they select again on the next load.
+		this._toolSelectionUnrecorded = false;
 	}
 
 	private async extendResourcesFromExtensions(reason: "startup" | "reload"): Promise<void> {

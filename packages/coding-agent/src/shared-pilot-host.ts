@@ -15,7 +15,7 @@ import { parseArgs } from "node:util";
 import { getPilotHostAuthority, type PilotExtensionSet, startPilotHost } from "./modes/shared-host/pilot-host.ts";
 
 const USAGE =
-	"usage: shared-pilot-host --sessions <dir> [--socket-dir <dir>] [--agent-dir <dir>] [--extensions launcher|builtin] [--extension <path>]... [--faux]\n" +
+	"usage: shared-pilot-host --sessions <dir> [--socket-dir <dir>] [--agent-dir <dir>] [--extensions launcher|builtin] [--extension <path>]... [--unload-after <seconds>] [--max-loaded <sessions>] [--faux]\n" +
 	"  the owner authority must be configured by a preload: node --import <owner module> shared-pilot-host ...";
 
 async function main(argv: string[]): Promise<number> {
@@ -29,10 +29,20 @@ async function main(argv: string[]): Promise<number> {
 			extension: { type: "string", multiple: true },
 			// Accepted for the command line `pi shared-host` builds; the preload has already run.
 			authority: { type: "string" },
+			"unload-after": { type: "string" },
+			"max-loaded": { type: "string" },
 			faux: { type: "boolean" },
 			help: { type: "boolean" },
 		},
 	});
+	const whole = (name: "unload-after" | "max-loaded", least: number): number | undefined => {
+		const text = values[name];
+		if (text === undefined) return undefined;
+		if (!/^\d{1,9}$/.test(text) || Number(text) < least)
+			throw new Error(`--${name} needs a whole number of at least ${least}`);
+		return Number(text);
+	};
+	const unloadAfter = whole("unload-after", 0);
 	if (values.help) {
 		console.log(USAGE);
 		return 0;
@@ -60,6 +70,8 @@ async function main(argv: string[]): Promise<number> {
 		agentDir: values["agent-dir"] ? resolve(values["agent-dir"]) : undefined,
 		extensions,
 		extensionPaths: values.extension ?? [],
+		unloadAfterMs: unloadAfter === undefined ? undefined : unloadAfter * 1000,
+		maxLoaded: whole("max-loaded", 1),
 		faux: values.faux,
 		resolveSeatBinding,
 		log,

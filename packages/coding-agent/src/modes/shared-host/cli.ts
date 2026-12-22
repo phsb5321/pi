@@ -22,7 +22,7 @@ import { SHARED_HOST_PROTOCOL } from "./protocol.ts";
 import { defaultScratchParentPath, renderScratchReport, scratchReport } from "./scratch-report.ts";
 
 const USAGE =
-	"usage: pi shared-host --sessions <dir> --authority <module> [--socket-dir <dir>] [--agent-dir <dir>] [--extensions launcher|builtin] [--extension <path>]... [--faux]\n" +
+	"usage: pi shared-host --sessions <dir> --authority <module> [--socket-dir <dir>] [--agent-dir <dir>] [--extensions launcher|builtin] [--extension <path>]... [--unload-after <seconds>] [--max-loaded <sessions>] [--faux]\n" +
 	"       pi --shared-host <socket> --session <file> [--model <provider/model[:thinking]>]";
 const START_TIMEOUT_MS = 30_000;
 

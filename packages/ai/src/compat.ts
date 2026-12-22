@@ -143,6 +143,15 @@ export function createApiProviderScope() {
 			if (state.baseline !== initialBuiltins) throw new Error("Host providers already captured");
 			state.baseline = new Map(state.entries);
 		},
+		/**
+		 * The seat's session was unloaded and may be loaded again: start over with the builtins, so the factory
+		 * can capture its transports as on the first load. Late callbacks of the old extensions are refused.
+		 */
+		renew: () => {
+			state.retired = true;
+			state.entries.clear();
+			state = { ...state, retired: false, entries: new Map(initialBuiltins), baseline: initialBuiltins };
+		},
 	};
 }
 

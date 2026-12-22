@@ -48,6 +48,12 @@ export interface SharedClientContext {
 	readonly spawnHook: BashSpawnHook;
 	/** Trusted pilot factory only; capture its transports before loading extensions. */
 	readonly keepHostProviders?: () => void;
+	/** The session was unloaded: the next load starts from the host's transports, without the old extensions' ones. */
+	readonly renewProviders?: () => void;
+	/** Runs work of this client in its provider scope, for work that does not start in one of its own calls. */
+	readonly run?: <T>(action: () => T) => T;
+	/** What the host itself needs the loaded session for, or undefined. The pane's draft is kept by the client. */
+	readonly heldBy?: () => string | undefined;
 	/**
 	 * Ask the attached pane a question (an extension asking to confirm or to choose). The promise waits
 	 * for the pane's answer; it is refused when no pane is attached.
@@ -325,11 +331,23 @@ export async function bindSharedExtensions(session: AgentSession, assertOwner: (
 	}
 }
 
-// AgentSession.dispose invalidates contexts but does not notify extensions to release them.
-async function disposeSharedSession(session: SharedHostedSession): Promise<void> {
+/** A stand-in answers for the session behind it: the owner is checked at attach even while nothing is loaded. */
+export function adoptOwnerCheck(standIn: SharedHostedSession, session: AgentSession): void {
+	const assertOwner = started.get(session);
+	if (assertOwner) started.set(standIn, assertOwner);
+}
+
+/**
+ * AgentSession.dispose invalidates contexts but does not notify extensions to release them. An unloaded
+ * session is loaded again by this process, which is what "reload" means to an extension.
+ */
+export async function disposeSharedSession(
+	session: SharedHostedSession,
+	reason: "quit" | "reload" = "quit",
+): Promise<void> {
 	try {
 		if (started.delete(session) && session.extensionRunner?.hasHandlers("session_shutdown")) {
-			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+			await session.extensionRunner.emit({ type: "session_shutdown", reason });
 		}
 	} finally {
 		await session.dispose();
@@ -420,6 +438,9 @@ export class SharedSessionHost {
 		const run = scope?.run ?? (<T>(action: () => T) => action());
 		const context: SharedClientContext = Object.freeze({
 			keepHostProviders: scope?.keepHostProviders,
+			renewProviders: scope?.renew,
+			run,
+			heldBy: () => this.heldBy(clientId),
 			clientId,
 			cwd,
 			env,
@@ -463,6 +484,17 @@ export class SharedSessionHost {
 		};
 		this.clients.set(clientId, hosted);
 		return session.sessionManager.getSessionId();
+	}
+
+	/** Why a client's session must stay loaded: something waits in this host that only the loaded session can finish. */
+	private heldBy(clientId: string): string | undefined {
+		const hosted = this.clients.get(clientId);
+		if (!hosted) return "the client is not registered yet";
+		if (hosted.releasing) return "the client is being released";
+		if (hosted.inputs > 0) return "input is being handled";
+		if (hosted.pendingUI.size > 0) return "a question waits for the pane";
+		if (hosted.reloadState !== "ready") return "a reload is running or has failed";
+		return undefined;
 	}
 
 	/** Whether a client currently has an attachment. */

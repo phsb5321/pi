@@ -12,6 +12,8 @@ import { createToolSearchToolDefinition } from "./tool.ts";
 export function createToolSearchExtension(): ExtensionFactory {
 	return (pi) => {
 		pi.registerTool({ ...createToolSearchToolDefinition({ tools: pi }), defaultActive: false });
+		// The tools it loaded are part of the recorded tool selection.
+		pi.on("session_before_unload", () => undefined);
 	};
 }
 

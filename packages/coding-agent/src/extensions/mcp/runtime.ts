@@ -318,6 +318,17 @@ export class McpServerConnection implements McpToolCaller, McpResourceServer {
 		this.changed();
 	}
 
+	/** A transport is open, opening or closing, or the server may still run after a refused close. */
+	get holdsTransport(): boolean {
+		return (
+			this.client !== undefined ||
+			this.opening !== undefined ||
+			this.closingIdle !== undefined ||
+			this.idleCloseLatch !== undefined ||
+			this.pendingClosures.size > 0
+		);
+	}
+
 	snapshot(): ServerSnapshot {
 		return { tools: this.tools, hasResources: this.hasResources, instructions: this.instructions };
 	}

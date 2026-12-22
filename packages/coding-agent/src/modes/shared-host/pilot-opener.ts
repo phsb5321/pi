@@ -18,7 +18,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { AgentSession } from "../../core/agent-session.ts";
-import type { SharedClientContext, SharedSessionHost } from "../../core/shared-session-host.ts";
+import type { SharedClientContext, SharedHostedSession, SharedSessionHost } from "../../core/shared-session-host.ts";
 
 export interface PilotOpenRequest {
 	readonly sessionFile: string;
@@ -33,9 +33,15 @@ export interface PilotOpenRequest {
 /** What the opener needs before it can register a seat: the session's cwd and its session factory. */
 export interface PilotSessionPlan {
 	readonly cwd: string;
+	/** Loads the session. Called again when the host unloaded it and new input arrives. */
 	create(context: SharedClientContext): Promise<AgentSession>;
 	/** Recheck the original seat's authority before returning credentials for a detached session. */
 	assertReattach(model?: string): void | Promise<void>;
+}
+
+/** What the opener registers: the plan's session, or the host's stand-in that can unload it. */
+export interface PilotSeatPlan extends Omit<PilotSessionPlan, "create"> {
+	create(context: SharedClientContext): Promise<SharedHostedSession>;
 }
 
 export interface PilotSeat {
@@ -54,7 +60,7 @@ export interface PilotCredentials {
 export interface PilotOpenerOptions {
 	/** The only directory tree whose session files this host serves. */
 	readonly sessionsDir: string;
-	plan(request: PilotOpenRequest): PilotSessionPlan | Promise<PilotSessionPlan>;
+	plan(request: PilotOpenRequest): PilotSeatPlan | Promise<PilotSeatPlan>;
 	/** Runs before a request seats a new session (not before a reattach). Throws to refuse. */
 	beforeSeat?: () => void | Promise<void>;
 	onRefusal?: (sessionFile: string, reason: string) => void;
@@ -71,7 +77,7 @@ export class PilotOpener {
 	readonly sessionsDir: string;
 	private readonly options: PilotOpenerOptions;
 	private readonly host: RegistrationHost;
-	private readonly seats = new Map<string, { seat: PilotSeat; secret: string; plan: PilotSessionPlan }>();
+	private readonly seats = new Map<string, { seat: PilotSeat; secret: string; plan: PilotSeatPlan }>();
 	private readonly opening = new Map<string, Promise<PilotSeat>>();
 	/** Seats whose grant is out with a pane that has not attached yet. */
 	private readonly claims = new Set<string>();

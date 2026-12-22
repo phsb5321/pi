@@ -1344,6 +1344,14 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			reportProblems(ctx, connecting);
 		});
 
+		// A connected server can hold state of its own, such as an open browser, which closing it would lose. A server
+		// with `closeWhenIdle` disconnects after its idle timeout, and then the session can go.
+		pi.on("session_before_unload", () => {
+			if (backgroundActions.size > 0) return { cancel: true, reason: "a sign-in or reconnect is running" };
+			const open = connections().find((connection) => connection.holdsTransport);
+			return open && { cancel: true, reason: `MCP server "${open.entry.name}" is connected` };
+		});
+
 		pi.on("session_shutdown", async () => {
 			session.abort();
 			const closing = connections();

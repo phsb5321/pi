@@ -856,6 +856,15 @@ export interface SessionShutdownEvent {
 	targetSessionFile?: string;
 }
 
+/**
+ * Fired when a shared host wants to unload an idle session to free its memory (can be cancelled). The next
+ * input loads the session again: the extension gets `session_shutdown` and later, in a new instance,
+ * `session_start`, both with reason "reload". An extension without a handler keeps its session loaded.
+ */
+export interface SessionBeforeUnloadEvent {
+	type: "session_before_unload";
+}
+
 /** Preparation data for tree navigation */
 export interface TreePreparation {
 	targetId: string;
@@ -896,6 +905,7 @@ export type SessionEvent =
 	| SessionCompactEvent
 	| SessionCompactFailedEvent
 	| SessionShutdownEvent
+	| SessionBeforeUnloadEvent
 	| SessionBeforeTreeEvent
 	| SessionTreeEvent;
 
@@ -1534,6 +1544,12 @@ export interface SessionBeforeSwitchResult {
 	cancel?: boolean;
 }
 
+export interface SessionBeforeUnloadResult {
+	cancel?: boolean;
+	/** What would be lost, for the host's status. */
+	reason?: string;
+}
+
 export interface SessionBeforeForkResult {
 	cancel?: boolean;
 	skipConversationRestore?: boolean;
@@ -1675,6 +1691,10 @@ export interface ExtensionAPI {
 	on(event: "session_compact", handler: ExtensionHandler<SessionCompactEvent>): () => void;
 	on(event: "session_compact_failed", handler: ExtensionHandler<SessionCompactFailedEvent>): () => void;
 	on(event: "session_shutdown", handler: ExtensionHandler<SessionShutdownEvent>): () => void;
+	on(
+		event: "session_before_unload",
+		handler: ExtensionHandler<SessionBeforeUnloadEvent, SessionBeforeUnloadResult>,
+	): () => void;
 	on(event: "mcp_servers_change", handler: ExtensionHandler<McpServersChangeEvent>): () => void;
 	on(
 		event: "session_before_tree",

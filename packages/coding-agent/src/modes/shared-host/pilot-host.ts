@@ -28,6 +28,11 @@
  * extensions directory. Whether that set is safe for several sessions in one process is an open
  * question (evidence/MOBILIZE-20261204/EXT-GLOBALS/AUDIT.md); the pilot says so instead of guessing.
  *
+ * Idle seats: a session that nobody used for `unloadAfterMs` is unloaded and loaded again on the next input
+ * (`SessionLru`). The seat, its grant, its environment, its scratch root and the pane's screen and draft stay in
+ * the host. The session goes only when its transcript has everything: a running or queued turn, a question for
+ * the pane, a connected MCP server or an extension that has not answered `session_before_unload` keeps it.
+ *
  * ponytail: one bash tool per seat carries the spawn hook. MCP, skills and packages load as in a
  * standalone Pi. There is no transcript lock against a standalone Pi on the same file.
  */
@@ -50,7 +55,8 @@ import { DefaultResourceLoader } from "../../core/resource-loader.ts";
 import { createAgentSession } from "../../core/sdk.ts";
 import { SessionManager } from "../../core/session-manager.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
-import { bindSharedExtensions, SharedSessionHost } from "../../core/shared-session-host.ts";
+import { bindSharedExtensions, type SharedClientContext, SharedSessionHost } from "../../core/shared-session-host.ts";
+import { SessionLru } from "../../core/shared-session-lru.ts";
 import { createBashToolDefinition } from "../../core/tools/bash.ts";
 import { prepareHostDirectory, prepareScratchParent } from "../../core/trusted-directory.ts";
 import { builtInExtensions } from "../../extensions/index.ts";
@@ -138,8 +144,17 @@ export interface PilotHostOptions {
 		request: PilotOpenRequest,
 		deps: PilotPlanDependencies,
 	) => PilotSessionPlan | Promise<PilotSessionPlan>;
+	/** Unload a session that was not used for this long; the next input loads it again. Default 10 minutes. 0 keeps every session loaded. */
+	readonly unloadAfterMs?: number;
+	/** Most sessions loaded at once: past it, the least recently used one that can go is unloaded early. Default 64. */
+	readonly maxLoaded?: number;
 	readonly log?: (line: string) => void;
 }
+
+const DEFAULT_UNLOAD_AFTER_MS = 10 * 60_000;
+const DEFAULT_MAX_LOADED = 64;
+/** How often idle sessions are looked for, at most. */
+const UNLOAD_SWEEP_MS = 30_000;
 
 export interface PilotHost {
 	readonly socketPath: string;
@@ -148,6 +163,8 @@ export interface PilotHost {
 	readonly host: SharedSessionHost;
 	readonly opener: PilotOpener;
 	readonly server: SharedSocketServer;
+	/** Which sessions are loaded. Undefined when unloading is off. */
+	readonly sessions: SessionLru | undefined;
 	status(): unknown;
 	close(): Promise<void>;
 }
@@ -260,6 +277,8 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 		};
 	}
 	let checkOwner: ((current: PilotSeatBinding) => void) | undefined;
+	// The pane may change the assigned level (/thinking); an unload must not change it back.
+	let thinkingLevel: ThinkingLevel | undefined;
 	return {
 		cwd,
 		async assertReattach(selector) {
@@ -268,12 +287,15 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 		},
 		async create(context) {
 			// Transfer the single manager to the hosted session. A retained plan must not
-			// own its history after disposal. Reopens use a new plan for the existing file.
-			if (!sessionManager) throw new Error("Pilot plan already consumed");
-			const manager = sessionManager;
+			// own its history after disposal: a session the host unloaded is opened again from its file.
+			const again = checkOwner !== undefined;
+			if (!sessionManager && !again) throw new Error("Pilot plan already consumed");
+			const manager = sessionManager ?? SessionManager.open(identity.sessionFile);
 			sessionManager = undefined;
 			const settingsManager = SettingsManager.create(cwd, deps.agentDir);
 			const binding = await resolveBinding(requestedModel);
+			// An unload changes nothing about the seat: another assignment needs a new open, as for a resident one.
+			checkOwner?.(binding);
 			// One fresh runtime per seat: a shared runtime would let one seat's binding stand for another.
 			const modelRuntime = await deps.createModelRuntime();
 			const model = modelRuntime.getModel(binding.provider, binding.model);
@@ -325,8 +347,8 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 				modelRuntime,
 				model,
 				// The assigned thinking, never the caller's.
-				thinkingLevel: binding.thinking,
-				sessionStartEvent: { type: "session_start", reason: exists ? "resume" : "startup" },
+				thinkingLevel: thinkingLevel ?? binding.thinking,
+				sessionStartEvent: { type: "session_start", reason: again ? "reload" : exists ? "resume" : "startup" },
 				// The same bash tool, with the seat's environment for everything it spawns.
 				customTools: [createBashToolDefinition(cwd, { spawnHook: context.spawnHook }) as ToolDefinition],
 			});
@@ -337,6 +359,9 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 			// never reaches this line. The host has no in-process UI, so the bindings are empty: the
 			// runner keeps its no-op UI context and "print" mode.
 			await bindSharedExtensions(session, revalidate);
+			session.subscribe((event) => {
+				if (event.type === "thinking_level_changed") thinkingLevel = event.level;
+			});
 			checkOwner = revalidate;
 			return session;
 		},
@@ -407,10 +432,29 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 		onScratchLeft: (clientId, root, note) =>
 			log(`scratch root of ${clientId} left in place for the reaper (${root})${note ? `: ${note}` : ""}`),
 	});
+	const unloadAfterMs = options.unloadAfterMs ?? DEFAULT_UNLOAD_AFTER_MS;
+	const sessions =
+		unloadAfterMs > 0
+			? new SessionLru({
+					maxLive: options.maxLoaded ?? DEFAULT_MAX_LOADED,
+					objection: (session) => session.extensionRunner.findUnloadObjection(),
+				})
+			: undefined;
 	const opener = new PilotOpener(
 		{
 			sessionsDir: options.sessionsDir,
-			plan: (request) => plan(request, deps),
+			plan: async (request) => {
+				const seat = await plan(request, deps);
+				if (!sessions) return seat;
+				const load = async (_file: string, context: SharedClientContext) => ({
+					session: await seat.create(context),
+				});
+				return {
+					cwd: seat.cwd,
+					assertReattach: (model) => seat.assertReattach(model),
+					create: sessions.openLoaded(request.sessionFile, load),
+				};
+			},
 			onRefusal: (file, reason) => log(`refused ${file}: ${reason}`),
 		},
 		host,
@@ -419,8 +463,29 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 		pid: process.pid,
 		extensions: deps.extensions,
 		extensionPaths: deps.extensionPaths.length,
-		seats: opener.list(),
+		seats: opener.list().map((seat) => {
+			const record = sessions?.record(seat.sessionId);
+			// `heldBy`: why an idle session could not be unloaded the last time.
+			return { ...seat, loaded: record?.live ?? true, ...(record?.heldBy ? { heldBy: record.heldBy } : {}) };
+		}),
 	});
+	let sweeping = false;
+	const sweep =
+		sessions &&
+		setInterval(
+			async () => {
+				if (sweeping) return;
+				sweeping = true;
+				try {
+					await sessions.evictIdle(unloadAfterMs);
+				} catch (error) {
+					log(`unload failed: ${error instanceof Error ? error.message : String(error)}`);
+				} finally {
+					sweeping = false;
+				}
+			},
+			Math.min(unloadAfterMs, UNLOAD_SWEEP_MS),
+		).unref();
 	let server: SharedSocketServer | undefined;
 	server = await SharedSocketServer.listen({
 		host,
@@ -447,9 +512,11 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 		host,
 		opener,
 		server,
+		sessions,
 		status,
 		close: async () => {
 			closing = true;
+			clearInterval(sweep);
 			opener.close();
 			await server?.close();
 			await host.close();

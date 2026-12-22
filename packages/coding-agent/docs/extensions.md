@@ -610,6 +610,19 @@ pi.on("session_shutdown", async (event, ctx) => {
 });
 ```
 
+#### session_before_unload
+
+Fired when a shared host (`pi shared-host`) wants to unload an idle session to free its memory. The next input loads the session again from its transcript: your extension gets `session_shutdown` now and `session_start` later, in a new instance and in the same process, both with `reason: "reload"`. Whatever survives `/reload` survives an unload.
+
+```typescript
+pi.on("session_before_unload", async (event, ctx) => {
+  // A timer, a child process or data that is not in the transcript would be lost.
+  if (timer) return { cancel: true, reason: "a wait is armed" };
+});
+```
+
+An extension without this handler keeps its session loaded, because the host cannot know what it holds. Register one that returns nothing when your extension keeps no such state. The host asks again later, so do not change anything in the handler. `reason` appears in the host's status. Pi itself keeps the session while a run is active, a message or a question is waiting, or the tool selection changed since the last run.
+
 ### Agent Events
 
 #### before_agent_start

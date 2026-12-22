@@ -80,6 +80,8 @@ import type {
 	SessionBeforeForkResult,
 	SessionBeforeSwitchResult,
 	SessionBeforeTreeResult,
+	SessionBeforeUnloadEvent,
+	SessionBeforeUnloadResult,
 	SessionBoundaryDraft,
 	SessionShutdownEvent,
 	ToolCallEvent,
@@ -198,6 +200,7 @@ type RunnerEmitEvent = Exclude<
 	| InputEvent
 	| TurnEndEvent
 	| AgentBeforeSettleEvent
+	| SessionBeforeUnloadEvent
 >;
 
 type SessionBeforeEvent = Extract<
@@ -1140,6 +1143,32 @@ export class ExtensionRunner {
 		}
 
 		return result as RunnerEmitResult<TEvent>;
+	}
+
+	/**
+	 * Why an extension needs its session to stay loaded, or undefined when every one of them lets it go. An
+	 * extension without a `session_before_unload` handler was never written for this and may keep state that
+	 * only it knows about, so it counts as an objection, and so does a handler that throws.
+	 */
+	async findUnloadObjection(): Promise<string | undefined> {
+		const ctx = this.createContext();
+		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "session_before_unload")) {
+			if (handlers.length === 0) return `${ext.path} does not handle session_before_unload`;
+			for (const handler of handlers) {
+				try {
+					const result = (await handler({ type: "session_before_unload" }, ctx)) as
+						| SessionBeforeUnloadResult
+						| undefined;
+					if (result?.cancel) return `${ext.path}: ${result.reason ?? "keeps the session loaded"}`;
+				} catch (err) {
+					const error = err instanceof Error ? err.message : String(err);
+					const stack = err instanceof Error ? err.stack : undefined;
+					this.emitError({ extensionPath: ext.path, event: "session_before_unload", error, stack });
+					return `${ext.path}: ${error}`;
+				}
+			}
+		}
+		return undefined;
 	}
 
 	/** Returns the event's own action unless a handler overrides it; the last override wins. */
