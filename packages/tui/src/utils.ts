@@ -47,9 +47,15 @@ const terminalSpacingMarkRegex =
 	/^(?:[\p{Spacing_Mark}--[\u1734\u302E\u302F]]|[\u065F\u0F7F\u102B\u102C\u1031\u1033-\u1035\u1038\u103A-\u103E])+$/v;
 const rgiEmojiRegex = /^\p{RGI_Emoji}$/v;
 
-// Cache for non-ASCII strings
-const WIDTH_CACHE_SIZE = 512;
+// Cache for non-ASCII strings. A shared host draws many panes in one process, so it holds the cells of many footers.
+const WIDTH_CACHE_SIZE = 4096;
 const widthCache = new Map<string, number>();
+
+// Cache for truncateToWidth. A footer asks for the same few styled strings on every frame, and segmenting them again
+// took a third of the main thread of a seat that was streaming.
+const TRUNCATE_CACHE_SIZE = 4096;
+const TRUNCATE_CACHE_MAX_LENGTH = 2048;
+const truncateCache = new Map<string, { maxWidth: number; ellipsis: string; pad: boolean; result: string }>();
 
 export const cjkBreakRegex =
 	/[\p{Script_Extensions=Han}\p{Script_Extensions=Hiragana}\p{Script_Extensions=Katakana}\p{Script_Extensions=Hangul}\p{Script_Extensions=Bopomofo}]/u;
@@ -1295,6 +1301,29 @@ export function truncateToWidth(
 		return finalizeTruncatedResult(text.slice(0, targetWidth), targetWidth, ellipsis, ellipsisWidth, maxWidth, pad);
 	}
 
+	const cached = truncateCache.get(text);
+	if (cached?.maxWidth === maxWidth && cached.ellipsis === ellipsis && cached.pad === pad) {
+		return cached.result;
+	}
+	const result = truncateSegmented(text, maxWidth, ellipsis, ellipsisWidth, pad);
+	if (text.length <= TRUNCATE_CACHE_MAX_LENGTH) {
+		if (truncateCache.size >= TRUNCATE_CACHE_SIZE && !truncateCache.has(text)) {
+			const oldest = truncateCache.keys().next().value;
+			if (oldest !== undefined) truncateCache.delete(oldest);
+		}
+		truncateCache.set(text, { maxWidth, ellipsis, pad, result });
+	}
+	return result;
+}
+
+/** The slow path of `truncateToWidth`: walks escape sequences and grapheme clusters. */
+function truncateSegmented(
+	text: string,
+	maxWidth: number,
+	ellipsis: string,
+	ellipsisWidth: number,
+	pad: boolean,
+): string {
 	const targetWidth = maxWidth - ellipsisWidth;
 	let result = "";
 	let pendingAnsi = "";
