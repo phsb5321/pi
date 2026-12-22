@@ -1160,6 +1160,8 @@ export class AgentSession {
 			await this._insideSettlement.run(true, () => this._settle());
 		} finally {
 			this._settlementDepth--;
+			// Node 22 visits every storage that was used and not disabled for each new promise.
+			if (this._settlementDepth === 0) this._insideSettlement.disable();
 			this._resolveIdleWaitIfIdle();
 		}
 	}
