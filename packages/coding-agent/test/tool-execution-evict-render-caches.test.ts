@@ -68,6 +68,26 @@ describe("ToolExecutionComponent.evictRenderCaches", () => {
 		expect(normalizeImageIds(component.render(80))).toEqual(normalizeImageIds(before));
 	});
 
+	it("still shows the image on a plain repaint after eviction", () => {
+		setCapabilities({ ...getCapabilities(), images: "kitty" });
+		const component = createComponent();
+		component.updateResult({
+			content: [
+				{ type: "text", text: "done" },
+				{ type: "image", data: PNG_BASE64, mimeType: "image/png" },
+			],
+			isError: false,
+		});
+		const normalizeImageIds = (lines: readonly string[]) => lines.map((line) => line.replace(/,i=\d+/, ",i=<id>"));
+		const before = normalizeImageIds(component.render(80));
+		expect(before.some((line) => line.includes("\x1b_G"))).toBe(true);
+
+		// A finished tool gets no further update: the next key press only repaints it.
+		component.evictRenderCaches();
+
+		expect(normalizeImageIds(component.render(80))).toEqual(before);
+	});
+
 	it("never reuses a dropped Image after eviction", () => {
 		setCapabilities({ ...getCapabilities(), images: "kitty" });
 		const component = createComponent();

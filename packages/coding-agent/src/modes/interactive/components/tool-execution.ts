@@ -152,6 +152,9 @@ export class ToolExecutionComponent extends Container {
 		// imageSources must stay in lockstep with imageComponents (both are dropped together):
 		// updateDisplay reuses previousImages[index] when previousSources[index] matches, so
 		// clearing only the components would reuse a dropped Image as undefined.
+		// The next paint must rebuild dropped images. Nothing else updates a finished tool, so a plain
+		// repaint (a key press, a scroll) would otherwise show the row without them for good.
+		if (this.imageComponents.length > 0) this.argsPending = true;
 		this.imageSources = [];
 		this.clearImageChildren();
 	}
