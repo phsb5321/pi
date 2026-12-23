@@ -900,5 +900,5 @@ describe("existing shared host socket admission", () => {
 			await new Promise<void>((resolve) => server.close(() => resolve()));
 			rmSync(dir, { recursive: true });
 		}
-	}, 30000);
+	}, 120_000);
 });

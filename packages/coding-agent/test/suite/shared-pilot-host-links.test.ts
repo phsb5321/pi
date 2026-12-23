@@ -15,8 +15,11 @@ describe("pi shared-host: leftover links", () => {
 	afterEach(async () => {
 		for (const stop of stops.splice(0).reverse()) await stop();
 	});
-	function newSeat(name: string, root = makeRoot()): { seat: Seat; root: string } {
-		stops.push(() => fs.rmSync(root, { recursive: true, force: true }));
+	/** A seat in a root of its own, or in one that another seat of the test already removes at the end. */
+	function newSeat(name: string, shared?: string): { seat: Seat; root: string } {
+		const root = shared ?? makeRoot();
+		// Removing a shared root twice would take the socket away before the live host in it is stopped.
+		if (shared === undefined) stops.push(() => fs.rmSync(root, { recursive: true, force: true }));
 		return { seat: makeSeat(root, name), root };
 	}
 
