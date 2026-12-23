@@ -1,20 +1,61 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { realpathSync } from "node:fs";
 import { appendFile, copyFile, cp, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { createPlugins } from "@earendil-works/chord/plugins";
 import { num, str } from "@earendil-works/pi-schema";
 import { BACKGROUND_CONTEXT, follow, method, param, remote, serverHost, sessionHost, statusOf } from "@p2/app/v1";
 import { CHAT_PARTICIPANT, Chat } from "../../plugins/chat/contract.ts";
 import { SESSIONS_OWNER, Sessions } from "../../plugins/sessions/contract.ts";
 import { SessionStatus } from "../../plugins/status/contract.ts";
+import { devControl } from "../../src/hosts/dev.ts";
+import { LoadedModules } from "../../src/hosts/dev-modules.ts";
 import type { Host } from "../../src/runtime/chord.ts";
 import type { DevCommand, DevStatus } from "../../src/runtime/dev-protocol.ts";
 import { Browser, browserTests } from "./browser.ts";
-import { clientHost, holdWith, http, type LocalOwner, localOwner, poll, until, webAssets } from "./helpers.ts";
+import {
+	clientHost,
+	type Followed,
+	holdWith,
+	http,
+	type LocalOwner,
+	localOwner,
+	poll,
+	until,
+	webAssets,
+} from "./helpers.ts";
+
+/** `npm run reload -- <args>` in `project` against the supervisor of `dataDir`: its exit code and output. */
+function reloadCli(project: string, dataDir: string, args: string[] = []): Promise<{ code: number; output: string }> {
+	return new Promise((resolve, reject) => {
+		const command = spawn("npm", ["run", "reload", "--", ...args], {
+			cwd: project,
+			env: { ...process.env, P2_DATA_DIR: dataDir },
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		let output = "";
+		command.stdout.on("data", (chunk: Buffer) => {
+			output += chunk.toString();
+		});
+		command.stderr.on("data", (chunk: Buffer) => {
+			output += chunk.toString();
+		});
+		command.on("error", reject);
+		command.on("close", (code) => resolve({ code: code ?? 1, output }));
+	});
+}
+
+/** `text` with its one `from` replaced by `to`: a patch of a copied source file whose target moved fails the case. */
+function patched(text: string, from: string, to: string): string {
+	assert.equal(text.split(from).length, 2, `the patched file has one ${JSON.stringify(from)}`);
+	return text.replace(from, to);
+}
 
 /** Local owner sessions of a dev server by port (each restart listens on a new one), signed in on first use. */
 function localOwners(dataDir: string): (port: number) => Promise<LocalOwner> {
@@ -103,10 +144,27 @@ const pluginPackage = (directory: string) =>
 const emptyFacet = 'import { defineFacet } from "@p2/app/v1"; export default defineFacet(() => {});';
 const webFacet = `import "./style.css"; ${emptyFacet}`;
 
+/**
+ * Stops an `endless …` run of `chat` once its stream passed `sentinel` (the fake model's echo begins with the prompt,
+ * which the switched chat code may extend), so the entry the stop keeps names it.
+ */
+async function stopStreamed(
+	chat: { readonly view: Followed<unknown>; stop(context: typeof BACKGROUND_CONTEXT): Promise<unknown> },
+	sentinel: string,
+) {
+	const streamed = new RegExp(`${sentinel}[^"]* streaming`);
+	await until(chat.view, (value) => streamed.test(JSON.stringify(value)));
+	await chat.stop(BACKGROUND_CONTEXT);
+}
+
+// The hang guard of this file's cases, far above their time: each starts dev servers and their workers again and
+// again (35 s alone, 95 s at a load of 55; the suite's 120 s was hit at load 43 with nothing wrong, ERNDL-1412).
+const DEV_CASE = { timeout: 600_000 };
+
 test(
 	"manual button/CLI reloads are atomic during streaming; explicit restarts preserve workers and inputs",
-	{ timeout: 120_000 },
-	async () => {
+	DEV_CASE,
+	async (t) => {
 		const directory = await mkdtemp(join(tmpdir(), "p2-dev-"));
 		const project = join(directory, "apps/p2");
 		await mkdir(join(project, "scripts"), { recursive: true });
@@ -169,11 +227,13 @@ test(
 		child.stderr.on("data", (chunk: Buffer) => {
 			log += chunk.toString();
 		});
+		// A case that timed out never reaches its catch: its dev server's log is printed then.
+		t.signal.addEventListener("abort", () => console.error(log));
 		const ports = () => [...log.matchAll(/p2: http:\/\/127\.0\.0\.1:(\d+)/g)].map((match) => Number(match[1]));
 		let browser: Host | undefined;
 		let page: Browser | undefined;
 		try {
-			await poll(() => ports().length === 1, 30_000, "initial server");
+			await poll(() => ports().length === 1, "initial server");
 			const port = ports()[0]!;
 			const ownerOf = localOwners(join(directory, "data"));
 			const local = async (at: number) => ({ Cookie: (await ownerOf(at)).cookie });
@@ -189,23 +249,7 @@ test(
 					body: JSON.stringify(command),
 				});
 			};
-			const cli = (args: string[] = []): Promise<{ code: number; output: string }> =>
-				new Promise((resolve, reject) => {
-					const command = spawn("npm", ["run", "reload", "--", ...args], {
-						cwd: project,
-						env: { ...process.env, P2_DATA_DIR: join(directory, "data") },
-						stdio: ["ignore", "pipe", "pipe"],
-					});
-					let output = "";
-					command.stdout.on("data", (chunk: Buffer) => {
-						output += chunk.toString();
-					});
-					command.stderr.on("data", (chunk: Buffer) => {
-						output += chunk.toString();
-					});
-					command.on("error", reject);
-					command.on("close", (code) => resolve({ code: code ?? 1, output }));
-				});
+			const cli = (args: string[] = []) => reloadCli(project, join(directory, "data"), args);
 			assert.equal((await stat(join(directory, "data/dev.sock"))).mode & 0o777, 0o600);
 			// New/unloaded files do not count, and a loaded runtime edit disappears on exact-content revert.
 			assert.equal((await devState()).restartNeeded, false);
@@ -240,7 +284,7 @@ test(
 			await poll(async () => !(await devState()).restartNeeded);
 			const status = await holdWith(browser, SessionStatus, {}, "statuses");
 			await until(status.statuses, (value) => Boolean(value?.[first.id]?.running && value?.[second.id]?.running));
-			await chat.send({ text: "slow reload-stream-sentinel", requestId: "reload-stream" }, BACKGROUND_CONTEXT);
+			await chat.send({ text: "endless reload-stream-sentinel", requestId: "reload-stream" }, BACKGROUND_CONTEXT);
 			await until(status.statuses, (value) => value?.[first.id]?.busy.includes(1) === true);
 			let publications = 0;
 			const stopView = follow(chat.view, () => publications++);
@@ -262,6 +306,9 @@ test(
 				(await until(status.statuses, (value) => value?.[first.id]?.busy.includes(1) === true))?.[first.id]
 					?.running,
 			);
+			// The run streams until stopped: it outlasts the reload however long a loaded machine takes (ERNDL-1412: a
+			// fixed-length stream ended before a loaded reload did, and the run was no longer busy after it).
+			await stopStreamed(chat, "reload-stream-sentinel");
 			await until(chat.view, (value) =>
 				Boolean(
 					value?.entries.some(
@@ -416,7 +463,7 @@ test(
 			const removedPid = await removedWorker.pid(BACKGROUND_CONTEXT);
 			assert.equal(await removedUnseen.label(BACKGROUND_CONTEXT), "removable-plugin");
 			assert.equal((await http(port, "/__dev_removable")).body, "removable");
-			await chat.send({ text: "slow plugin-removal-sentinel", requestId: "plugin-removal" }, BACKGROUND_CONTEXT);
+			await chat.send({ text: "endless plugin-removal-sentinel", requestId: "plugin-removal" }, BACKGROUND_CONTEXT);
 			await until(status.statuses, (value) => value?.[first.id]?.busy.includes(1) === true);
 			let revision = (await devState()).revision;
 			await rm(removable, { recursive: true });
@@ -433,6 +480,7 @@ test(
 				);
 			assert.equal(await workerProbe.pid(BACKGROUND_CONTEXT), firstPid);
 			await until(status.statuses, (value) => value?.[first.id]?.busy.includes(1) === true);
+			await stopStreamed(chat, "plugin-removal-sentinel");
 			await until(chat.view, (value) =>
 				Boolean(
 					value?.entries.some(
@@ -457,7 +505,10 @@ test(
 				),
 			);
 
-			await chat.send({ text: "slow plugin-addition-sentinel", requestId: "plugin-addition" }, BACKGROUND_CONTEXT);
+			await chat.send(
+				{ text: "endless plugin-addition-sentinel", requestId: "plugin-addition" },
+				BACKGROUND_CONTEXT,
+			);
 			await until(status.statuses, (value) => value?.[first.id]?.busy.includes(1) === true);
 			revision = (await devState()).revision;
 			const addedDirectory = join(project, "plugins/dev-added");
@@ -485,6 +536,7 @@ test(
 			assert.equal((await http(port, "/__dev_added")).body, "added", "new host object activated");
 			assert.equal(await workerProbe.pid(BACKGROUND_CONTEXT), firstPid);
 			await until(status.statuses, (value) => value?.[first.id]?.busy.includes(1) === true);
+			await stopStreamed(chat, "plugin-addition-sentinel");
 			await until(chat.view, (value) =>
 				Boolean(
 					value?.entries.some(
@@ -508,7 +560,7 @@ test(
 			await unregistered(port, "/__dev_added");
 			assert.equal(ports().length, 1, "add/remove never restarts the backend");
 			assert(!log.includes("Unknown p2 plugin: dev-removable"));
-			await chat.send({ text: "slow restart-stream-sentinel", requestId: "restart-stream" }, BACKGROUND_CONTEXT);
+			await chat.send({ text: "endless restart-stream-sentinel", requestId: "restart-stream" }, BACKGROUND_CONTEXT);
 			await until(status.statuses, (value) => value?.[first.id]?.busy.includes(1) === true);
 			await appendFile(join(project, "src/runtime/local-owner.ts"), "\n// restart runtime\n");
 			await poll(async () => (await devState()).restartNeeded);
@@ -518,7 +570,7 @@ test(
 			const restarted = await cli(["--restart"]);
 			assert.equal(restarted.code, 0, restarted.output);
 			assert.match(restarted.output, /Restarted server/);
-			await poll(() => ports().length === 2, 30_000, "replacement server");
+			await poll(() => ports().length === 2, "replacement server");
 			await poll(async () => (await devState()).message === "Restarted server");
 			assert.equal((await devState()).restartNeeded, false, JSON.stringify((await devState()).restartFiles));
 			await browser.close(BACKGROUND_CONTEXT);
@@ -535,6 +587,8 @@ test(
 				probe.release();
 			}
 			const resumed = await holdWith(browser, Chat, { session: first.id, conversation: 1 }, ...CHAT_PARTICIPANT);
+			await until(restored.statuses, (value) => value?.[first.id]?.busy.includes(1) === true);
+			await stopStreamed(resumed, "restart-stream-sentinel");
 			const completed = await until(resumed.view, (value) =>
 				Boolean(
 					value?.entries.some(
@@ -557,10 +611,10 @@ test(
 			const fromButton = await button({ action: "restart" });
 			assert.equal(fromButton.status, 202, fromButton.body);
 			assert.deepEqual(JSON.parse(fromButton.body), { ok: true, message: "Restarting server" });
-			await poll(() => ports().length === 3, 30_000);
+			await poll(() => ports().length === 3);
 			await poll(async () => (await devState()).message === "Restarted server");
 			child.kill("SIGUSR2");
-			await poll(() => ports().length === 4, 30_000);
+			await poll(() => ports().length === 4);
 			await poll(async () => (await devState()).message === "Restarted server");
 			// Startup refusal reaches the CLI through the supervisor's socket, which survives a failed child.
 			const runtimeFile = join(project, "src/runtime/local-owner.ts");
@@ -575,7 +629,7 @@ test(
 			assert.equal(ports().length, 4, "Fixing source after a failed restart does not retry automatically");
 			const recovered = await cli(["--restart"]);
 			assert.equal(recovered.code, 0, recovered.output);
-			await poll(() => ports().length === 5, 30_000);
+			await poll(() => ports().length === 5);
 		} catch (error) {
 			console.error(log);
 			throw error;
@@ -592,7 +646,7 @@ test(
 	},
 );
 
-test("a forced dev restart reaps locked workers before resuming their stores", { timeout: 60_000 }, async () => {
+test("forced restarts reap locked workers before resuming their stores and end a hung reload", DEV_CASE, async (t) => {
 	const directory = await mkdtemp(join(tmpdir(), "p2-dev-forced-restart-"));
 	const project = join(directory, "apps/p2");
 	const dataDir = join(directory, "data");
@@ -601,22 +655,29 @@ test("a forced dev restart reaps locked workers before resuming their stores", {
 		await cp(new URL(`../../${name}`, import.meta.url), join(project, name), { recursive: true });
 	for (const name of ["package.json", "tsconfig.json"])
 		await copyFile(new URL(`../../${name}`, import.meta.url), join(project, name));
-	await copyFile(new URL("../../scripts/dev.mjs", import.meta.url), join(project, "scripts/dev.mjs"));
+	for (const script of ["dev.mjs", "reload.mjs"])
+		await copyFile(new URL(`../../scripts/${script}`, import.meta.url), join(project, "scripts", script));
 	await symlink(new URL("../../node_modules", import.meta.url).pathname, join(project, "node_modules"));
 	for (const name of ["packages", "node_modules", "tsconfig.json", "tsconfig.base.json"])
 		await symlink(new URL(`../../../../${name}`, import.meta.url).pathname, join(directory, name));
 
 	// The old server misses its shutdown deadline before SessionHosts.close, and its worker ignores IPC disconnect.
-	// This reproduces a detached lock owner that only the supervisor can reap.
+	// This reproduces a detached lock owner that only the supervisor can reap. And a dev command the server never
+	// answers, for the restart that ends it.
 	const serverEntry = join(project, "src/hosts/server.ts");
+	const hangOnce = (flag: string) =>
+		`if (testExists(join(dataDir, "${flag}"))) { testRm(join(dataDir, "${flag}")); await new Promise<void>(() => {}); }`;
 	await writeFile(
 		serverEntry,
-		(await readFile(serverEntry, "utf8"))
-			.replace('import { mkdirSync } from "node:fs";', 'import { existsSync, mkdirSync, rmSync } from "node:fs";')
-			.replace(
-				"\t\t\t\tawait hosts.close();",
-				'\t\t\t\tif (existsSync(join(dataDir, "test-hang-close"))) { rmSync(join(dataDir, "test-hang-close")); await new Promise<void>(() => {}); }\n\t\t\t\tawait hosts.close();',
+		patched(
+			patched(
+				`import { existsSync as testExists, rmSync as testRm } from "node:fs";\n${await readFile(serverEntry, "utf8")}`,
+				"await workers.close(BACKGROUND_CONTEXT);",
+				`${hangOnce("test-hang-close")}\n\t\t\t\tawait workers.close(BACKGROUND_CONTEXT);`,
 			),
+			"result = await execute(parseDevCommand(message.command));",
+			`${hangOnce("test-hang-reload")}\n\t\t\t\t\tresult = await execute(parseDevCommand(message.command));`,
+		),
 	);
 	const workerEntry = join(project, "src/hosts/worker.ts");
 	await writeFile(
@@ -650,11 +711,13 @@ test("a forced dev restart reaps locked workers before resuming their stores", {
 	child.stderr.on("data", (chunk: Buffer) => {
 		log += chunk.toString();
 	});
+	// A case that timed out never reaches its catch: its dev server's log is printed then.
+	t.signal.addEventListener("abort", () => console.error(log));
 	const ports = () => [...log.matchAll(/p2: http:\/\/127\.0\.0\.1:(\d+)/g)].map((match) => Number(match[1]));
 	let browser: Host | undefined;
 	let oldWorkerPid: number | undefined;
 	try {
-		await poll(() => ports().length === 1, 30_000, "initial server");
+		await poll(() => ports().length === 1, "initial server");
 		const ownerOf = localOwners(dataDir);
 		browser = clientHost(await ownerOf(ports()[0]!));
 		const sessions = await holdWith(browser, Sessions, {}, ...SESSIONS_OWNER);
@@ -687,29 +750,40 @@ test("a forced dev restart reaps locked workers before resuming their stores", {
 
 		await writeFile(join(dataDir, "test-hang-close"), "hang once");
 		child.kill("SIGUSR2");
-		await poll(() => ports().length === 2, 30_000, "replacement server");
+		await poll(() => ports().length === 2, "replacement server");
 		await browser.close(BACKGROUND_CONTEXT);
 		browser = clientHost(await ownerOf(ports()[1]!));
 		const replacement = browser.hold(Probe, { session: session.id }, BACKGROUND_CONTEXT);
 		assert.notEqual(await replacement.pid(BACKGROUND_CONTEXT), oldPid);
-		await poll(
-			() => {
-				try {
-					process.kill(oldPid, 0);
-					return false;
-				} catch {
-					return true;
-				}
-			},
-			5000,
-			"old worker process exit",
-		);
+		await poll(() => {
+			try {
+				process.kill(oldPid, 0);
+				return false;
+			} catch {
+				return true;
+			}
+		}, "old worker process exit");
 		const restored = await holdWith(browser, Chat, { session: session.id, conversation: 1 }, ...CHAT_PARTICIPANT);
 		const view = await until(restored.view, (value) =>
 			Boolean(value?.entries.some((entry) => JSON.stringify(entry.model).includes("forced-restart-persisted"))),
 		);
 		assert.equal(view?.entries.filter((entry) => entry.kind === "p2.input").length, 1);
 		assert.doesNotMatch(log, /cannot resume .*locked/);
+
+		// No command has a deadline, and a restart is always taken: it ends a reload the server never answers.
+		await writeFile(join(dataDir, "test-hang-reload"), "hang once");
+		const hung = reloadCli(project, dataDir);
+		await poll(
+			async () => !(await stat(join(dataDir, "test-hang-reload")).catch(() => undefined)),
+			"the reload sent",
+		);
+		const restarted = await reloadCli(project, dataDir, ["--restart"]);
+		assert.equal(restarted.code, 0, restarted.output);
+		assert.match(restarted.output, /Restarted server/);
+		const ended = await hung;
+		assert.equal(ended.code, 1);
+		assert.match(ended.output, /Reload refused: Dev server exited/);
+		await poll(() => ports().length === 3, "the restart's server");
 	} catch (error) {
 		console.error(log);
 		throw error;
@@ -729,4 +803,90 @@ test("a forced dev restart reaps locked workers before resuming their stores", {
 		}
 		await rm(directory, { recursive: true, force: true });
 	}
+});
+
+test("a plugin whose file the adopted TUI bundle read holds other bytes is dirty until they are back, a terminal-only one too", async (t) => {
+	const root = realpathSync(await mkdtemp(join(tmpdir(), "p2-dev-tui-")));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	// `quiet` has only a TUI facet: Chord's discovery leaves it out (no facet of its kinds), p2 bundles it.
+	await writeFile(join(root, "package.json"), JSON.stringify({ chord: { plugins: ["*", "!quiet"] } }));
+	for (const name of ["chat", "quiet"]) {
+		await mkdir(join(root, name));
+		await pluginPackage(join(root, name));
+		await writeFile(join(root, name, "tui.ts"), "export const tui = 1;");
+	}
+	await writeFile(join(root, "chat/server.ts"), 'export default "server";');
+	const plugins = createPlugins(
+		{ roots: [root], kinds: { server: { platform: "node", hostPackages: [] } }, onError: () => {} },
+		BACKGROUND_CONTEXT,
+	);
+	t.after(() => plugins.close());
+	await plugins.scripts("server", BACKGROUND_CONTEXT);
+	const hash = createHash("sha256").update("export const tui = 1;").digest("hex");
+	const read = ["chat", "quiet"].map((plugin) => ({ plugin, file: join(root, plugin, "tui.ts"), hash }));
+	const dev = devControl({
+		plugins,
+		reload: async () => ({ plugins: [], value: undefined }),
+		runtimeDirectory: root,
+		setChanges: () => [],
+		tuiInputs: () => read,
+	});
+	assert.deepEqual(dev.status().dirty, []);
+	// Chord builds no TUI facet: its marks never name these edits.
+	for (const plugin of ["chat", "quiet"]) await writeFile(join(root, plugin, "tui.ts"), "export const tui = 2;");
+	await plugins.changedBase(BACKGROUND_CONTEXT);
+	assert.deepEqual(plugins.state.value.dirty, []);
+	assert.deepEqual(dev.status().dirty, ["chat", "quiet"]);
+	await writeFile(join(root, "chat/tui.ts"), "export const tui = 1;");
+	await rm(join(root, "quiet/tui.ts"));
+	assert.deepEqual(dev.status().dirty, ["quiet"]);
+});
+
+test(
+	"a TUI input replaced by a pipe is a change, read without waiting for a writer",
+	{ skip: process.platform === "win32" },
+	async (t) => {
+		const root = realpathSync(await mkdtemp(join(tmpdir(), "p2-dev-tui-pipe-")));
+		t.after(() => rm(root, { recursive: true, force: true }));
+		const file = join(root, "tui.ts");
+		execFileSync("mkfifo", [file]);
+		const plugins = createPlugins(
+			{ roots: [root], kinds: { server: { platform: "node", hostPackages: [] } }, onError: () => {} },
+			BACKGROUND_CONTEXT,
+		);
+		t.after(() => plugins.close());
+		const dev = devControl({
+			plugins,
+			reload: async () => ({ plugins: [], value: undefined }),
+			runtimeDirectory: root,
+			setChanges: () => [],
+			tuiInputs: () => [{ plugin: "chat", file, hash: "the bytes it read" }],
+		});
+		assert.deepEqual(dev.status().dirty, ["chat"]);
+	},
+);
+
+test("a status read reads and hashes the adopted TUI inputs once, also when the restart files changed", async (t) => {
+	const root = realpathSync(await mkdtemp(join(tmpdir(), "p2-dev-tui-once-")));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	const plugins = createPlugins(
+		{ roots: [root], kinds: { server: { platform: "node", hostPackages: [] } }, onError: () => {} },
+		BACKGROUND_CONTEXT,
+	);
+	t.after(() => plugins.close());
+	let reads = 0;
+	const loadedModules = new LoadedModules(new Map([[join(root, "runtime.ts"), "the bytes it loaded"]]));
+	const dev = devControl({
+		plugins,
+		reload: async () => ({ plugins: [], value: undefined }),
+		runtimeDirectory: root,
+		loadedModules,
+		setChanges: () => [],
+		tuiInputs: () => {
+			reads++;
+			return [{ plugin: "chat", file: join(root, "tui.ts"), hash: "the bytes it read" }];
+		},
+	});
+	const status = dev.status();
+	assert.deepEqual([status.restartNeeded, status.dirty, reads], [true, ["chat"], 1]);
 });

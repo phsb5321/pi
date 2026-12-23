@@ -5,6 +5,7 @@
 // else subscribes to.
 
 import { BACKGROUND_CONTEXT, type Context, withAbortSignal, withTelemetry } from "../context/index.ts";
+import { keptError } from "../data/internal.ts";
 import type { JsonValue } from "../json.ts";
 import { SmallSet } from "../small-set.ts";
 import { countingOnly } from "../telemetry.ts";
@@ -197,18 +198,22 @@ export class SharedRead implements ReadSink, QueryOwner {
 		}
 	}
 
-	/** The value of a run, or its failure; a row the code cannot read fails it. */
+	/**
+	 * The value of a run, or its failure (a row the code cannot read fails it), kept for later subscribers: a failure as
+	 * an inert copy (a row decoder may be plugin code).
+	 */
 	#outcomeOf(run: ReadRun): ReadOutcome {
-		if (run.kind === "failed") return { kind: "failed", error: run.error };
+		if (run.kind === "failed") return { kind: "failed", error: keptError(run.error) };
 		if (run.kind === "count") return { kind: "value", value: run.count };
 		// A read of rows has a shape of rows, and rows to decode.
 		const present = (this.#shape as Extract<LiveShape, { readonly kind: "rows" }>).present;
-		const { result } = run;
+		// A shared read is of rows or a count: a list's window is a read of its own (`host/list-window.ts`).
+		const { result } = run as Extract<ReadRun, { readonly kind: "rows" }>;
 		try {
 			const rows = this.#rows!.decode(result.rows, this.#target, this.query.context, result.ids);
 			return { kind: "value", value: present(rows, result.more) };
 		} catch (error) {
-			return { kind: "failed", error };
+			return { kind: "failed", error: keptError(error) };
 		}
 	}
 }

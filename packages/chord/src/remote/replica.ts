@@ -3,25 +3,34 @@
 // (`applyImmutable` shares structure); replaced by the snapshot of each re-hold.
 
 import type { Context } from "../context/index.ts";
-import type { ChordError } from "../data/index.ts";
+import { ChordError } from "../data/index.ts";
+import { keptError } from "../data/internal.ts";
 import { applyImmutable, type Decoder, decoder, type Op } from "../delta/index.ts";
 import type { JsonValue } from "../json.ts";
-import { type Batch, handedOut, Source, type WatchStart } from "../state/internal.ts";
+import { type Batch, NONE_START, Source, type WatchStart } from "../state/internal.ts";
 
 /**
  * Where a replica stands: a value, a failed member (reads throw; the provider's member failed, or a new binding
- * lacks it, and either may come back; `last` is its last good value, `undefined` when it had none), or ended with its
- * reference.
+ * lacks it, and either may come back; `last` is its last good value, `undefined` when it had none), none (a followed
+ * member its references do not follow, or whose fresh start has not arrived: reads throw `not_ready`, ERNDL-1242), or
+ * ended with its reference.
  */
 type ReplicaState =
 	| { readonly kind: "value"; readonly value: JsonValue }
 	| { readonly kind: "failed"; readonly error: unknown; readonly last: JsonValue | undefined }
+	| { readonly kind: "none" }
 	| { readonly kind: "ended"; readonly error: ChordError };
 
-/** A member as a snapshot has it: a value, or failed. */
+/** A member as a snapshot has it: a value, failed, or none (a followed member not sent, ERNDL-1242). */
 export type MemberSnapshot =
 	| { readonly kind: "value"; readonly value: JsonValue }
-	| { readonly kind: "failed"; readonly error: unknown };
+	| { readonly kind: "failed"; readonly error: unknown }
+	| { readonly kind: "none" };
+
+/** A followed member with no value here (ERNDL-1242). */
+export const NO_SNAPSHOT: MemberSnapshot = { kind: "none" };
+
+const NONE: ReplicaState = { kind: "none" };
 
 const NO_OPS: readonly Op[] = [];
 
@@ -50,8 +59,14 @@ export class Replica extends Source {
 
 	constructor(batch: Batch, state: MemberSnapshot) {
 		super(batch);
-		this.#state = state.kind === "value" ? state : { kind: "failed", error: handedOut(state.error), last: undefined };
+		this.#state =
+			state.kind === "failed" ? { kind: "failed", error: keptError(state.error), last: undefined } : state;
 		this.#generation = state.kind === "value" ? 1 : 0;
+	}
+
+	/** Whether it has no value because its member is followed and not sent (`none`, ERNDL-1242). */
+	get empty(): boolean {
+		return this.#state.kind === "none";
 	}
 
 	/** How many values it took: one per adoption (a snapshot's, a change's, a recovery's). */
@@ -73,14 +88,24 @@ export class Replica extends Source {
 	get value(): JsonValue {
 		const state = this.#state;
 		if (state.kind === "value") return state.value;
+		if (state.kind === "none") throw notSent();
 		throw state.error;
 	}
 
-	/** Its value, or while failed its failure and last good value. */
+	/** Whether its reference ended: reads throw the reference's error, and its watches ended. */
+	override get ended(): boolean {
+		return this.#state.kind === "ended";
+	}
+
+	/**
+	 * Its value; while failed its failure and last good value; `none` while it has neither; ended, its reference's error
+	 * with nothing to start at.
+	 */
 	start(): WatchStart {
 		const state = this.#state;
-		if (state.kind === "failed") return { kind: "failed", error: state.error, last: state.last };
-		return { kind: "value", value: this.value };
+		if (state.kind === "value" || state.kind === "failed") return state;
+		if (state.kind === "none") return NONE_START;
+		return { kind: "failed", error: state.error, last: undefined };
 	}
 
 	/**
@@ -96,20 +121,48 @@ export class Replica extends Source {
 		const state = this.#state;
 		if (state.kind === "ended") throw state.error;
 		if (state.kind === "value") return { value: applyImmutable(state.value, ops), ops };
-		if (ops[0]?.[0] !== "r") throw new Error("part: a failed member recovers with a root replacement");
+		if (ops[0]?.[0] !== "r") throw new Error("part: a failed or fresh member starts with a root replacement");
 		return { value: applyImmutable(null, ops), ops };
 	}
 
 	/**
+	 * A fresh start of its member (ERNDL-1242: its provider started following it again, with a new encoder): a new
+	 * decoder from here; its ops must begin with a root replacement, or its failure follows.
+	 */
+	restart(): void {
+		this.#decoder = decoder();
+	}
+
+	/**
+	 * Its references follow its member no more and its provider was told so (ERNDL-1242), in the current batch: its
+	 * value, decoder and the frame it had queued go, what still arrives for it is dropped until a fresh start; derives
+	 * over it are marked.
+	 */
+	vacate(): void {
+		const state = this.#state;
+		if (state.kind === "ended" || state.kind === "none") return;
+		this.#state = NONE;
+		// Memory only (its paths' map): nothing decodes until a fresh start, which makes a new decoder.
+		this.#decoder = undefined;
+		this.#ops = NO_OPS;
+		this.#retired = false;
+		this.#retiredWhileFailed = false;
+		this.dependents.invalidate();
+	}
+
+	/**
 	 * Adopts the member's new value, the ops that made it and whether the provider's document was retired, in the
-	 * current batch (one adoption per member and batch).
+	 * current batch (one adoption per member and batch). The ops and the flag are kept for the batch's frame only while
+	 * something watches it: nothing else delivers them, and a root replacement would keep the whole value twice.
 	 */
 	adopt(value: JsonValue, ops: readonly Op[], retired: boolean): void {
 		const flagged = retired || this.#retiredWhileFailed;
 		this.#state = { kind: "value", value };
 		this.#generation++;
-		this.#ops = ops;
-		this.#retired = flagged;
+		if (this.watched) {
+			this.#ops = ops;
+			this.#retired = flagged;
+		}
 		this.#retiredWhileFailed = false;
 		this.changed();
 		if (flagged) this.retiredInBatch();
@@ -132,6 +185,7 @@ export class Replica extends Source {
 	reset(state: MemberSnapshot): void {
 		this.#decoder = undefined;
 		if (state.kind === "failed") this.fail(state.error);
+		else if (state.kind === "none") this.vacate();
 		else this.adopt(state.value, [["r", state.value]], false);
 	}
 
@@ -142,7 +196,7 @@ export class Replica extends Source {
 	fail(error: unknown): void {
 		const state = this.#state;
 		const last = state.kind === "value" ? state.value : state.kind === "failed" ? state.last : undefined;
-		this.#state = { kind: "failed", error: handedOut(error), last };
+		this.#state = { kind: "failed", error: keptError(error), last };
 		// Failed already: its watches and derives have the failure (one call per failure episode).
 		if (state.kind !== "failed") this.changed();
 	}
@@ -151,7 +205,7 @@ export class Replica extends Source {
 		const state = this.#state;
 		if (state.kind === "failed") this.failWatches(state.error, context);
 		else if (state.kind === "value") this.publish(state.value, this.#ops, this.#retired, context);
-		else this.endWatches();
+		else if (state.kind === "ended") this.endWatches();
 		this.#ops = NO_OPS;
 		this.#retired = false;
 	}
@@ -169,4 +223,12 @@ export class Replica extends Source {
 		this.#state = { kind: "ended", error };
 		this.endWatches();
 	}
+}
+
+/** What a read of a followed member not sent throws: `not_ready` until it is followed and its value arrived. */
+function notSent(): ChordError {
+	return new ChordError({
+		code: "not_ready",
+		message: "a followed member has a value only while something follows it",
+	});
 }

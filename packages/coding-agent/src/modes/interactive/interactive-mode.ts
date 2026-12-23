@@ -68,7 +68,12 @@ import {
 	usesDefaultAgentDir,
 	VERSION,
 } from "../../config.ts";
-import { type AgentSession, type AgentSessionEvent, parseSkillBlock } from "../../core/agent-session.ts";
+import {
+	type AgentSession,
+	type AgentSessionEvent,
+	parseSkillBlock,
+	resolveTreeNavigationTarget,
+} from "../../core/agent-session.ts";
 import { type AgentSessionRuntime, SessionImportFileNotFoundError } from "../../core/agent-session-runtime.ts";
 import type { AgentSessionRuntimeDiagnostic } from "../../core/agent-session-services.ts";
 import {
@@ -79,7 +84,7 @@ import {
 	detectCacheMiss,
 } from "../../core/cache-stats.ts";
 import { formatCacheWarmingStatus, formatCacheWarmingUsage } from "../../core/cache-warmer.ts";
-import { findExtensionStackMatches, recordCrash, takeUnnotifiedCrash } from "../../core/crash-log.ts";
+import { type CrashRecord, findExtensionStackMatches, recordCrash, takeUnnotifiedCrash } from "../../core/crash-log.ts";
 import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "../../core/defaults.ts";
 import type {
 	AutocompleteProviderFactory,
@@ -102,6 +107,7 @@ import { createCompactionSummaryMessage, createCustomMessage } from "../../core/
 import {
 	defaultModelPerProvider,
 	findExactModelReferenceMatch,
+	findProviderDefault,
 	resolveModelScopeFromModels,
 } from "../../core/model-resolver.ts";
 import { CredentialSynchronizationError } from "../../core/model-runtime.ts";
@@ -132,6 +138,7 @@ import { withBuiltInRenderers } from "../../core/tools/renderers/index.ts";
 import type { TruncationResult } from "../../core/tools/truncate.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
 import { getUsageCostBreakdown } from "../../core/usage-totals.ts";
+import { getBranchSelection } from "../../core/virtual-models.ts";
 import { addMcpServerConfig } from "../../extensions/mcp/config.ts";
 import { getChangelogPath, getNewEntries, normalizeChangelogLinks, parseChangelog } from "../../utils/changelog.ts";
 import { copyToClipboard, readClipboardFilePaths, readClipboardText } from "../../utils/clipboard.ts";
@@ -140,7 +147,7 @@ import { flushStdout } from "../../utils/flush-stdout.ts";
 import { parseGitUrl } from "../../utils/git.ts";
 import { seedTerminalFocusFromHerdr } from "../../utils/herdr-focus.ts";
 import { ensurePngTranscoder } from "../../utils/image-convert.ts";
-import { getCwdRelativePath, pathsEqual, resolvePath, shortenHomePath } from "../../utils/paths.ts";
+import { getCwdRelativePath, pathsEqual, resolveLinkUrl, resolvePath, shortenHomePath } from "../../utils/paths.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { stripBom } from "../../utils/text.ts";
 import { ensureTool, type ToolStatus } from "../../utils/tools-manager.ts";
@@ -151,13 +158,14 @@ import { ArminComponent } from "./components/armin.ts";
 import { AssistantMessageComponent } from "./components/assistant-message.ts";
 import { BashExecutionComponent } from "./components/bash-execution.ts";
 import { BranchSummaryMessageComponent } from "./components/branch-summary-message.ts";
+import { CompactedHistoryNoticeComponent } from "./components/compacted-history-notice.ts";
 import { CompactionSummaryMessageComponent } from "./components/compaction-summary-message.ts";
 import { CustomEditor } from "./components/custom-editor.ts";
 import { CustomEntryComponent } from "./components/custom-entry.ts";
 import { CustomMessageComponent } from "./components/custom-message.ts";
 import { DynamicBorder } from "./components/dynamic-border.ts";
 import { EarendilAnnouncementComponent } from "./components/earendil-announcement.ts";
-import { playArmin3d, playPiLogo3d } from "./components/easter-egg-3d.lazy.ts";
+import { playArmin3d, playPiLogo3d, playRadius3d } from "./components/easter-egg-3d.lazy.ts";
 import { ExtensionEditorComponent } from "./components/extension-editor.ts";
 import { ExtensionInputComponent } from "./components/extension-input.ts";
 import { ExtensionSelectorComponent } from "./components/extension-selector.ts";
@@ -195,9 +203,9 @@ import { TreeSelectorComponent } from "./components/tree-selector.ts";
 import { TrustSelectorComponent } from "./components/trust-selector.ts";
 import { UserMessageComponent } from "./components/user-message.ts";
 import { UserMessageSelectorComponent } from "./components/user-message-selector.ts";
-import { editInExternalEditor } from "./external-editor.ts";
+import { editInExternalEditor, stopForExternalEditor } from "./external-editor.ts";
 import { refreshModelCatalogs } from "./model-catalog-refresh.ts";
-import { getModelSearchText } from "./model-search.ts";
+import { getModelSearchPenalty, getModelSearchText } from "./model-search.ts";
 import { ProgramResumeReporter } from "./program-resume-reporter.ts";
 import { type BlockedStatus, dialogBlockedStatus, ProgramStatusReporter } from "./program-status-reporter.ts";
 import { shareSession } from "./session-share.ts";
@@ -306,8 +314,11 @@ function isUsageSessionEntry(item: RenderSessionItem): item is Extract<SessionEn
 	return "type" in item && item.type === "usage";
 }
 
+// Error codes on stdin, stdout or stderr that mean the terminal is gone:
 // EIO: tty reads/ioctls from an orphaned background process group, or writes after hangup.
 // ENOTTY: the tty was revoked (macOS) and stdin is no longer a terminal.
+// EPIPE: writes after the reader closed. On Windows this is how a dead console host (conhost,
+// OpenConsole) shows up: no signal is sent, every later write fails and input stops.
 const DEAD_TERMINAL_ERROR_CODES = new Set(["EIO", "EPIPE", "ENOTCONN", "ENOTTY"]);
 /** Quiet period after the working state settles before rebuildable render caches are evicted. */
 const RENDER_CACHE_EVICTION_SETTLE_MS = 5_000;
@@ -319,6 +330,10 @@ function isDeadTerminalError(error: unknown): boolean {
 	const code = (error as NodeJS.ErrnoException).code;
 	return code !== undefined && DEAD_TERMINAL_ERROR_CODES.has(code);
 }
+
+// How long session cleanup may run after the terminal is lost. Nobody is left to press Ctrl+C or
+// close the window, so a hung session_shutdown handler must not keep a headless pi alive (#4144).
+const TERMINAL_LOST_EXIT_TIMEOUT_MS = 5000;
 
 export function formatCrashExtensionHint(extensionMatches: readonly string[] | undefined): string | undefined {
 	const matches = Array.isArray(extensionMatches)
@@ -366,10 +381,13 @@ function getResumeArgs(sessionManager: SessionManager): string[] | undefined {
 	if (!usesDefaultAgentDir()) {
 		args.push("--agent-dir", resolvePath(getAgentDir()));
 	}
-	if (!sessionManager.usesDefaultSessionDir()) {
-		args.push("--session-dir", sessionManager.getSessionDir());
+	const customSessionDir = sessionManager.getCustomSessionDir();
+	if (customSessionDir) {
+		args.push("--session-dir", customSessionDir);
 	}
-	args.push("--session", sessionManager.getSessionId());
+	// An ID only finds files in the session directory; a file opened from elsewhere is resumed by its path.
+	const inSessionDir = pathsEqual(path.dirname(sessionFile), sessionManager.getSessionDir());
+	args.push("--session", inSessionDir ? sessionManager.getSessionId() : sessionFile);
 	return args;
 }
 
@@ -401,10 +419,17 @@ function hasDefaultModelProvider(providerId: string): providerId is keyof typeof
 	return providerId in defaultModelPerProvider;
 }
 
-function llamaCppPostLoginGuidance(actionLabel: string, loadedModelCount: number): string {
-	return loadedModelCount === 0
-		? `${actionLabel}. No llama.cpp models are loaded. Use /llama to load a model, then /model to select it.`
-		: `${actionLabel}. Use /model to select a loaded llama.cpp model, or /llama to manage models.`;
+function llamaCppPostLoginGuidance(
+	actionLabel: string,
+	availableModelCount: number,
+): { status?: string; error?: string } {
+	return availableModelCount === 0
+		? {
+				error: `${actionLabel}. No llama.cpp models are available. Use /llama to download or load a model, then /model to select it.`,
+			}
+		: {
+				status: `${actionLabel}. Use /model to select a llama.cpp model.`,
+			};
 }
 
 type LoginProviderCompletionOption = {
@@ -415,6 +440,8 @@ type LoginProviderCompletionOption = {
 };
 
 const RADIUS_LOGIN_INTRO = "Radius is a service crafted for Pi by the builders of Pi, Earendil Works";
+// The Pi to Radius intro (easter-egg-radius.ts) is off: it plays neither on startup nor through /radius.
+const RADIUS_INTRO_ENABLED = false;
 
 const AUTH_TYPE_ORDER = { oauth: 0, api_key: 1 } satisfies Record<AuthSelectorProvider["authType"], number>;
 
@@ -423,8 +450,9 @@ function createFuzzyAutocompleteItems<T>(
 	prefix: string,
 	getSearchText: (item: T) => string,
 	toAutocompleteItem: (item: T) => AutocompleteItem,
+	getPenalty?: (item: T) => number,
 ): AutocompleteItem[] | null {
-	const filtered = fuzzyFilter(items, prefix, getSearchText);
+	const filtered = fuzzyFilter(items, prefix, getSearchText, getPenalty);
 	if (filtered.length === 0) return null;
 	return filtered.map(toAutocompleteItem);
 }
@@ -875,21 +903,17 @@ export class InteractiveMode {
 						? this.session.scopedModels.map((s) => s.model)
 						: this.session.modelRuntime.getAvailableSnapshot();
 
-				if (models.length === 0) return null;
-
-				// Create items with provider/id format
-				const items = models.map((m) => ({
-					id: m.id,
-					provider: m.provider,
-					name: m.name,
-					label: `${m.provider}/${m.id}`,
-				}));
-
-				return createFuzzyAutocompleteItems(items, prefix, getModelSearchText, (item) => ({
-					value: item.label,
-					label: item.id,
-					description: item.provider,
-				}));
+				return createFuzzyAutocompleteItems(
+					[...models],
+					prefix,
+					getModelSearchText,
+					(model) => ({
+						value: `${model.provider}/${model.id}`,
+						label: model.id,
+						description: model.label ? `${model.provider} · ${model.label}` : model.provider,
+					}),
+					getModelSearchPenalty,
+				);
 			};
 		}
 
@@ -1149,6 +1173,13 @@ export class InteractiveMode {
 
 		// An external SIGTSTP (kill -TSTP) restores the terminal like Ctrl+Z (#12272).
 		this.ui.setSuspendSignalHandler(() => this.handleCtrlZ());
+		// Before extensions initialize: a session_start dialog may be open when the theme file changes, and cached
+		// output (such as Box backgrounds) only follows a theme change through invalidate().
+		onThemeChange(() => {
+			this.ui.invalidate();
+			this.updateEditorBorderColor();
+			this.ui.requestRender();
+		});
 		// Start the UI before initializing extensions so session_start handlers can use interactive dialogs
 		this.ui.start();
 		this.isInitialized = true;
@@ -1259,13 +1290,6 @@ export class InteractiveMode {
 		// Render initial messages AFTER showing loaded resources
 		this.renderInitialMessages();
 
-		// Set up theme file watcher
-		onThemeChange(() => {
-			this.ui.invalidate();
-			this.updateEditorBorderColor();
-			this.ui.requestRender();
-		});
-
 		// Set up git branch watcher (uses provider instead of footer)
 		this.footerDataProvider.onBranchChange(() => {
 			this.ui.requestRender();
@@ -1273,6 +1297,13 @@ export class InteractiveMode {
 
 		// Initialize available provider count for footer display
 		await this.updateAvailableProviderCount();
+
+		// The Pi to Radius morph plays once. It needs fullscreen mode, so other modes leave it for a later start.
+		// It dissolves the screen as drawn, so the completed startup state is flushed first.
+		if (RADIUS_INTRO_ENABLED && !this.settingsManager.getRadiusIntroShown()) {
+			this.ui.renderNow();
+			if (this.playRadius()) this.settingsManager.setRadiusIntroShown();
+		}
 	}
 
 	/**
@@ -1346,6 +1377,11 @@ export class InteractiveMode {
 
 		this.showRuntimeDiagnostics(startupDiagnostics ?? []);
 
+		const keybindingsError = this.keybindings.getLoadError();
+		if (keybindingsError) {
+			this.showWarning(keybindingsError);
+		}
+
 		if (migratedProviders && migratedProviders.length > 0) {
 			this.showWarning(`Migrated credentials to auth.json: ${migratedProviders.join(", ")}`);
 		}
@@ -1358,7 +1394,9 @@ export class InteractiveMode {
 		if (crash) {
 			const when = new Date(crash.timestamp).toLocaleString();
 			this.showWarning(
-				`${APP_NAME} crashed on ${when} (${crash.message}). Run /bug to report it; the crash details are attached automatically.`,
+				crash.kind === "terminal_lost"
+					? `${APP_NAME} exited on ${when} because its terminal went away (${crash.message}). Use /resume to continue that session.`
+					: `${APP_NAME} crashed on ${when} (${crash.message}). Run /bug to report it; the crash details are attached automatically.`,
 			);
 		}
 
@@ -1567,6 +1605,8 @@ export class InteractiveMode {
 		return {
 			...getMarkdownTheme(),
 			codeBlockIndent: this.settingsManager.getCodeBlockIndent(),
+			resolveLink: (href) => resolveLinkUrl(href, this.sessionManager.getCwd()),
+			showLinkUrls: this.settingsManager.getShowLinkUrls(),
 		};
 	}
 
@@ -2360,8 +2400,8 @@ export class InteractiveMode {
 		}
 	}
 
-	/** Persist a crash so the next start can point the user at `/bug`. Returns false when nothing was written. */
-	private recordCrash(kind: "uncaught_exception" | "fatal_error", error: unknown): boolean {
+	/** Persist a crash (or lost terminal) so the next start can tell the user. Returns false when nothing was written. */
+	private recordCrash(kind: CrashRecord["kind"], error: unknown): boolean {
 		try {
 			return (
 				recordCrash({
@@ -2984,6 +3024,8 @@ export class InteractiveMode {
 	private showTopExtensionDialog(): void {
 		const top = this.extensionDialogs.at(-1);
 		const component = top?.component ?? this.editor;
+		// A covered dialog or the editor missed invalidations while unmounted, such as a theme change.
+		component.invalidate();
 		this.editorContainer.clear();
 		this.editorContainer.addChild(component);
 		this.ui.setFocus(component);
@@ -3588,6 +3630,11 @@ export class InteractiveMode {
 				this.editor.setText("");
 				return;
 			}
+			if (RADIUS_INTRO_ENABLED && text === "/radius") {
+				this.playRadius();
+				this.editor.setText("");
+				return;
+			}
 			if (text === "/dementedelves") {
 				this.handleDementedDelves();
 				this.editor.setText("");
@@ -3713,8 +3760,9 @@ export class InteractiveMode {
 				if (event.entry.type === "custom") {
 					this.addCustomEntryToChat(event.entry);
 					this.ui.requestRender();
-				} else if (event.entry.type === "usage" && event.entry.kind === "cache_warm") {
-					this.addCacheWarmingUsage(event.entry);
+				} else if (event.entry.type === "usage") {
+					// Every usage entry changes the footer's totals; only cache warming has a transcript notice.
+					if (event.entry.kind === "cache_warm") this.addCacheWarmingUsage(event.entry);
 					this.ui.requestRender();
 				} else if (event.entry.type === "custom_message" && event.entry.display) {
 					this.addMessageToChat(
@@ -3735,7 +3783,10 @@ export class InteractiveMode {
 					const compactionIndex = branch.findIndex((entry) => entry.id === event.entry.id);
 					const entriesAfterCompaction = new Set(branch.slice(compactionIndex + 1).map((entry) => entry.id));
 					const retainedEntries = entries.slice(1);
-					this.renderSessionEntries(retainedEntries.filter((entry) => !entriesAfterCompaction.has(entry.id)));
+					this.renderKeptEntriesBelowNotice(
+						retainedEntries.filter((entry) => !entriesAfterCompaction.has(entry.id)),
+						event.entry.tokensBefore,
+					);
 					this.addMessageToChat(
 						createCompactionSummaryMessage(event.entry.summary, event.entry.tokensBefore, event.entry.timestamp),
 					);
@@ -3981,7 +4032,7 @@ export class InteractiveMode {
 					}
 					this.chatContainer.clear();
 					// The latest compaction is prepended for model context; append it below at its chronological position.
-					this.renderSessionEntries(entries.slice(1));
+					this.renderKeptEntriesBelowNotice(entries.slice(1), event.result.tokensBefore);
 					this.addMessageToChat(
 						createCompactionSummaryMessage(
 							event.result.summary,
@@ -4473,6 +4524,25 @@ export class InteractiveMode {
 	}
 
 	/**
+	 * Render the entries a live compaction kept, under a notice that earlier messages are gone.
+	 * The caller draws the summary below them, so without the notice the top of the chat would
+	 * not say history is missing. A full render needs no notice: the summary itself comes first.
+	 */
+	private renderKeptEntriesBelowNotice(entries: SessionEntry[], tokensBefore: number): void {
+		const spacer = new Spacer(1);
+		const notice = new CompactedHistoryNoticeComponent(tokensBefore, this.outputPad);
+		this.chatContainer.addChild(spacer);
+		this.chatContainer.addChild(notice);
+		this.renderSessionEntries(entries);
+		// Kept entries can render nothing (none kept, or only context edits): the summary then
+		// comes right after, and the notice would only repeat it.
+		if (this.chatContainer.children.at(-1) === notice) {
+			this.chatContainer.removeChild(spacer);
+			this.chatContainer.removeChild(notice);
+		}
+	}
+
+	/**
 	 * Render billing usage for a compaction or branch summary. The notice is derived
 	 * from persisted summary usage and is not stored as a separate session entry.
 	 */
@@ -4631,6 +4701,7 @@ export class InteractiveMode {
 	 * repaint the final frame while the process is exiting.
 	 */
 	private isShuttingDown = false;
+	private terminalLost = false;
 
 	private async shutdown(options?: { fromSignal?: boolean; idleTtlMin?: number }): Promise<void> {
 		if (this.isShuttingDown) return;
@@ -4644,9 +4715,9 @@ export class InteractiveMode {
 			// (session_shutdown) BEFORE touching the terminal. Extension teardown
 			// such as removing sockets does not write to the tty, so it must not be
 			// skipped if a later terminal-restore write fails on a dead or stalled
-			// terminal. If the terminal is gone, the restore writes below emit EIO,
-			// which the stdout/stderr error handler turns into emergencyTerminalExit;
-			// the render loop is already idle, so this cannot hot-spin (see #4144).
+			// terminal. If the terminal is gone, dispose() still runs to the end:
+			// the stream error handler only bounds the remaining shutdown with
+			// handleTerminalLost's timeout, and the restore writes fail harmlessly.
 			await this.runtimeHost.dispose();
 			this.themeController.disableAutoSync();
 			await this.ui.terminal.drainInput(1000);
@@ -4736,13 +4807,32 @@ export class InteractiveMode {
 		await this.shutdown({ idleTtlMin: this.paneTtlMin });
 	}
 
-	private emergencyTerminalExit(): never {
+	/**
+	 * Shut down after the terminal went away (see DEAD_TERMINAL_ERROR_CODES). No output can be shown
+	 * and no input can arrive anymore, so running on would leave a headless process nobody can reach.
+	 * Unix usually sends SIGHUP as well, which starts the signal shutdown; Windows sends no signal when
+	 * the console host exits, so this is its only shutdown path (#12317).
+	 *
+	 * Like the signal shutdown, it settles the session and emits session_shutdown so the aborted turn is
+	 * saved and extensions can stop their work, but it writes nothing to the terminal. The error is
+	 * recorded instead, so the next start can say why pi disappeared; stderr is the same dead terminal.
+	 * A shutdown that is already running (SIGHUP) finishes on its own and records nothing. Either way
+	 * the process exits with 129 (128 + SIGHUP) after at most TERMINAL_LOST_EXIT_TIMEOUT_MS.
+	 */
+	private handleTerminalLost(error: Error): void {
+		if (this.terminalLost) return;
+		this.terminalLost = true;
+		const exit = () => {
+			// dispose() only starts killing a running `!` command (see shutdown()).
+			killTrackedDetachedChildren();
+			process.exit(129);
+		};
+		setTimeout(exit, TERMINAL_LOST_EXIT_TIMEOUT_MS);
+		if (this.isShuttingDown) return;
 		this.isShuttingDown = true;
-		this.unregisterSignalHandlers();
+		this.recordCrash("terminal_lost", error);
 		killTrackedDetachedChildren();
-		// The terminal is gone. Do not run normal shutdown because TUI and
-		// extension cleanup can write restore sequences and re-trigger EIO.
-		process.exit(129);
+		void this.runtimeHost.dispose().finally(exit);
 	}
 
 	/**
@@ -4752,15 +4842,16 @@ export class InteractiveMode {
 	 * tears down the process while leaving the terminal in raw mode with no
 	 * cursor, requiring `stty sane && reset` to recover.
 	 *
-	 * Unlike emergencyTerminalExit, the terminal is still alive here, so we
+	 * Unlike handleTerminalLost, the terminal is still alive here, so we
 	 * call ui.stop() to restore cooked mode, the cursor, and disable bracketed
 	 * paste / Kitty / modifyOtherKeys sequences.
+	 *
+	 * Terminal errors never get here: they are emitted on the std streams,
+	 * whose error handler takes them. An uncaught EPIPE or EIO comes from
+	 * something else, such as a write to the stdin of an exited child process,
+	 * and is a real crash (#12317).
 	 */
 	private uncaughtCrash(error: Error): never {
-		// A dead terminal is not a pi crash. Do not try to restore it or record it.
-		if (isDeadTerminalError(error)) {
-			this.emergencyTerminalExit();
-		}
 		if (this.isShuttingDown) {
 			process.exit(1);
 		}
@@ -4806,8 +4897,8 @@ export class InteractiveMode {
 			const handler = () => {
 				// SIGHUP no longer hard-exits: graceful shutdown emits session_shutdown
 				// first, then attempts terminal restore. A genuinely dead terminal
-				// surfaces as an EIO on the restore writes, which the stdout/stderr
-				// error handler converts into emergencyTerminalExit (see #4144, #5080).
+				// surfaces as EIO, which the stream error handler turns into a bounded
+				// wait for this shutdown (see #4144, #5080).
 				killTrackedDetachedChildren();
 				void this.shutdown({ fromSignal: true });
 			};
@@ -4816,10 +4907,8 @@ export class InteractiveMode {
 		}
 
 		const terminalErrorHandler = (error: Error) => {
-			if (isDeadTerminalError(error)) {
-				this.emergencyTerminalExit();
-			}
-			throw error;
+			if (!isDeadTerminalError(error)) throw error;
+			this.handleTerminalLost(error);
 		};
 		// stdin needs the handler too: once the terminal is gone, reads and setRawMode
 		// fail with EIO (orphaned background process group) or ENOTTY (revoked tty).
@@ -5006,8 +5095,10 @@ export class InteractiveMode {
 	private async handleOpenExternalEditor(): Promise<void> {
 		const editorCmd = this.settingsManager.getExternalEditorCommand();
 		const content = this.editor.getExpandedText?.() ?? this.editor.getText();
-		this.ui.stop();
 		try {
+			// The fullscreen transcript dump replaces the main screen saved when switching modes.
+			if (this.ui.mode === "fullscreen") this.mainScreenRenderState = undefined;
+			stopForExternalEditor(this.ui);
 			const result = await editInExternalEditor({
 				command: editorCmd,
 				content,
@@ -5305,6 +5396,8 @@ export class InteractiveMode {
 			if (this.activeSelectorToken !== token) return;
 			this.activeSelectorToken = undefined;
 			this.activeSelectorDispose = undefined;
+			// The editor missed invalidations while the selector replaced it, such as a theme change.
+			this.editor.invalidate();
 			this.editorContainer.clear();
 			this.editorContainer.addChild(this.editor);
 			this.ui.setFocus(this.editor);
@@ -5351,6 +5444,7 @@ export class InteractiveMode {
 					availableThemes: getAvailableThemes(),
 					hideThinkingBlock: this.hideThinkingBlock,
 					mermaidRenderingMode: this.settingsManager.getMermaidRenderingMode(),
+					showLinkUrls: this.settingsManager.getShowLinkUrls(),
 					collapseChangelog: this.settingsManager.getCollapseChangelog(),
 					doubleEscapeAction: this.settingsManager.getDoubleEscapeAction(),
 					treeFilterMode: this.settingsManager.getTreeFilterMode(),
@@ -5458,6 +5552,11 @@ export class InteractiveMode {
 						this.settingsManager.setMermaidRenderingMode(mode);
 						this.chatContainer.invalidate();
 						this.ui.requestRender();
+					},
+					onShowLinkUrlsChange: (show) => {
+						this.settingsManager.setShowLinkUrls(show);
+						// Rendered messages hold the Markdown theme they were created with.
+						this.rebuildChatFromMessages();
 					},
 					onCollapseChangelogChange: (collapsed) => {
 						this.settingsManager.setCollapseChangelog(collapsed);
@@ -5987,8 +6086,14 @@ export class InteractiveMode {
 				realLeafId,
 				this.ui.terminal.rows,
 				async (entryId) => {
-					// Selecting the current leaf is a no-op (already there)
-					if (entryId === this.sessionManager.getLeafId()) {
+					// Selecting the current leaf is a no-op (already there), unless it is a user or custom message,
+					// which moves the leaf to its parent.
+					const entry = this.sessionManager.getEntry(entryId);
+					if (
+						entryId === this.sessionManager.getLeafId() &&
+						entry &&
+						resolveTreeNavigationTarget(entry).newLeafId === entryId
+					) {
 						done();
 						this.showStatus("Already at this point");
 						return;
@@ -6126,14 +6231,12 @@ export class InteractiveMode {
 				(onProgress, signal) =>
 					SessionManager.list(
 						this.sessionManager.getCwd(),
-						this.sessionManager.getSessionDir(),
+						this.sessionManager.getCustomSessionDir(),
 						onProgress,
 						signal,
 					),
 				(onProgress, signal) =>
-					this.sessionManager.usesDefaultSessionDir()
-						? SessionManager.listAll(onProgress, signal)
-						: SessionManager.listAll(this.sessionManager.getSessionDir(), onProgress, signal),
+					SessionManager.listAll(this.sessionManager.getCustomSessionDir(), onProgress, signal),
 				async (sessionPath) => {
 					done();
 					await this.handleResumeSession(sessionPath);
@@ -6207,7 +6310,7 @@ export class InteractiveMode {
 		cwd: string,
 		options?: Parameters<ExtensionCommandContext["switchSession"]>[1],
 	): Promise<{ cancelled: boolean }> {
-		const fork = SessionManager.forkFrom(sourcePath, cwd, this.sessionManager.getSessionDir());
+		const fork = SessionManager.forkFrom(sourcePath, cwd, this.sessionManager.getCustomSessionDir());
 		const forkPath = fork.getSessionFile()!;
 		const result = await this.runtimeHost.switchSession(forkPath, {
 			withSession: options?.withSession,
@@ -6498,40 +6601,61 @@ export class InteractiveMode {
 		authType: "oauth" | "api_key",
 		previousModel: Model<any> | undefined,
 	): Promise<void> {
-		const actionLabel = authType === "oauth" ? `Logged in to ${providerName}` : `Saved API key for ${providerName}`;
+		const actionLabel =
+			authType === "oauth"
+				? (this.session.modelRuntime.getProvider(providerId)?.auth.oauth?.signedInLabel ??
+					`Logged in to ${providerName}`)
+				: `Saved API key for ${providerName}`;
 
 		const session = this.session;
-		// Dynamic catalogs may be empty until the first authenticated network refresh.
+		// Matches LLAMA_PROVIDER_ID from extensions/llama/provider.ts; kept inline to avoid coupling interactive mode to the built-in extension.
+		const isLlamaCpp = providerId === "llama.cpp";
+		// The bundled catalog cannot tell us which model this account recommends.
+		const provider = session.modelRuntime.getProvider(providerId);
+		const accountDefault = !!provider?.getDefaultModelId;
+		const defaultModelId = hasDefaultModelProvider(providerId) ? defaultModelPerProvider[providerId] : undefined;
 		const deferSelection =
 			isUnknownModel(previousModel) &&
-			hasDefaultModelProvider(providerId) &&
-			!session.modelRuntime
-				.getAvailableSnapshot()
-				.some((model) => model.provider === providerId && model.id === defaultModelPerProvider[providerId]);
+			(isLlamaCpp ||
+				(accountDefault && provider.refreshModels !== undefined) ||
+				(defaultModelId !== undefined &&
+					!session.modelRuntime
+						.getAvailableSnapshot()
+						.some((model) => model.provider === providerId && model.id === defaultModelId)));
 		const finishAuthentication = async () => {
 			let selectedModel: Model<any> | undefined;
+			let selectionStatus: string | undefined;
 			let selectionError: string | undefined;
 			if (isUnknownModel(previousModel)) {
 				const availableModels = this.session.modelRuntime.getAvailableSnapshot();
 				const providerModels = availableModels.filter((model) => model.provider === providerId);
-				// Matches LLAMA_PROVIDER_ID from extensions/llama/provider.ts; kept inline to avoid coupling interactive mode to the built-in extension.
-				if (providerId === "llama.cpp") {
-					selectionError = llamaCppPostLoginGuidance(actionLabel, providerModels.length);
-				} else if (!hasDefaultModelProvider(providerId)) {
+				if (isLlamaCpp) {
+					const guidance = llamaCppPostLoginGuidance(actionLabel, providerModels.length);
+					selectionStatus = guidance.status;
+					selectionError = guidance.error;
+				} else if (!defaultModelId && !accountDefault) {
 					selectionError = `${actionLabel}, but no default model is configured for provider "${providerId}". Use /model to select a model.`;
 				} else if (providerModels.length === 0) {
 					selectionError = `${actionLabel}, but no models are available for that provider. Use /model to select a model.`;
 				} else {
-					const defaultModelId = defaultModelPerProvider[providerId];
-					// Radius catalogs vary by account; prefer balanced, then use catalog order.
-					selectedModel =
-						providerModels.find((model) => model.id === defaultModelId) ??
-						(providerId === "radius" ? providerModels[0] : undefined);
+					if (accountDefault) {
+						const previous = getBranchSelection(session.sessionManager.getBranch(), (provider, id) =>
+							session.modelRuntime.getModel(provider, id),
+						);
+						const find = (provider: string | undefined, id: string | undefined) =>
+							provider === providerId ? providerModels.find((model) => model.id === id) : undefined;
+						selectedModel =
+							find(previous?.provider, previous?.modelId) ??
+							find(session.settingsManager.getDefaultProvider(), session.settingsManager.getDefaultModel());
+					}
+					selectedModel ??= findProviderDefault(session.modelRuntime, providerId, providerModels);
+					if (!selectedModel && (accountDefault || providerId === "radius")) selectedModel = providerModels[0];
 					if (!selectedModel) {
 						selectionError = `${actionLabel}, but its default model "${defaultModelId}" is not available. Use /model to select a model.`;
 					} else {
 						try {
-							await this.session.setModel(selectedModel, { persist: true });
+							// An account recommendation isn't a user preference.
+							await this.session.setModel(selectedModel, { persist: !accountDefault });
 						} catch (error: unknown) {
 							selectedModel = undefined;
 							const errorMessage = error instanceof Error ? error.message : String(error);
@@ -6547,6 +6671,9 @@ export class InteractiveMode {
 			if (selectedModel) {
 				this.showStatus(`${actionLabel}. Selected ${selectedModel.id}. Credentials saved to ${getAuthPath()}`);
 				void this.maybeWarnAboutAnthropicSubscriptionAuth(selectedModel);
+			} else if (selectionStatus) {
+				this.showStatus(`${selectionStatus} Credentials saved to ${getAuthPath()}`);
+				void this.maybeWarnAboutAnthropicSubscriptionAuth();
 			} else {
 				this.showStatus(`${actionLabel}. Credentials saved to ${getAuthPath()}`);
 				if (selectionError) {
@@ -6567,13 +6694,15 @@ export class InteractiveMode {
 		void session.modelRuntime
 			.refresh({ providers: [providerId], signal: controller.signal })
 			.then(async (result) => {
+				// A session replacement retires the runtime and aborts its refresh; that is not a timeout.
+				if (this.session !== session) return;
 				if (result.aborted) {
 					this.showWarning(`${actionLabel}, but its model catalog refresh timed out; using cached models.`);
 				} else if (result.errors.size > 0) {
 					this.showWarning(`${actionLabel}, but its model catalog could not be refreshed; using cached models.`);
 				}
-				// Do not replace a model or session selected while the refresh was running.
-				if (deferSelection && this.session === session && session.model === previousModel) {
+				// Do not replace a model selected while the refresh was running.
+				if (deferSelection && session.model === previousModel) {
 					await finishAuthentication();
 				}
 				this.updateAvailableProviderCount();
@@ -6581,6 +6710,7 @@ export class InteractiveMode {
 				this.ui.requestRender();
 			})
 			.catch((error: unknown) => {
+				if (this.session !== session) return;
 				this.showWarning(
 					`${actionLabel}, but its model catalog could not be refreshed: ${error instanceof Error ? error.message : String(error)}`,
 				);
@@ -6766,7 +6896,15 @@ export class InteractiveMode {
 
 	private async showLoginDialog(providerId: string, providerName: string, onBack?: () => void): Promise<void> {
 		const previousModel = this.session.model;
-		const dialog = new LoginDialogComponent(this.ui, providerId, (_success, _message) => {}, providerName);
+		// A provider's own sign-in wording (e.g. "Sign in with ChatGPT") replaces the generic "Login to <provider>".
+		const loginLabel = this.session.modelRuntime.getProvider(providerId)?.auth.oauth?.loginLabel;
+		const dialog = new LoginDialogComponent(
+			this.ui,
+			providerId,
+			(_success, _message) => {},
+			providerName,
+			loginLabel,
+		);
 		this.editorContainer.clear();
 		this.editorContainer.addChild(dialog);
 		this.ui.setFocus(dialog);
@@ -6913,6 +7051,10 @@ export class InteractiveMode {
 			const modelsJsonError = this.session.modelRuntime.getError();
 			if (modelsJsonError) {
 				this.showWarning(`models.json error: ${modelsJsonError}`);
+			}
+			const keybindingsError = this.keybindings.getLoadError();
+			if (keybindingsError) {
+				this.showWarning(keybindingsError);
 			}
 			this.showStatus(
 				savedImplicitProjectTrust
@@ -7393,6 +7535,18 @@ export class InteractiveMode {
 		this.chatContainer.addChild(new Spacer(1));
 		this.chatContainer.addChild(new ArminComponent(this.ui));
 		this.ui.requestRender();
+	}
+
+	/** Plays the Pi to Radius easter egg. It offers the Radius login only when Radius is not signed in yet. */
+	private playRadius(): boolean {
+		if (this.session.modelRuntime.getProviderAuthStatus(RADIUS_PROVIDER_ID).configured) {
+			return playRadius3d(this.renderer, undefined);
+		}
+		return playRadius3d(this.renderer, () => {
+			this.handleLoginCommand(RADIUS_PROVIDER_ID).catch((error: unknown) => {
+				this.showError(`Radius login failed: ${error instanceof Error ? error.message : String(error)}`);
+			});
+		});
 	}
 
 	private handleDementedDelves(): void {

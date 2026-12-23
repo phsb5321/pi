@@ -34,16 +34,24 @@ class Lines implements Component {
 	}
 }
 
-/** Reference renderer: every line is normalized on every frame. */
-class AlwaysProcess extends TuiMainScreen {
-	protected override applyLineResetsReusing(lines: string[]): string[] {
-		return this.applyLineResets(lines);
+/**
+ * Reference component: every line comes with another OSC 133 marker each frame. The main screen drops the marker, so
+ * the output is that of `Lines`, but no line equals the previous frame's and all of them are prepared again.
+ */
+class NeverReused extends Lines {
+	private frame = 0;
+	override render(): string[] {
+		const marker = this.frame++ % 2 === 0 ? "\x1b]133;A\x07" : "\x1b]133;B\x07";
+		return this.lines.map((line) => marker + line);
 	}
 }
 
+/** Counts the lines made ready for the terminal. */
 class Counting extends TuiMainScreen {
-	get processed(): number {
-		return this.linesProcessed;
+	processed = 0;
+	protected override prepareTextLine(line: string): string {
+		this.processed++;
+		return super.prepareTextLine(line);
 	}
 }
 
@@ -58,9 +66,9 @@ describe("main screen line reuse", () => {
 		const reuse = new RecordingTerminal(60, 12);
 		const reference = new RecordingTerminal(60, 12);
 		const a = new TuiMainScreen(reuse);
-		const b = new AlwaysProcess(reference);
+		const b = new TuiMainScreen(reference);
 		const ca = new Lines();
-		const cb = new Lines();
+		const cb = new NeverReused();
 		a.addChild(ca);
 		b.addChild(cb);
 		const steps: Array<(c: Lines) => void> = [
@@ -105,7 +113,7 @@ describe("main screen line reuse", () => {
 		b.stop();
 	});
 
-	it("normalizes only the lines whose text changed", () => {
+	it("normalizes only the bottom screen and the lines above it whose text changed", () => {
 		const terminal = new RecordingTerminal(60, 12);
 		const tui = new Counting(terminal);
 		const content = new Lines();
@@ -116,11 +124,14 @@ describe("main screen line reuse", () => {
 		assert.strictEqual(tui.processed, 200);
 		content.lines = [...content.lines.slice(0, 199), "new last line"];
 		tui.renderNow();
-		assert.strictEqual(tui.processed, 201, "only the changed line is normalized");
+		assert.strictEqual(tui.processed, 212, "a changed line on the screen costs one screen");
+		content.lines = ["new first line", ...content.lines.slice(1)];
 		tui.renderNow();
-		assert.strictEqual(tui.processed, 201, "an unchanged frame normalizes nothing");
+		assert.strictEqual(tui.processed, 225, "a changed line above the screen is normalized as well");
+		tui.renderNow();
+		assert.strictEqual(tui.processed, 237, "an unchanged frame normalizes only the bottom screen");
 		tui.renderNow(true);
-		assert.strictEqual(tui.processed, 401, "a forced redraw normalizes every line again");
+		assert.strictEqual(tui.processed, 437, "a forced redraw normalizes every line again");
 		tui.stop();
 	});
 });

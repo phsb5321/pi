@@ -7,6 +7,7 @@
 
 import type { Context } from "../context/index.ts";
 import { ChordError } from "../data/index.ts";
+import { keptError } from "../data/internal.ts";
 import type { Op } from "../delta/index.ts";
 import type { JsonValue } from "../json.ts";
 import { type Batch, Source, type Subscriber, type WatchStart } from "../state/internal.ts";
@@ -24,8 +25,13 @@ export type FollowObserver<T> = {
 	end(end: WatchEnd): void;
 };
 
-/** What attaching gives: the value every later call starts from, and how to detach (Durable's `Observation`). */
-export type FollowAttachment<T> = { readonly value: T; detach(): void };
+/**
+ * What attaching gives: the value every later call starts from, and how to detach (Durable's `Observation`). Chord
+ * keeps only `detach`, called on its own (`this` is `undefined`), so the first value goes once a later one replaced it.
+ * TypeScript checks that for functions and object literals; a class's `detach` method that reads `this` still
+ * type-checks, so a runtime binds it.
+ */
+export type FollowAttachment<T> = { readonly value: T; readonly detach: (this: void) => void };
 
 /**
  * What `self.follow` takes: attaches `observer`, resolving with the attachment, `undefined` for an absent address.
@@ -54,8 +60,8 @@ export type FollowOwner = {
  */
 type FollowState =
 	| { readonly kind: "attaching"; readonly end: WatchEnd | undefined }
-	| { readonly kind: "attached"; readonly detach: () => void }
-	| { readonly kind: "ended"; readonly detach: () => void }
+	| { readonly kind: "attached"; readonly detach: FollowAttachment<JsonValue>["detach"] }
+	| { readonly kind: "ended"; readonly detach: FollowAttachment<JsonValue>["detach"] }
 	| { readonly kind: "detached" };
 
 const NO_OPS: readonly Op[] = [];
@@ -103,11 +109,14 @@ export class FollowSource extends Source {
 		return this.#value;
 	}
 
-	/** Its value, or while it is a failed member its failure and last value. */
+	/**
+	 * Its value, or while it is a failed member its failure and last value; before it attached, its `not_ready` with
+	 * nothing to start at (`Source.start`).
+	 */
 	override start(): WatchStart {
 		const failed = this.#failed;
 		if (failed !== undefined) return { kind: "failed", error: failed.error, last: this.#value };
-		return { kind: "value", value: this.value };
+		return super.start();
 	}
 
 	/**
@@ -125,13 +134,14 @@ export class FollowSource extends Source {
 		if (attached === undefined) {
 			throw new ChordError({ code: "unavailable", message: `${this.#owner.label}: the followed address is absent` });
 		}
+		// Taken apart: the state keeps `detach` alone, never the attachment and with it the first value.
+		const { value, detach } = attached;
 		const state = this.#state;
-		const detach = () => attached.detach();
 		if (state.kind !== "attaching") {
 			detach();
 			return;
 		}
-		this.#value = attached.value;
+		this.#value = value;
 		// Nothing watches it yet (members are checked after this): the last call before it resolved decides (`#advance`
 		// keeps only that one). Failed: the activation's failure (R4: transient, retried), never a member failed from
 		// the start.
@@ -157,20 +167,39 @@ export class FollowSource extends Source {
 		const state = this.#state;
 		this.#state = { kind: "detached" };
 		this.#queued = [];
-		if (state.kind === "attached" || state.kind === "ended") state.detach();
+		if (state.kind === "attached" || state.kind === "ended") {
+			const { detach } = state;
+			detach();
+		}
 		this.endWatches();
+	}
+
+	/** Whether nothing reaches its watches any more: the runtime ended it (what it gave delivered), or it detached. */
+	override get ended(): boolean {
+		const { kind } = this.#state;
+		return (kind === "ended" && this.#ending === "none") || kind === "detached";
+	}
+
+	/**
+	 * A watch; before it attached it throws its `not_ready` at once (`openWatch`): a use before the attachment is an
+	 * activation-order error (an opener awaiting it would wait for its own activation), not a first failure to wait
+	 * through (ERNDL-1797).
+	 */
+	override async watch(context: Context): Promise<Watch<JsonValue>> {
+		if (this.#state.kind === "attaching") return this.openWatch(context);
+		return super.watch(context);
 	}
 
 	/** A watch of an ended source opens at its value and ends `ended` at once. */
 	override openWatch(context: Context): Watch<JsonValue> {
 		const watch = super.openWatch(context);
-		if (this.#over) watch.end(ENDED);
+		if (this.ended) watch.end(ENDED);
 		return watch;
 	}
 
 	/** A subscriber of an ended source (a reference's watch through its member) ends `ended` at once. */
 	override subscribe(subscriber: Subscriber): void {
-		if (this.#over) subscriber.end(ENDED);
+		if (this.ended) subscriber.end(ENDED);
 		else super.subscribe(subscriber);
 	}
 
@@ -189,12 +218,6 @@ export class FollowSource extends Source {
 		}
 	}
 
-	/** Whether nothing reaches its watches any more: ended by the runtime (what it gave delivered) or detached. */
-	get #over(): boolean {
-		const { kind } = this.#state;
-		return (kind === "ended" && this.#ending === "none") || kind === "detached";
-	}
-
 	/**
 	 * A call of the runtime: before the attachment, queued; inside a running batch, applied there (after what was
 	 * queued); outside one, queued for one batch on the next microtask.
@@ -209,9 +232,10 @@ export class FollowSource extends Source {
 			return;
 		}
 		if (kind === "attaching") {
-			// Before the attachment resolved only the last call counts (`attach`): one kept, the rest let go of.
+			// Before the attachment resolved only the last call counts (`attach`): one kept (a failure as an inert copy:
+			// the attachment may take long), the rest let go of.
 			this.#queued.length = 0;
-			this.#queued.push(call);
+			this.#queued.push(call.kind === "failed" ? { kind: "failed", error: keptError(call.error) } : call);
 			return;
 		}
 		if (!this.batch.running) {
@@ -280,7 +304,8 @@ export class FollowSource extends Source {
 	 */
 	#apply(call: WatchCall<JsonValue>): void {
 		if (call.kind !== "value") {
-			this.#failed = { error: call.error };
+			// Kept until its next value: its stack made text (its frames would keep the runtime's code).
+			this.#failed = { error: keptError(call.error) };
 			this.#ops = [];
 			this.#mark();
 			return;

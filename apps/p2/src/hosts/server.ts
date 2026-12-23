@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { homedir } from "node:os";
-import { join, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isChordError, localeChoiceFacet, type PluginFacet, webSocketLink } from "@earendil-works/chord";
 import { filesFacet } from "@earendil-works/chord/app/files";
@@ -61,7 +61,7 @@ import { readTelemetrySetting } from "../runtime/settings.ts";
 import { isLinkClient, STALE_PAGE_CODE, STALE_PAGE_REASON } from "../runtime/stale-page.ts";
 import { WorkerBoundary, type WorkerInit } from "../runtime/worker.ts";
 import { type BundleInput, buildTuiBundle, type TuiBundle, tuiManifest } from "./bundles.ts";
-import { devControl } from "./dev.ts";
+import { devControl, type TuiInput } from "./dev.ts";
 import { readDevCommand, sendDevCommand, serveDevChannel } from "./dev-channel.ts";
 import { LoadedModules, loadedModuleHashes, loadedPluginFiles } from "./dev-modules.ts";
 import {
@@ -245,7 +245,10 @@ export async function startServer(options: ServerOptions = {}): Promise<P2Server
 	 * plugins' web facets as scripts that apply in place; served by `web.ts` with p2's own access rules (no routes).
 	 */
 	const surface = serveWeb
-		? webSurface(host, { plugins: chordPlugins, entry: WEB_ENTRY, ...WEB_RESOLUTION, routes: false })
+		? webSurface<P2Principal>(
+				{ plugins: chordPlugins, entry: WEB_ENTRY, ...WEB_RESOLUTION, routes: false },
+				BACKGROUND_CONTEXT,
+			)
 		: undefined;
 	// Listen first so plugins see the actual port, but capture requests/upgrades BEFORE listening.
 	// A reconnect can arrive while plugins load: without an upgrade listener Node treats it as
@@ -343,9 +346,24 @@ export async function startServer(options: ServerOptions = {}): Promise<P2Server
 	/** Source files of the last built bundles, by bundle (dev watcher: which plugin saves affect downloaded code). */
 	const bundleInputs = new Map<"tui" | "web", readonly string[]>();
 	/**
-	 * Records a bundle's source files. Plugin files mark their plugin dirty when saved (`loadedFiles` below); in dev mode
-	 * the others (browser and TUI runtime code) are compared by content like the server's own modules, so a save asks
-	 * for a restart, or the next reload, which rebuilds both bundles.
+	 * The plugin files the adopted TUI bundle read, each with its plugin and its bytes' hash (dev mode: an edit makes the
+	 * plugin dirty).
+	 */
+	let tuiPluginInputs: readonly TuiInput[] = [];
+	/** The plugin of the TUI bundle's roots holding `file` (a plugin is a folder `<root>/<name>/`), if any. */
+	const tuiPluginOf = (file: string): string | undefined => {
+		for (const root of options.tuiDirectory === undefined ? roots : [options.tuiDirectory]) {
+			const path = relative(root, file);
+			if (path.startsWith("..") || isAbsolute(path) || !path.includes(sep)) continue;
+			return path.split(sep)[0];
+		}
+		return undefined;
+	};
+	/**
+	 * Records a bundle's source files. In dev mode a plugin file of the TUI bundle is compared by content (`devControl`'s
+	 * `tuiInputs`: an edit makes its plugin dirty; Chord's marks cover the other facets), and the other files (browser
+	 * and TUI runtime code) like the server's own modules, so a save asks for a restart, or the next reload, which
+	 * rebuilds both bundles.
 	 */
 	const recordInputs = (bundle: "tui" | "web", inputs: readonly BundleInput[]): void => {
 		bundleInputs.set(
@@ -357,6 +375,11 @@ export async function startServer(options: ServerOptions = {}): Promise<P2Server
 			file.startsWith(PLUGINS_DIRECTORY) ||
 			file.startsWith(userRoot) ||
 			(options.tuiDirectory !== undefined && file.startsWith(options.tuiDirectory));
+		if (bundle === "tui")
+			tuiPluginInputs = inputs.flatMap(({ file, hash }) => {
+				const owner = tuiPluginOf(file);
+				return owner === undefined ? [] : [{ plugin: owner, file, hash }];
+			});
 		devModules.set(
 			`${bundle}-bundle`,
 			inputs.filter(({ file }) => !plugin(file)),
@@ -455,6 +478,7 @@ export async function startServer(options: ServerOptions = {}): Promise<P2Server
 		await host.close(BACKGROUND_CONTEXT).catch(() => {});
 		await telemetry?.close().catch(() => {});
 		await store.close(BACKGROUND_CONTEXT).catch(() => {});
+		surface?.close();
 		p2Plugins.close();
 		stopLogs();
 		await new Promise<void>((resolve) => http.close(() => resolve()));
@@ -618,7 +642,7 @@ export async function startServer(options: ServerOptions = {}): Promise<P2Server
 			...rebuilt.built.removed.map((plugin) => ({ plugin, outcome: "removed" as const })),
 		];
 	};
-	/** Discovery's problems (an invalid or missing `package.json`, a name another root has), as refusals. */
+	/** Discovery's problems (an invalid `package.json`, a folder with no plugin found, a name another root has), as refusals. */
 	const discoveryProblems = async (): Promise<PluginOutcome[]> => {
 		const reals = await Promise.all(roots.map((root) => realpath(root).catch(() => root)));
 		return chordPlugins.discovery.problems.map((problem) => {
@@ -636,6 +660,7 @@ export async function startServer(options: ServerOptions = {}): Promise<P2Server
 				reload: performReload,
 				runtimeDirectory: APP,
 				loadedModules: devModules,
+				tuiInputs: () => tuiPluginInputs,
 				setChanges: () => {
 					const next = currentSelection();
 					return [
@@ -969,6 +994,7 @@ export async function startServer(options: ServerOptions = {}): Promise<P2Server
 				await host.close(BACKGROUND_CONTEXT);
 				await telemetry?.close();
 				await store.close(BACKGROUND_CONTEXT);
+				surface?.close();
 				p2Plugins.close();
 				stopLogs();
 				http.closeAllConnections();

@@ -6,13 +6,14 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	realpathSync,
 	renameSync,
 	symlinkSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { OWNED_TRANSCRIPT_PAGE_BYTES, SessionWriterCustody } from "../src/core/session-writer-custody.ts";
@@ -54,6 +55,8 @@ describe.skipIf(process.platform !== "linux")("cooperative cross-process transcr
 		const a = SessionWriterCustody.acquire(f.path, flockPath);
 		const manager = SessionManager.openWithWriterCustody(a, f.id);
 		try {
+			expect(manager.isPersisted()).toBe(true);
+			expect(manager.getSessionDir()).toBe(dirname(realpathSync(f.path)));
 			manager.appendMessage({ role: "user", content: "accepted append", timestamp: 2 });
 			expect(readFileSync(f.path).subarray(0, f.bytes.length)).toEqual(f.bytes);
 			expect(() => manager.newSession()).toThrow("explicit writer-custody handoff");

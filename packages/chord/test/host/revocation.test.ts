@@ -1,7 +1,7 @@
 // Tests of revocation (§4, R10, R11): revocation keys, \`host.revoke\` on one host (objects, running calls, activations,
 // holds bound or not), child links and \`revoke\` messages, GC, and revocation across a relay.
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { BACKGROUND_CONTEXT as context } from "../../src/context/index.ts";
 import { hostKind, int, local, remote } from "../../src/contracts/index.ts";
 import { createHost, defineFacet, type FacetHost, type Host } from "../../src/host/index.ts";
@@ -10,6 +10,7 @@ import { type Link, memoryLinkPair } from "../../src/link/index.ts";
 import { jsonPart } from "../../src/link/internal.ts";
 import { constant } from "../../src/state/index.ts";
 import {
+	boundHolds,
 	expectCollected,
 	forEachCodec,
 	instancesOf,
@@ -96,8 +97,7 @@ describe("revocation keys", () => {
 		const peer = await rawParent(host);
 		holdAs(peer, 0, S1);
 		holdAs(peer, 1, { kind: "guest", session: "S2" });
-		await peer.next("bound");
-		await peer.next("bound");
+		await boundHolds(peer, 2);
 		host.revoke({ a: 1, b: 2 }, context);
 		host.revoke({ a: 1, b: 3 }, context);
 		await transported();
@@ -143,7 +143,7 @@ forEachCodec(() => {
 			holdAs(parent, 0, S1);
 			holdAs(parent, 1, S1);
 			holdAs(parent, 2, { kind: "owner" });
-			for (let i = 0; i < 3; i++) await parent.next("bound");
+			await boundHolds(parent, 3);
 			host.revoke({ session: "S1" }, context);
 			await transported();
 			const gone = [await parent.next("gone"), await parent.next("gone")];
@@ -582,6 +582,24 @@ describe("revocation of this host's own requests over its paths (fix round 1)", 
 		expect(routed.flatMap((peer, i) => (i === 0 ? [] : peer.received.filter(({ kind }) => kind === "hold")))).toEqual(
 			[],
 		);
+		await host.close(context);
+	});
+});
+
+describe("what a revocation copies (hot swap)", () => {
+	it("ending a revoked principal's objects copies nothing: its error is made inert", async () => {
+		const { host, parent } = await worker();
+		holdAs(parent, 0, S1);
+		await parent.next("bound");
+		// A copy sets its stack text on a new error: counted, not timed.
+		const defined = vi.spyOn(Object, "defineProperty");
+		try {
+			host.revoke({ session: "S1" }, context);
+			await transported();
+			expect(defined.mock.calls.filter(([, key]) => key === "stack")).toHaveLength(0);
+		} finally {
+			defined.mockRestore();
+		}
 		await host.close(context);
 	});
 });

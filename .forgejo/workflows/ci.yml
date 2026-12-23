@@ -79,18 +79,12 @@ jobs:
       - name: Check
         env:
           # tsc 7 runs four checkers and peaks near 3.7 GiB; the CI runner killed it (exit 137).
-          # One checker under a soft Go heap limit peaks at 2.2 GiB and checks the same program.
+          # PI_CHECK_SERIAL runs one step of scripts/check.mjs at a time and tsc with one checker, which
+          # under a soft Go heap limit peaks at 2.2 GiB and checks the same program.
           GOMEMLIMIT: 2400MiB
+          PI_CHECK_SERIAL: "1"
         run: |
-          {
-            echo "::: Check"
-            script=$(node -p "require('./package.json').scripts.check")
-            patched=${script//tsc --noEmit/tsc --noEmit --checkers 1}
-            test "$(grep -o 'tsc --noEmit --checkers 1' <<<"$patched" | wc -l)" -eq 2
-            npm pkg set "scripts.check=$patched"
-            npm run check
-            git checkout -- package.json
-          } 2>&1 | tee -a "$CI_LOG"
+          { echo "::: Check"; npm run check; } 2>&1 | tee -a "$CI_LOG"
 
       # Use the same ordinary account for the pinned daemon build and all tests.
       # Root-only PATH entries cause missing-command tests to receive EACCES

@@ -1,16 +1,19 @@
 // Contracts built before a deploy. `Catalog` (local, server plugins) keeps its released versions through its `accepts`:
 // a server plugin not reloaded yet binds them and gets the current rows mapped back. Remote contracts restarted as new
 // bases when grantable members replaced variants (Chord slice 15): a consumer of a version released before that (a
-// page, a TUI or a worker loaded before the deploy) is refused with `contract_mismatch` and reloads. The old `Catalog`
-// contracts below are copied verbatim from the releases that bundled them (v2 from 0a730c8a7, v3 from e88525506, v4
-// from 0a180b049), so their fingerprints are the ones old bundles send.
+// page, a TUI or a worker loaded before the deploy) is refused with `contract_mismatch` and reloads. Since then `Envs`
+// v4, `Ports` v3 and `SearchFeed` v2 are served through their `accepts` too. The old contracts below are copied verbatim
+// from the releases that bundled them (`Catalog` v2 from 0a730c8a7, v3 from e88525506, v4 from 0a180b049; `Envs` v4 and
+// `Ports` v3 from ba56868b2; `SearchFeed` v2 from 4cc32c040), so their fingerprints are the ones old bundles send.
 
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { arr, bool, int, nul, num, obj, opt, str, union } from "@earendil-works/pi-schema";
 import {
 	BACKGROUND_CONTEXT,
+	DirectoryListingSchema,
 	evolve,
+	literal,
 	local,
 	ModelRefSchema,
 	method,
@@ -20,11 +23,15 @@ import {
 	ThinkingLevelSchema,
 } from "@p2/app/v1";
 import { CHAT_PARTICIPANT, Chat } from "../../plugins/chat/contract.ts";
+import { Envs, EnvTestSchema, SandboxStatusSchema } from "../../plugins/envs/contract.ts";
+import { GondolinEnvConfigSchema, SshEnvConfigSchema } from "../../plugins/envs/schema.ts";
+import { ForwardSchema, PORTS_OWNER, Ports, QuerySchema, ReplySchema } from "../../plugins/ports/contract.ts";
+import { HistoryHitsSchema, IndexedMessageSchema, SearchFeed } from "../../plugins/search/contract.ts";
 import { SESSIONS_OWNER, type Session, SessionSchema, Sessions } from "../../plugins/sessions/contract.ts";
 import { SessionStatus } from "../../plugins/status/contract.ts";
 import { SessionTree } from "../../plugins/tree/contract.ts";
 import type { Host } from "../../src/runtime/chord.ts";
-import { bound, type Fixture, failureOf, holdWith, startFixture, until } from "./helpers.ts";
+import { bound, boundWith, type Fixture, failureOf, holdWith, poll, startFixture, until } from "./helpers.ts";
 
 const Id = obj({ id: str() });
 
@@ -169,6 +176,94 @@ const SessionsV7 = remote("p2.sessions", {
 	state: { sessions: arr(SessionSchema) },
 });
 
+/** ba56868b2's environment configuration (`Envs` v4): SSH environments and sandboxes. */
+const EnvConfigSchemaV4 = union([SshEnvConfigSchema, GondolinEnvConfigSchema]);
+const EnvName = obj({ name: str() });
+const EnvKey = obj({ publicKey: str(), identityFile: str() });
+const EnvSummarySchemaV4 = obj({
+	name: str(),
+	config: EnvConfigSchemaV4,
+	sessions: num(),
+	users: opt(arr(obj({ id: str(), title: str(), main: num(), archived: bool() }))),
+	test: opt(EnvTestSchema),
+});
+
+/** ba56868b2's `Envs` (version 4): no Radius machines. */
+const EnvsV4 = remote("p2.envs", {
+	version: 4,
+	params: {},
+	hostAddress: serverHost,
+	state: { envs: arr(EnvSummarySchemaV4), failure: union([str(), nul()]) },
+	methods: {
+		list: method(undefined, arr(EnvSummarySchemaV4)),
+		warm: method(),
+		save: method(obj({ name: str(), config: EnvConfigSchemaV4 })),
+		delete: method(obj({ name: str(), force: opt(bool()) })),
+		test: method(EnvName, EnvTestSchema),
+		acceptHostKey: method(obj({ name: str(), lines: arr(str()) })),
+		forgetHostKey: method(EnvName),
+		generateKey: method(EnvName, EnvKey),
+		uploadKey: method(obj({ name: str(), key: str({ maxLength: 16384 }) }), EnvKey),
+		publicKey: method(EnvName, union([str(), nul()])),
+		listDirectory: method(obj({ env: opt(str()), path: str() }), DirectoryListingSchema),
+		sandboxStatus: method(EnvName, SandboxStatusSchema),
+		sandboxStart: method(EnvName, SandboxStatusSchema),
+		sandboxStop: method(EnvName, SandboxStatusSchema),
+		sandboxResetDisk: method(EnvName, SandboxStatusSchema),
+	},
+});
+
+/** ba56868b2's `Ports` (version 3), with the forward, query and reply schemas this branch leaves unchanged. */
+const PortsV3 = remote("p2.ports", {
+	version: 3,
+	params: {},
+	hostAddress: serverHost,
+	state: { forwards: arr(ForwardSchema), radiusOrigin: union([str(), nul()]) },
+	methods: {
+		add: method(
+			obj({
+				port: int({ minimum: 1, maximum: 65535 }),
+				name: opt(str({ maxLength: 40 })),
+				public: opt(bool()),
+			}),
+		),
+		remove: method(obj({ id: str() })),
+		setPublic: method(obj({ id: str(), public: bool() })),
+		query: method(obj({ conversation: literal(1), query: QuerySchema }), ReplySchema),
+	},
+	ticks: {
+		owner: { gives: ["forwards", "radiusOrigin", "add", "remove", "setPublic"] },
+		worker: { gives: ["query"] },
+	},
+});
+
+/** 4cc32c040's `SearchFeed` (version 2): a cursor per call, no `cursors`. */
+const SearchFeedV2 = remote("p2.search-feed", {
+	version: 2,
+	params: {},
+	hostAddress: serverHost,
+	methods: {
+		cursor: method(union([nul(), obj({ conversation: num() })]), num()),
+		index: method(
+			obj({
+				conversation: opt(num({ default: 1 })),
+				activityAt: opt(num()),
+				messages: arr(IndexedMessageSchema, { maxItems: 1000 }),
+				through: num(),
+			}),
+		),
+		history: method(
+			obj({
+				query: str({ maxLength: 500 }),
+				conversation: num(),
+				before: opt(num()),
+				limit: int({ minimum: 1, maximum: 20 }),
+			}),
+			HistoryHitsSchema,
+		),
+	},
+});
+
 describe("older contract versions against the current server (fake provider)", () => {
 	let fixture: Fixture;
 	let owner: Host;
@@ -253,5 +348,69 @@ describe("older contract versions against the current server (fake provider)", (
 		const v4 = await bound(fixture.server.host.hold(CatalogV4, {}, BACKGROUND_CONTEXT));
 		assert.deepEqual((await v4.get({ id: session.id }, BACKGROUND_CONTEXT)).branches, withoutParents);
 		v4.release();
+	});
+
+	it("binds Envs v4: Radius machines left out, its saves taken", async () => {
+		const current = await holdWith(owner, Envs, {});
+		await current.save({ name: "v4-host", config: { type: "ssh", host: "v4.example" } }, BACKGROUND_CONTEXT);
+		await current.save(
+			{ name: "v4-hand", config: { type: "radius", server: "0b9a3c1e-5f2d-4e8a-9c7b-1d2e3f4a5b6c" } },
+			BACKGROUND_CONTEXT,
+		);
+		const ref = await boundWith(owner, EnvsV4, {});
+		const rows = await until(ref.envs, (list) => list.some((row) => row.name === "v4-host"));
+		assert.equal(
+			rows.some((row) => row.name === "v4-hand"),
+			false,
+		);
+		assert.equal(
+			(await ref.list(BACKGROUND_CONTEXT)).some((row) => row.name === "v4-hand"),
+			false,
+		);
+		// It cannot see the Radius machine, so it may not replace or delete it.
+		await assert.rejects(
+			ref.save({ name: "v4-hand", config: { type: "ssh", host: "over.example" } }, BACKGROUND_CONTEXT),
+			/"v4-hand" is a Radius machine/,
+		);
+		await assert.rejects(ref.delete({ name: "v4-hand" }, BACKGROUND_CONTEXT), /"v4-hand" is a Radius machine/);
+		assert.equal(
+			(await current.list(BACKGROUND_CONTEXT)).find((row) => row.name === "v4-hand")?.config.type,
+			"radius",
+		);
+		await ref.save({ name: "v4-other", config: { type: "ssh", host: "other.example" } }, BACKGROUND_CONTEXT);
+		await until(ref.envs, (list) => list.some((row) => row.name === "v4-other"));
+		for (const name of ["v4-other", "v4-hand", "v4-host"]) await current.delete({ name }, BACKGROUND_CONTEXT);
+		ref.release();
+		current.release();
+	});
+
+	it("binds Ports v3: this device's forwards, without the machines' methods", async () => {
+		const current = await holdWith(owner, Ports, {}, ...PORTS_OWNER);
+		const ref = await boundWith(owner, PortsV3, {}, "forwards", "add", "remove", "setPublic");
+		await ref.add({ port: 4321, name: "v3" }, BACKGROUND_CONTEXT);
+		const added = await until(ref.forwards, (list) => list.some((forward) => forward.port === 4321));
+		const forward = added.find((each) => each.port === 4321)!;
+		assert.equal(forward.name, "v3");
+		await ref.setPublic({ id: forward.id, public: true }, BACKGROUND_CONTEXT);
+		await until(current.forwards, (list) => list.some((each) => each.id === forward.id && each.public === true));
+		await ref.remove({ id: forward.id }, BACKGROUND_CONTEXT);
+		await until(ref.forwards, (list) => !list.some((each) => each.id === forward.id));
+		ref.release();
+		current.release();
+	});
+
+	it("binds SearchFeed v2: a worker started before `cursors` asks for one cursor at a time", async () => {
+		const worker = fixture.as({ kind: "worker", session: session.id, generation: 1 });
+		const current = await bound(worker.hold(SearchFeed, {}, BACKGROUND_CONTEXT));
+		let cursors: Record<string, number> = {};
+		await poll(async () => {
+			cursors = await current.cursors(BACKGROUND_CONTEXT);
+			return (cursors["1"] ?? 0) > 0;
+		}, "the main conversation indexed");
+		const v2 = await bound(worker.hold(SearchFeedV2, {}, BACKGROUND_CONTEXT));
+		assert.equal(await v2.cursor({ conversation: 1 }, BACKGROUND_CONTEXT), cursors["1"]);
+		assert.equal(await v2.cursor(null, BACKGROUND_CONTEXT), cursors["1"]);
+		v2.release();
+		current.release();
 	});
 });

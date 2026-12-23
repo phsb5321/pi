@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { streamSimple as streamAnthropic } from "../src/api/anthropic-messages.ts";
 import { streamSimple as streamAzureOpenAIResponses } from "../src/api/azure-openai-responses.ts";
+import { streamSimple as streamGoogleInteractions } from "../src/api/google-interactions.ts";
 import { streamSimple as streamMistral } from "../src/api/mistral-conversations.ts";
 import { streamSimple as streamOpenAICodexResponses } from "../src/api/openai-codex-responses.ts";
 import { streamSimple as streamOpenAICompletions } from "../src/api/openai-completions.ts";
@@ -45,6 +46,11 @@ const clients: Record<string, (options: SimpleStreamOptions) => Promise<Assistan
 	"anthropic-messages": (options) => streamAnthropic(createModel("anthropic-messages"), context, options).result(),
 	"azure-openai-responses": (options) =>
 		streamAzureOpenAIResponses(createModel("azure-openai-responses"), context, options).result(),
+	"google-interactions": (options) =>
+		streamGoogleInteractions(createModel("google-interactions"), context, {
+			...options,
+			headers: { authorization: "Bearer test-key" },
+		}).result(),
 	"mistral-conversations": (options) => streamMistral(createModel("mistral-conversations"), context, options).result(),
 	"openai-codex-responses": (options) =>
 		streamOpenAICodexResponses(createModel("openai-codex-responses"), context, {

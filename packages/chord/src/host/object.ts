@@ -15,9 +15,18 @@
 import type { TelemetryContext } from "@earendil-works/pi-telemetry";
 import { awaitWithContext, type Context } from "../context/index.ts";
 import type { Contract, ParamsOf } from "../contracts/index.ts";
-import { type ContractShape, NO_GRANTS } from "../contracts/internal.ts";
+import { type ContractShape, grantedAt, NO_GRANTS } from "../contracts/internal.ts";
 import { ChordError, type FailureCause, type Principal } from "../data/index.ts";
-import { asChordError, binds, invalid, type Provider, sameCause, stackless } from "../data/internal.ts";
+import {
+	asChordError,
+	binds,
+	invalid,
+	keptCause,
+	keptError,
+	type Provider,
+	sameCause,
+	stackless,
+} from "../data/internal.ts";
 import { Documents, type DocumentsOwner, type KeyedSlot, type TransactionCancelled } from "../documents/internal.ts";
 import type { JobDefinition } from "../jobs/index.ts";
 import { JobRecords } from "../jobs/internal.ts";
@@ -33,15 +42,20 @@ import { chordMetrics } from "../telemetry.ts";
 import { refusal } from "./adapted.ts";
 import { type AdmitSelf, type AdmittedValue, type Allowed, revoked, type Verdict } from "./admission.ts";
 import { Attempt, type PinnedKey, type Self } from "./attempt.ts";
+import type { ResolvedCached } from "./cached-member.ts";
+import { CALL_CHAIN } from "./call-chain.ts";
+import { CreatorContext } from "./creator-context.ts";
 import type { Caller } from "./ctx.ts";
 import type { Dependency } from "./dependencies.ts";
 import type { AnyHost } from "./host.ts";
-import type { ListMemory } from "./list.ts";
-import type { OwnQuery } from "./named-query.ts";
+import type { ListMemory } from "./list-lifecycle.ts";
+import { impliedMembers, MemberDemand } from "./member-demand.ts";
+import type { MembersChange, ResolvedQuery, Unserved } from "./named-query.ts";
 import type { CloseFailed, NativeCloseReason } from "./native.ts";
 import { OPENING } from "./old-work.ts";
+import type { ResolvedOrdered } from "./ordered-member.ts";
 import { Readiness } from "./readiness.ts";
-import { type Ended, type Failed, LIVE, LOADING, type RefState } from "./ref-state.ts";
+import { type Ended, type Failed, keptState, LIVE, LOADING, type RefState } from "./ref-state.ts";
 import {
 	type Binding,
 	type CheckedParams,
@@ -120,8 +134,18 @@ export interface Holder {
 	retarget(): void;
 	/** Whether `retarget` moves anything (a reference whose members or keys were used): it then runs in a batch. */
 	readonly following: boolean;
+	/**
+	 * The followed members it follows now, each once (ERNDL-1242: a watched `listOf` member, a hold whose consumer
+	 * follows it): its object counts them from its `hold` to its release, told of each change by `memberFollowed`.
+	 */
+	followedMembers(): readonly string[];
 	/** The object's state (`state`) changed: an attempt started after a failure, it went live, or it failed. */
 	moved(): void;
+	/**
+	 * Some of the object's re-exposed `queries` members moved or stopped serving (`ChordObject.queriesChanged`): a
+	 * reference's readers of them read again, or keep their last values.
+	 */
+	queriesChanged(change: MembersChange): void;
 	/** The object ended with `error`. */
 	end(error: ChordError): void;
 	/**
@@ -143,8 +167,13 @@ export type Removal = {
 	readonly context: Context;
 };
 
-/** What a reload does to an object whose type is still served: a live one restarts, any other is retried. */
-export type ReloadFate = "restart" | "retry";
+/**
+ * What a reload's fate did to an object whose type is still served, decided when the fate starts: a live object
+ * restarted, one that ended meanwhile had nothing to start, any other was retried; with the new attempt it started.
+ */
+export type ReloadStart =
+	| { readonly kind: "restarted" | "retried"; readonly attempt: Attempt }
+	| { readonly kind: "ended" };
 
 /**
  * Where an object stands. `waiting`: for its identity's backoff window before its first attempt. `activating` has what
@@ -176,11 +205,23 @@ type Ending =
 	| { readonly kind: "end"; readonly error: ChordError }
 	| { readonly kind: "removed"; readonly error: ChordError; readonly cause: FailureCause };
 
+/**
+ * Which attempt serves an object's members now (`ChordObject.#serving`): the live one (its state itself, no copy) or a
+ * restart's open old attempt; or why none does.
+ */
+type Serving = { readonly kind: "live"; readonly attempt: Attempt } | OldAttempt | Unserved;
+
+/** A restart's old attempt, as `#serving` gives it while it is open: made once when the restart sets it. */
+type OldAttempt = { readonly kind: "old"; readonly attempt: Attempt };
+
 const END: NativeCloseReason = { kind: "end" };
 
 const CLOSE: NativeCloseReason = { kind: "close" };
 
 const RELOAD: NativeCloseReason = { kind: "reload" };
+
+/** A reload fate's start for an object that ended before it: the shared value. */
+const ENDED_START: ReloadStart = { kind: "ended" };
 
 /** Before its first attempt: the shared state. */
 const WAITING: ObjectState = { kind: "waiting" };
@@ -193,6 +234,12 @@ const NO_DEPENDENCIES: readonly Dependency[] = [];
 
 /** No job runs: the shared empty list. */
 const NO_JOBS: readonly JobRecords[] = [];
+
+/** What a list keeps before its first value: nothing. */
+const NO_LIST_MEMORY: ListMemory = { kind: "none" };
+
+/** No holds kept for a next attempt: the shared empty list. */
+const NO_HANDOVERS: readonly Handover[] = [];
 
 /** No contributions leaving: the shared empty list. */
 const NO_CONTRIBUTIONS: readonly RegistryContribution[] = [];
@@ -234,6 +281,10 @@ class ObjectDocuments implements DocumentsOwner {
 	report(error: TransactionCancelled): void {
 		this.#object.host.report(error);
 	}
+
+	committed(context: Context): void {
+		context.value(CALL_CHAIN)?.commit();
+	}
 }
 
 /**
@@ -257,7 +308,7 @@ type ObjectExtras = {
 	 * A restart's old attempt while it is open (until it stopped changing): old work runs on it, and consumers whose
 	 * version it binds see it live (decision "Reload restarts every affected object", rules 2 and 5).
 	 */
-	old: Attempt | undefined;
+	old: OldAttempt | undefined;
 	/**
 	 * A restart's old attempt without natives whose contributions stay in the tables until its successor is live (F-c),
 	 * replaced there in one batch; they leave if the successor fails, parks on a failure or the object ends.
@@ -274,8 +325,25 @@ type ObjectExtras = {
 	/** Resolves at its next change of state, for calls waiting at the gate; made by the first one. */
 	changed: PromiseWithResolvers<void> | undefined;
 	/** What its lists keep across its attempts (slice 14 §4), by list name; made by the first list. */
-	lists: Map<string, ListMemory> | undefined;
+	lists: Map<string, { memory: ListMemory }> | undefined;
+	/** Its holders' demand of its followed members (ERNDL-1242), made by the first holder with some. */
+	demand: MemberDemand | undefined;
+	/**
+	 * Its sealed attempts whose calls a readmission spared (they committed) and whose answers have not settled: its end
+	 * ends those calls as it ends the ones on its current attempt (`#endSpared`), a reload once their drain is over.
+	 */
+	spared: Set<Attempt> | undefined;
+	/** The holds reloads keep for its next attempt until it took its own (`#handOver`); made by the first. */
+	handovers: readonly Handover[] | undefined;
 };
+
+/**
+ * Holds a reload keeps for an object's next attempt (F-a, M§3.9): a restart's old attempt's references and its
+ * readiness bindings, or a replaced parked attempt's references. Released (`release`) once what they belong to ended
+ * (`ended`) and the object's current attempt took its own requests or the object ended (`taken`): a successor replaced
+ * before it bound (a second reload) passes them on to the next, so a dependency held only by them never ends.
+ */
+type Handover = { readonly release: () => void; ended: boolean; taken: boolean };
 
 /**
  * One object. Each attempt is a fresh `Attempt`; the documents, the line, the job runs and the holders outlive it. An
@@ -305,8 +373,11 @@ export class ChordObject implements Target {
 	readonly chain: readonly string[];
 	/** Its documents and line, across its attempts. */
 	readonly documents: Documents;
-	/** The context of every attempt: its creator's, without the creator's cancellation. */
-	readonly #context: Context;
+	/**
+	 * The context of every attempt: its creator's, without the creator's cancellation, until its first activation ended
+	 * or it ended; then only the creator's telemetry (`CreatorContext`).
+	 */
+	readonly #context: CreatorContext;
 	/**
 	 * What its next attempt's activation span links to: its first trigger (the span that created it, a hold's carrier),
 	 * then the last attempt's span (a retry's trigger).
@@ -377,9 +448,9 @@ export class ChordObject implements Target {
 		this.label = key === "" ? served.contract.name : [served.contract.name, "(", key, ")"].join("");
 		this.chain = chain;
 		this.#trigger = trigger;
-		this.#context = context;
+		this.#context = new CreatorContext(context);
 		this.#allowed = served.kind !== "remote" || served.admission === undefined;
-		this.documents = new Documents(new ObjectDocuments(this, context));
+		this.documents = new Documents(new ObjectDocuments(this, this.#context));
 	}
 
 	/** A document of the live object the code cannot read fails it `broken` (slice 6a §1.4); ignored when not live. */
@@ -397,11 +468,21 @@ export class ChordObject implements Target {
 	}
 
 	/**
-	 * Whether its state members have values: once live (a local object stays live until it ends), and while a
-	 * restart's old attempt is open (its consumers check their version through `stateFor`).
+	 * Whether its state members have values for a holder of `version` and `fingerprint` whose hold declared `declared`:
+	 * once live (a local object stays live until it ends), and while a restart's old attempt is open (its consumers
+	 * check their version through `stateFor`); for a version that has a member plain which the instance's has followed,
+	 * once that member has its first outcome too (ERNDL-1242: its holders are told then); and when the holder binds the
+	 * live instance at the object's own version and fingerprint, once each declared member has one too (ERNDL-1476,
+	 * design §7: elsewhere it binds as without a follow set).
 	 */
-	get hydrated(): boolean {
-		return this.#state.kind === "live" || this.openOldAttempt !== undefined;
+	hydratedFor(version: number, fingerprint: string, declared: readonly string[]): boolean {
+		const instance = this.instance;
+		if (instance === undefined) return false;
+		const { contract } = this.served;
+		const promised =
+			this.#state.kind === "live" && version === contract.version && fingerprint === contract.fingerprint;
+		// A holder that declared members follows them (its lease): its demand exists.
+		return this.#extras?.demand?.hydratedFor(version, instance, promised ? declared : NO_ITEMS) ?? true;
 	}
 
 	/**
@@ -414,6 +495,17 @@ export class ChordObject implements Target {
 			return LIVE;
 		}
 		return this.state;
+	}
+
+	/**
+	 * The served type whose instance a holder of `version` and `fingerprint` binds (the `binds` rule, version and
+	 * fingerprint): a restart's open old attempt's while it serves them (`oldServes`: `stateFor` shows them live, its
+	 * `instance` is that attempt), else the object's own when its provider binds them (its live attempt's, or its next
+	 * one's); `undefined` when neither does (such a holder leaves unfit).
+	 */
+	bindingServed(version: number, fingerprint: string): Served | undefined {
+		if (this.oldServes(version, fingerprint)) return this.openOldAttempt!.served;
+		return binds(this.served.provider, version, fingerprint) ? this.served : undefined;
 	}
 
 	/** Whether a restart's open old attempt binds `version` and `fingerprint`: its consumers of that version may use it. */
@@ -430,8 +522,13 @@ export class ChordObject implements Target {
 	 * version it binds see it as the live instance; `undefined` otherwise.
 	 */
 	get openOldAttempt(): Attempt | undefined {
+		return this.#openOld()?.attempt;
+	}
+
+	/** Its restart's old attempt while it is open, as `#serving` gives it. */
+	#openOld(): OldAttempt | undefined {
 		const old = this.#extras?.old;
-		return old?.draining ? old : undefined;
+		return old?.attempt.draining === true ? old : undefined;
 	}
 
 	/** Resolves at its first outcome (the start barrier waits for it); never rejects. */
@@ -509,6 +606,16 @@ export class ChordObject implements Target {
 		return this.#granted;
 	}
 
+	/**
+	 * `granted` as a binding of `version` has it: older versions' names through the history of the instance shown (the
+	 * attempt that granted it, live or a restart's open old one), which binds `version` whenever a binding is live; no
+	 * contract of its own is kept, so a retired one goes with its attempt.
+	 */
+	grantedFor(version: number): ReadonlySet<string> {
+		const attempt = this.instance;
+		return attempt === undefined ? this.#granted : grantedAt(attempt.served.contract, version, this.#granted);
+	}
+
 	/** The live object's state members, as Chord follows them. */
 	get stateMembers(): ReadonlyMap<string, DeriveSource> {
 		return this.#live().stateMembers;
@@ -525,7 +632,8 @@ export class ChordObject implements Target {
 		const attempt = this.#newAttempt();
 		this.#state = { kind: "activating", attempt, shown: LOADING };
 		if (state.kind === "failed") this.#notify();
-		void this.#run(attempt, this.host.endingOf(this.identity));
+		// A holder's callback may have ended it: its end abandoned the attempt, which runs nothing.
+		if (this.#current(attempt)) void this.#run(attempt, this.host.endingOf(this.identity));
 		return attempt;
 	}
 
@@ -640,10 +748,8 @@ export class ChordObject implements Target {
 					? state.shown
 					: undefined;
 		if (failure === undefined) return { kind: "loading", last: shown, instance: exposed };
-		const { kind, error } = failure.cause;
-		// A denial keeps no value (slice 14 §2.2): what the caller may read is withdrawn with its access.
-		if (kind === "denied") return { kind: "denied", error };
-		return { kind: "failed", error, last: shown, instance: exposed };
+		// A denial too: its references keep their last values (sync reads keep the last state), their calls reject.
+		return { kind: "failed", error: failure.cause.error, last: shown, instance: exposed };
 	}
 
 	/**
@@ -662,9 +768,9 @@ export class ChordObject implements Target {
 		return this.#state.kind === "live" ? this.#state.attempt : this.openOldAttempt;
 	}
 
-	/** The live instance's state member `member` as a consumer of `version` follows it (a hold over a link). */
-	liveMember(member: string, version: number): DeriveSource {
-		return this.#live().memberAt(member, version);
+	/** A holder's hydration holds for the instance shown (`instance`). */
+	get hydrationScope(): Attempt | undefined {
+		return this.instance;
 	}
 
 	/** How a consumer of `version` reads keyed member `member`'s documents: mapped back when older (`undefined`: as they are). */
@@ -739,31 +845,66 @@ export class ChordObject implements Target {
 	}
 
 	/**
-	 * What its list `name` keeps across its attempts: its bookmarks, so a reload's successor opens the pages the
-	 * list had. It goes with the object.
+	 * What its list `name` keeps across its attempts: its end, so a reload's successor opens the window the list had.
+	 * It goes with the object.
 	 */
-	listMemory(name: string): ListMemory {
+	listMemory(name: string): { memory: ListMemory } {
 		this.#more().lists ??= new Map();
-		let memory = this.#extras!.lists!.get(name);
-		if (memory === undefined) {
-			memory = { signature: "", bookmarks: [], open: true };
-			this.#extras!.lists!.set(name, memory);
+		let kept = this.#extras!.lists!.get(name);
+		if (kept === undefined) {
+			kept = { memory: NO_LIST_MEMORY };
+			this.#extras!.lists!.set(name, kept);
 		}
-		return memory;
+		return kept;
 	}
 
-	/** The named query `name` of `queries` member `member` of the live object, as a consumer of `contract` sees it. */
-	queryMember(member: string, name: string, contract: Contract): OwnQuery {
+	/**
+	 * Where the named query `name` of `queries` member `member` stands for a consumer of `contract`: the serving
+	 * instance's (`#serving`), loading or failed by this object's state.
+	 */
+	resolveQuery(member: string, name: string, contract: Contract): ResolvedQuery {
 		// A restart's old attempt serves no query to a version it does not serve (`stateFor`): it waits for the successor.
 		if (this.#state.kind === "activating" && !this.oldServes(contract.version, contract.fingerprint)) {
-			throw new ChordError({ code: "not_ready", message: `${this.label}: not live yet` });
+			return { kind: "loading", error: this.#notLiveYet() };
 		}
-		return this.#live().queryMember(member, name);
+		const serving = this.#serving();
+		return serving.kind === "loading" || serving.kind === "failed"
+			? serving
+			: serving.attempt.resolveQuery(member, name);
+	}
+
+	/**
+	 * Where ordered member `member` stands for a consumer of `contract` (ERNDL-1317): the serving instance's source,
+	 * loading or failed by this object's state (as `resolveQuery`).
+	 */
+	resolveOrdered(member: string, contract: Contract): ResolvedOrdered {
+		if (this.#state.kind === "activating" && !this.oldServes(contract.version, contract.fingerprint)) {
+			return { kind: "loading", error: this.#notLiveYet() };
+		}
+		const serving = this.#serving();
+		return serving.kind === "loading" || serving.kind === "failed" ? serving : serving.attempt.resolveOrdered(member);
+	}
+
+	/**
+	 * Where `cached` member `member` stands for a consumer of `contract` (ERNDL-1354): the serving instance's caches,
+	 * loading or failed by this object's state (as `resolveQuery`).
+	 */
+	resolveCached(member: string, contract: Contract): ResolvedCached {
+		if (this.#state.kind === "activating" && !this.oldServes(contract.version, contract.fingerprint)) {
+			return { kind: "loading", error: this.#notLiveYet() };
+		}
+		const serving = this.#serving();
+		return serving.kind === "loading" || serving.kind === "failed" ? serving : serving.attempt.resolveCached(member);
 	}
 
 	/** Pins `key` of keyed member `member` on the live instance, as a consumer of `version` reads it (`Attempt.pinKey`). */
 	pinKey(member: string, key: string, version: number, context: Context): Promise<PinnedKey> {
 		return this.#live().pinKey(member, key, version, context);
+	}
+
+	/** Tells each holder that some of its re-exposed `queries` members moved or stopped serving (a facade, D115). */
+	queriesChanged(change: MembersChange): void {
+		for (const holder of this.#holders.snapshot()) holder.queriesChanged(change);
 	}
 
 	/**
@@ -781,14 +922,76 @@ export class ChordObject implements Target {
 			return;
 		}
 		this.#holders.add(holder);
+		this.#countDemand(holder);
 		this.#stopLingering();
 		// Last: a derive over the presence list may close a link synchronously, which may release this holder again.
 		if (this.#allowed) this.host.referenced(this, holder, this.#context);
 	}
 
+	/**
+	 * A holder of it follows followed member `member` now, or no longer (ERNDL-1242): counted, so whichever attempt it
+	 * runs follows the member while a holder does (a restart's successor opens what its holders read, and lets go when
+	 * the last left).
+	 */
+	memberFollowed(member: string, followed: boolean): void {
+		this.#demand().followed(member, followed);
+	}
+
+	/** Its holders' demand of its followed members (ERNDL-1242); `undefined` until a holder had some. */
+	get memberDemand(): MemberDemand | undefined {
+		return this.#extras?.demand;
+	}
+
+	/** Its holders' demand of its followed members, made by the first that has one. */
+	#demand(): MemberDemand {
+		const extras = this.#more();
+		if (extras.demand !== undefined) return extras.demand;
+		const object = this;
+		extras.demand = new MemberDemand({
+			get contract() {
+				return object.served.contract;
+			},
+			get demanding() {
+				const state = object.#state;
+				return state.kind === "activating" || state.kind === "live" ? state.attempt : undefined;
+			},
+			holdersMoved: () => this.#holdersMoved(),
+		});
+		return extras.demand;
+	}
+
+	/** Counts what `holder` demands of its followed members (none, for most holders: no demand is made). */
+	#countDemand(holder: Holder): void {
+		const demand = this.#extras?.demand;
+		if (demand !== undefined) demand.held(holder);
+		else if (
+			holder.followedMembers().length > 0 ||
+			impliedMembers(this.served.contract, holder.contract.version).length > 0
+		)
+			this.#demand().held(holder);
+	}
+
+	/**
+	 * Its contract changed: what its holders of older versions demand is counted anew against it (a version that has a
+	 * member plain the new one has followed demands it from now on).
+	 */
+	#reloadDemand(): void {
+		const holders = this.#holders.snapshot();
+		const demand = this.#extras?.demand;
+		if (demand !== undefined) demand.reloaded(holders);
+		else if (holders.some((holder) => impliedMembers(this.served.contract, holder.contract.version).length > 0))
+			this.#demand().reloaded(holders);
+	}
+
+	/** Tells every holder to check the state again (a member a holder waited for has its first outcome). */
+	#holdersMoved(): void {
+		for (const holder of this.#holders.snapshot()) holder.moved();
+	}
+
 	/** `holder` was released: the object may end (`#idle`). */
 	unhold(holder: Holder): void {
 		if (!this.#holders.delete(holder)) return;
+		this.#extras?.demand?.released(holder);
 		this.#dropUnheld(holder.contract.version);
 		this.#idle();
 		// Last: a derive over the presence list may close a link synchronously, which releases other holders again.
@@ -863,14 +1066,16 @@ export class ChordObject implements Target {
 	failLive(attempt: Attempt, cause: FailureCause): void {
 		const state = this.#state;
 		if (state.kind !== "live" || state.attempt !== attempt) return;
-		const { error } = cause;
 		if (cause.kind === "transient") this.host.backoff.failed(this.identity);
 		else this.host.backoff.delete(this.identity);
-		const failure: Failed = { kind: "failed", cause, retryAt: this.host.backoff.until(this.identity) };
+		// Kept as its state as an inert copy; `onError`, its calls and its contexts get the original.
+		const kept = keptCause(cause);
+		const failure: Failed = { kind: "failed", cause: kept, retryAt: this.host.backoff.until(this.identity) };
 		this.#state = { kind: "failed", failure };
-		this.#lastFailure = error;
+		this.#lastFailure = kept.error;
 		this.#withdraw(attempt);
-		attempt.seal(error);
+		// Its calls and contexts get the error itself now; its stores the one copy.
+		attempt.seal(cause.error, "restart", kept.error);
 		// Its references follow every member on until the commits admitted before the seal adopted and published once
 		// (frames included), then stop. A retry's factory and hydration wait for both (its ending), so no old commit
 		// lands in a new attempt.
@@ -983,7 +1188,7 @@ export class ChordObject implements Target {
 		const state = this.#state;
 		if ((state.kind === "live" || state.kind === "activating") && state.attempt === attempt) {
 			this.#rebuild(attempt, denial);
-		} else if (this.#extras?.old === attempt && attempt.draining) {
+		} else if (this.#extras?.old?.attempt === attempt && attempt.draining) {
 			this.#sealDraining(attempt, denial);
 		} else if (state.kind === "failed" && this.#admissions?.at(-1) === attempt) {
 			this.#followFailed(attempt, verdict);
@@ -992,18 +1197,17 @@ export class ChordObject implements Target {
 
 	/**
 	 * Seals the object's attempt `attempt` at once, with no drain, and admits afresh: its running calls are rejected
-	 * `forbidden/revoked` for a denial (`denial`, its `forbidden` error) and `unavailable` otherwise, nothing of it is
-	 * published from here on (its holders stop following it in this flush: they keep their last values while it loads,
-	 * none for a denial, which the object shows at once), and it is torn down in the background. A new attempt admits,
-	 * one microtask later, and a call that crossed the seal waits for it at the gate. A lingering object without
-	 * holders ends instead.
+	 * (`#sealAdmission`: a call that committed answers on, a denial included), nothing of it is published from here on
+	 * (its holders stop following it in this flush, keeping their last values, with one failure for a denial, which the
+	 * object shows at once), and it is torn down in the background. A new attempt admits, one microtask later, and a call
+	 * that crossed the seal waits for it at the gate. A lingering object without holders ends instead.
 	 */
 	#rebuild(attempt: Attempt, denial: ChordError | undefined): void {
 		if (this.#lingering !== undefined) {
 			this.end();
 			return;
 		}
-		attempt.seal(this.#readmitted(denial));
+		this.#sealAdmission(attempt, denial);
 		const next = this.#newAttempt();
 		this.#state = { kind: "activating", attempt: next, shown: LOADING };
 		if (denial !== undefined) this.#showDenied(denial);
@@ -1024,15 +1228,15 @@ export class ChordObject implements Target {
 	 * attempt and lets its admission's requests go (never here: a reference is not released inside a batch).
 	 */
 	#sealDraining(attempt: Attempt, denial: ChordError | undefined): void {
-		attempt.seal(this.#readmitted(denial));
+		this.#sealAdmission(attempt, denial);
 		if (denial !== undefined) this.#showDenied(denial);
 		this.#cut(attempt);
 	}
 
 	/**
 	 * A failed object follows its last attempt's admission (the factory of `attempt` broke, or it failed live): a
-	 * denial is shown at once, `failed { denied }` in place of its failure, with no value kept and its holders out of
-	 * presence, and the failed factory is not run for it; another allowed value retries the object, as a wake signal
+	 * denial is shown at once, `failed { denied }` in place of its failure, its holders keeping their last values and out
+	 * of presence, and the failed factory is not run for it; another allowed value retries the object, as a wake signal
 	 * does; a source that failed changes nothing.
 	 */
 	#followFailed(attempt: Attempt, verdict: Verdict): void {
@@ -1047,10 +1251,43 @@ export class ChordObject implements Target {
 		this.#cut(attempt);
 	}
 
-	/** What a change of its admission rejects running calls with: `forbidden/revoked` for a denial, else `unavailable`. */
-	#readmitted(denial: ChordError | undefined): ChordError {
-		if (denial !== undefined) return revoked(this.label, denial);
-		return stackless({ code: "unavailable", message: `${this.label}: its admission changed` });
+	/**
+	 * Seals `attempt` for a change of its admission: it rejects only the calls that did not commit, `forbidden/revoked`
+	 * for a denial (`denial`, its `forbidden` error), `unavailable` for another value or no decision, as a provider
+	 * rejects the hold's calls over a link. One whose write passed the seal fence answers with its result, whatever the
+	 * change, and the new admission holds from the next call on. The attempt stays with the object while such answers
+	 * are owed, so a later terminal transition (`#endSpared`) still reaches them. One whose code a reload replaced
+	 * already (app code inside the reload's fate readmitted it: a routine's stop, an opener's abort) is retired at
+	 * once, as the reload's commit retired the attempts spared before it.
+	 */
+	#sealAdmission(attempt: Attempt, denial: ChordError | undefined): void {
+		attempt.sealReadmitted(
+			denial === undefined
+				? stackless({ code: "unavailable", message: `${this.label}: its admission changed` })
+				: revoked(this.label, denial),
+		);
+		if (!attempt.answering) return;
+		const more = this.#more();
+		more.spared ??= new Set();
+		more.spared.add(attempt);
+		if (attempt.served !== this.served) attempt.retire(this.#reloaded());
+	}
+
+	/**
+	 * Its end reaches the calls a readmission spared on its earlier attempts: those still unanswered end with `error`, as
+	 * the ones on its current attempt do. A reload retires them instead (`Attempt.retire`): they end once their
+	 * attempt's drain is over.
+	 */
+	#endSpared(error: ChordError): void {
+		const spared = this.#extras?.spared;
+		if (spared === undefined) return;
+		this.#extras!.spared = undefined;
+		for (const attempt of spared) attempt.seal(error);
+	}
+
+	/** The last answer that sealed `attempt` still owed settled: a later seal has nothing of it to end. */
+	answered(attempt: Attempt): void {
+		this.#extras?.spared?.delete(attempt);
 	}
 
 	/**
@@ -1058,18 +1295,19 @@ export class ChordObject implements Target {
 	 * of its failure, and presence lists its holders no more. Its caller tells the holders (`#cut`).
 	 */
 	#showDenied(denial: ChordError): void {
-		const shown: Failed = { kind: "failed", cause: { kind: "denied", error: denial }, retryAt: undefined };
+		const error = keptError(denial);
+		const shown: Failed = { kind: "failed", cause: { kind: "denied", error }, retryAt: undefined };
 		const state = this.#state;
 		if (state.kind === "activating") this.#state = { kind: "activating", attempt: state.attempt, shown };
 		else if (state.kind === "failed") this.#state = { kind: "failed", failure: shown };
 		else return;
-		this.#lastFailure = denial;
+		this.#lastFailure = error;
 		this.#disallow();
 	}
 
 	/**
 	 * Nothing of `attempt` is published from here on: the references that follow it leave it now, taking what the
-	 * object shows (their last values while it loads, none for a denial), and every holder is told.
+	 * object shows (their last values, with one failure for a denial), and every holder is told.
 	 */
 	#cut(attempt: Attempt): void {
 		const exposed = this.#exposed === attempt;
@@ -1078,7 +1316,11 @@ export class ChordObject implements Target {
 		if (exposed) this.#exposed = undefined;
 	}
 
-	/** An admitted object is denied: presence lists its holders no more, until its next allow (§19). */
+	/**
+	 * An admitted object is denied, the one place every denial it shows passes (a rebuild's, a parked successor's, a
+	 * failed object's): presence lists its holders no more, until its next allow (§19). The calls a readmission spared
+	 * answer on: they committed.
+	 */
 	#disallow(): void {
 		this.#granted = NO_GRANTS;
 		// A holder of a version its provider no longer binds or refuses a member waits for one that serves it: the denial
@@ -1112,12 +1354,13 @@ export class ChordObject implements Target {
 		const state = this.#state;
 		if (state.kind !== "activating" || state.attempt !== attempt) return;
 		if (!sameState(state.shown, shown)) {
-			this.#state = { kind: "activating", attempt, shown };
-			if (shown.kind === "failed") {
-				this.#lastFailure = shown.cause.error;
+			const kept = keptState(shown);
+			this.#state = { kind: "activating", attempt, shown: kept };
+			if (kept.kind === "failed") {
+				this.#lastFailure = kept.cause.error;
 				// A restart's successor parked on a failure: the old attempt's kept contributions leave (F-c).
 				this.#dropKept();
-				if (shown.cause.kind === "denied") this.#disallow();
+				if (kept.cause.kind === "denied") this.#disallow();
 			}
 			this.#notify();
 		}
@@ -1167,8 +1410,12 @@ export class ChordObject implements Target {
 	 */
 	remove(cause: FailureCause): void {
 		const teardown = this.#seal({ kind: "removed", error: this.ended(), cause });
-		this.unbindSets();
-		if (teardown.kind !== "none") this.host.ending(this.identity, this.#reported(this.#tearDown(teardown, END)));
+		// Sealed, it owns its teardown whatever dropping its column sets does.
+		try {
+			this.unbindSets();
+		} finally {
+			if (teardown.kind !== "none") this.host.ending(this.identity, this.#reported(this.#tearDown(teardown, END)));
+		}
 	}
 
 	/**
@@ -1184,38 +1431,77 @@ export class ChordObject implements Target {
 		for (const set of reads?.boundBy(this) ?? []) reads!.unbind(set, this);
 	}
 
-	/** What a reload does to this object, whose type is still served: a live object restarts, any other is retried. */
-	reloadFate(): ReloadFate {
-		return this.#state.kind === "live" ? "restart" : "retry";
-	}
-
 	/**
-	 * Takes `fate` with its new served type (after the reload's commit) and, for a restart, its new factory's requests as
-	 * staging recorded them; returns the new attempt, whose first dependency check the reload's report waits for (a
+	 * Takes its reload fate with its new served type (after the reload's commit), decided from where it stands now, not
+	 * at staging: the fates before it may have moved it (an `end` fate that removed its admission's source rebuilds it,
+	 * or ends it while it lingers). A live object restarts with `requests`, its new factory's as staging recorded them; an
+	 * object that ended has nothing to start (the next object of its identity starts on the new code); any other is
+	 * retried. Returns what it did, with the new attempt, whose first dependency check the reload's report waits for (a
 	 * retry's).
 	 */
-	reload(served: Served, fate: ReloadFate, requests: readonly Request[]): Attempt {
+	reload(served: Served, requests: readonly Request[]): ReloadStart {
+		if (this.#state.kind === "ended") return ENDED_START;
 		// Its members per version stay: the previous version's are mapped once the new attempt goes live.
 		this.served = served;
-		const attempt = fate === "restart" ? this.#restart(requests) : this.#retryReloaded();
-		attempt.startedByReload();
-		return attempt;
+		this.#reloadDemand();
+		// New code replaces the code the calls a readmission spared run on: each ends once its sealed attempt's drain is
+		// over (at once when it is), so one that finishes within it still answers. A call a readmission spares on a
+		// restart's old attempt later drains with it and ends at its seal (`#endOld`).
+		if (this.#extras?.spared !== undefined) {
+			const reloaded = this.#reloaded();
+			for (const attempt of this.#extras.spared) attempt.retire(reloaded);
+		}
+		const start = this.#takeFate(requests, this.#attempts);
+		if (start.kind !== "ended") start.attempt.startedByReload();
+		return start;
 	}
 
 	/**
-	 * A restart (decision "Reload restarts every affected object; old work finishes on old code"): its routines stop,
-	 * new calls wait at the gate, old work runs on the old attempt, and consumers whose version it binds see it live; its
-	 * contributions stay (until its seal with natives, F-b; until its successor is live without, F-c). It is sealed once
-	 * its successor's recorded requests are ready and its calls, routed old work included, drained, bounded by the
-	 * reload drain bound; then its natives close with reason `reload` and the successor, a new instance (D4), runs its
-	 * factory. Readiness and successor start once every fate of the reload started (`startSuccessor`).
+	 * Restarts or retries it as it stands now; `made` is its attempt count when the fate started. App code runs inside
+	 * (a routine's abort listener when the routines stop, an opener's when an attempt is sealed, a holder's when it is
+	 * told) and may move it: release its last hold (it ends), or readmit it (a rebuild). Whatever moved it owns what it
+	 * moved (the ownership table, design §21), and the fate is taken again from where it stands, never over it: an ended
+	 * object starts nothing, and an attempt made since the fate started is on the new code already, its retry.
 	 */
-	#restart(requests: readonly Request[]): Attempt {
-		// A restart starts from a live object (`reloadFate`).
-		const old = (this.#state as Extract<ObjectState, { readonly kind: "live" }>).attempt;
-		this.#more().old = old;
-		old.beginDrain();
+	#takeFate(requests: readonly Request[], made: number): ReloadStart {
+		const state = this.#state;
+		switch (state.kind) {
+			case "ended":
+				return ENDED_START;
+			case "live":
+				return this.#restart(state, requests, made);
+			case "activating":
+				if (this.#attempts > made) return { kind: "retried", attempt: state.attempt };
+				return this.#retryActivating(state, requests, made);
+			default: {
+				this.host.backoff.skip(this.identity);
+				// Waiting or failed: `attempt()` starts one.
+				const attempt = this.attempt()!;
+				return this.#current(attempt) ? { kind: "retried", attempt } : this.#takeFate(requests, made);
+			}
+		}
+	}
+
+	/**
+	 * A restart (decision "Reload restarts every affected object; old work finishes on old code") of its live attempt:
+	 * its routines stop, new calls wait at the gate, old work runs on the old attempt, and consumers whose version it
+	 * binds see it live; its contributions stay (until its seal with natives, F-b; until its successor is live without,
+	 * F-c). It is sealed once its successor's recorded requests are ready and its calls, routed old work included,
+	 * drained, bounded by the reload drain bound; then its natives close with reason `reload` and the successor, a new
+	 * instance (D4), runs its factory. Readiness and successor start once every fate of the reload started
+	 * (`startSuccessor`). The routines stop while the live object still owns everything; the old attempt's end
+	 * (`#endOld`) and the hold of its references for the successor (`#handOver`) are owned before any holder is told.
+	 */
+	#restart(
+		live: Extract<ObjectState, { readonly kind: "live" }>,
+		requests: readonly Request[],
+		made: number,
+	): ReloadStart {
+		const old = live.attempt;
 		old.stopRoutines();
+		if (this.#state !== live) return this.#takeFate(requests, made);
+		this.#more().old = { kind: "old", attempt: old };
+		old.beginDrain();
 		if (!old.opensNatives) this.#more().kept = old;
 		this.#instance = uuidv7();
 		const attempt = this.#replace();
@@ -1226,15 +1512,65 @@ export class ChordObject implements Target {
 		const ended = this.#endOld(old, readiness, due);
 		this.host.ending(this.identity, this.#reported(ended));
 		const ending = this.host.endingOf(this.identity);
-		this.#more().startSuccessor = () => this.#startRestarted(attempt, old, readiness, ended, ending);
-		return attempt;
+		this.#handOver(ended, () => {
+			old.releaseReferences();
+			readiness.release();
+			if (this.#extras?.readiness === readiness) this.#extras.readiness = undefined;
+		});
+		this.#more().startSuccessor = () => this.#startRestarted(attempt, readiness, ended, ending);
+		this.#notify();
+		return this.#current(attempt) ? { kind: "restarted", attempt } : this.#takeFate(requests, made);
+	}
+
+	/** Whether `attempt` is still its current attempt, activating (app code it ran since may have moved it). */
+	#current(attempt: Attempt): boolean {
+		const state = this.#state;
+		return state.kind === "activating" && state.attempt === attempt;
+	}
+
+	/**
+	 * Keeps holds for its next attempt (`Handover`): `release` runs once `ended` settled and its current attempt took its
+	 * own requests (`dependenciesTaken`) or it ended.
+	 */
+	#handOver(ended: Promise<unknown>, release: () => void): void {
+		const handover: Handover = { release, ended: false, taken: false };
+		const more = this.#more();
+		more.handovers = appended(more.handovers ?? NO_HANDOVERS, handover);
+		void ended.then(() => {
+			handover.ended = true;
+			this.#releaseHandovers();
+		});
+	}
+
+	/**
+	 * Its attempt `attempt` bound its factory's requests, or it was denied or failed (it takes nothing more): the holds
+	 * kept for it may go.
+	 */
+	dependenciesTaken(attempt: Attempt): void {
+		if (!this.#current(attempt)) return;
+		const handovers = this.#extras?.handovers;
+		if (handovers === undefined) return;
+		for (const handover of handovers) handover.taken = true;
+		this.#releaseHandovers();
+	}
+
+	/** Releases the holds kept whose owner ended and whose next attempt took its own. */
+	#releaseHandovers(): void {
+		const handovers = this.#extras?.handovers;
+		if (handovers === undefined) return;
+		const due = handovers.filter((handover) => handover.ended && handover.taken);
+		if (due.length === 0) return;
+		const left = handovers.filter((handover) => !due.includes(handover));
+		this.#extras!.handovers = left.length === 0 ? undefined : left;
+		// A release may end a dependency, whose end reaches back here: the list is settled first.
+		for (const handover of due) handover.release();
 	}
 
 	/**
 	 * Ends a restart's old attempt: once its successor's requests are ready and its calls drained (routed old work joins
-	 * while the drain runs), by `due`; sealed (in-memory job runs end `aborted { reload }`), its references take their
-	 * last values once its admitted commits published (a store write is not a running call's promise), its natives
-	 * close with reason `reload`.
+	 * while the drain runs; a call a readmission spared on it drains with them and ends at its seal), by `due`; sealed
+	 * (in-memory job runs end `aborted { reload }`), its references take their last values once its admitted commits
+	 * published (a store write is not a running call's promise), its natives close with reason `reload`.
 	 */
 	async #endOld(old: Attempt, readiness: Readiness, due: number): Promise<CloseFailed[]> {
 		await readiness.ready(due);
@@ -1263,14 +1599,11 @@ export class ChordObject implements Target {
 	}
 
 	/**
-	 * Binds the readiness, whose failures the successor shows until the old attempt ended (`#readinessShown`). The
-	 * successor runs after `ending`; once the old attempt ended (`ended`) and the successor's own requests bound, the old
-	 * attempt's references and the readiness bindings are released (F-a: a dependency held only by them never ends; a
-	 * successor a later reload replaces never releases them early).
+	 * Binds the readiness, whose failures the successor shows until the old attempt ended (`#readinessShown`), and runs
+	 * the successor after `ending` (the old attempt's references go with the restart's handover: `#handOver`).
 	 */
 	#startRestarted(
 		attempt: Attempt,
-		old: Attempt,
 		readiness: Readiness,
 		ended: Promise<unknown>,
 		ending: Promise<void> | undefined,
@@ -1282,11 +1615,6 @@ export class ChordObject implements Target {
 		});
 		readiness.start();
 		void this.#run(attempt, ending);
-		void Promise.all([ended, attempt.checked]).then(() => {
-			old.releaseReferences();
-			readiness.release();
-			if (this.#extras?.readiness === readiness) this.#extras.readiness = undefined;
-		});
 	}
 
 	/** What a restart's readiness finds now: a failed request the successor waits for, if any (the report's). */
@@ -1305,8 +1633,9 @@ export class ChordObject implements Target {
 		if (this.#extras?.showsReadiness !== attempt || state.kind !== "activating" || state.attempt !== attempt) return;
 		const shown: RefState = cause === undefined ? LOADING : { kind: "failed", cause, retryAt: undefined };
 		if (sameState(state.shown, shown)) return;
-		this.#state = { kind: "activating", attempt, shown };
-		if (cause !== undefined) this.#lastFailure = cause.error;
+		const kept = keptState(shown);
+		this.#state = { kind: "activating", attempt, shown: kept };
+		if (kept.kind === "failed") this.#lastFailure = kept.cause.error;
 		this.#notify();
 		this.host.reloadCycles.recheck();
 	}
@@ -1318,43 +1647,58 @@ export class ChordObject implements Target {
 	}
 
 	/**
-	 * A reload retries an object that is not live (slice 7b §9, decision 1): a parked attempt is replaced in one
-	 * handover (it opened nothing: the new attempt's requests bind before the old ones are released, M§3.9); an attempt
-	 * in its own steps is sealed, its natives close with reason `reload`, and the new one activates after that teardown;
-	 * a failed or waiting one gets an attempt now, its backoff skipped.
+	 * A reload retries an object whose attempt `state` activates (slice 7b §9, decision 1): the attempt is sealed (its
+	 * natives close with reason `reload`), and a new one runs on the new code. A parked attempt is replaced in one
+	 * handover (it opened nothing: the new attempt runs at once, and its references go once the next attempt took its
+	 * own, M§3.9); an attempt in its own steps is closed first, the new one activating after that teardown. The seal
+	 * runs app code (its openers' abort listeners): what moved the object then owns the old attempt, and the fate is
+	 * taken again.
 	 */
-	#retryReloaded(): Attempt {
-		const state = this.#state;
-		if (state.kind === "activating") {
-			const { attempt: old } = state;
-			const parked = old.isParked;
-			// A parked attempt's successor waits for no teardown of it (its references are released after it bound).
-			const ending = this.host.endingOf(this.identity);
-			old.seal(this.#reloaded(), "reload");
-			const attempt = this.#replace();
-			if (parked) void this.#run(attempt, ending);
-			const after = parked ? attempt.checked : Promise.resolve();
-			const closing = after
-				.then(() => old.close(RELOAD))
-				.then((failures) => {
-					old.detach();
+	#retryActivating(
+		state: Extract<ObjectState, { readonly kind: "activating" }>,
+		requests: readonly Request[],
+		made: number,
+	): ReloadStart {
+		const { attempt: old } = state;
+		const parked = old.isParked;
+		const ending = this.host.endingOf(this.identity);
+		old.seal(this.#reloaded(), "reload");
+		if (!this.#current(old)) return this.#takeFate(requests, made);
+		const attempt = this.#replace();
+		const closed = this.#closeReplaced(old);
+		// A parked attempt's close is the identity's ending, its references are not: they go with the handover, once the
+		// next attempt took its own, and an attempt waits for the endings, so an ending that waited for them would wait
+		// for itself. Any other attempt's references go with its close.
+		if (parked) this.#handOver(closed, () => old.releaseReferences());
+		const closing = parked
+			? closed
+			: closed.then((failures) => {
 					old.releaseReferences();
 					return failures;
 				});
-			this.host.ending(this.identity, this.#reported(closing));
-			if (!parked) void this.#run(attempt, this.host.endingOf(this.identity));
-			return attempt;
-		}
-		this.host.backoff.skip(this.identity);
-		// Waiting or failed (`reloadFate`): an attempt starts.
-		return this.attempt()!;
+		this.host.ending(this.identity, this.#reported(closing));
+		// A parked attempt's successor waits for no teardown of it; any other's waits for its close.
+		const before = parked ? ending : this.host.endingOf(this.identity);
+		this.#notify();
+		if (!this.#current(attempt)) return this.#takeFate(requests, made);
+		void this.#run(attempt, before);
+		return { kind: "retried", attempt };
 	}
 
-	/** A new attempt replacing the current one, holders told; its caller starts it (`#run`) after what it waits for. */
+	/** Closes an attempt a reload replaced (reason `reload`) and detaches it; its references are its caller's. */
+	async #closeReplaced(old: Attempt): Promise<CloseFailed[]> {
+		const failures = await old.close(RELOAD);
+		old.detach();
+		return failures;
+	}
+
+	/**
+	 * A new attempt replacing the current one, its holders not told yet: its caller owns the old attempt's end first,
+	 * then tells them (`#notify`), then starts it (`#run`) after what it waits for.
+	 */
 	#replace(): Attempt {
 		const attempt = this.#newAttempt();
 		this.#state = { kind: "activating", attempt, shown: LOADING };
-		this.#notify();
 		return attempt;
 	}
 
@@ -1383,6 +1727,9 @@ export class ChordObject implements Target {
 			gateWaits: undefined,
 			changed: undefined,
 			lists: undefined,
+			demand: undefined,
+			spared: undefined,
+			handovers: undefined,
 		};
 		return this.#extras;
 	}
@@ -1395,6 +1742,8 @@ export class ChordObject implements Target {
 	/** Runs `attempt`'s activation once `ending` (its predecessors' teardowns, if any) finished; takes its outcome. */
 	async #run(attempt: Attempt, ending: Promise<void> | undefined): Promise<void> {
 		const outcome = await attempt.activate(ending);
+		// Its first activation was its creator's work; nothing after it is (§8): it keeps no more of its creator.
+		this.#context.cut();
 		this.#trigger = attempt.activationSpan ?? this.#trigger;
 		// The object may have ended after the activation's last step.
 		if (this.#state.kind !== "activating" || this.#state.attempt !== attempt) {
@@ -1407,6 +1756,9 @@ export class ChordObject implements Target {
 				attempt.activated(outcome);
 				return;
 			case "failed":
+				// Its own (the identity checked above): it takes nothing more, also at its ready timeout (an abandonment), so
+				// the holds a reload kept for it go; a superseded attempt never gets here.
+				this.dependenciesTaken(attempt);
 				this.#failed(attempt, outcome.cause);
 				attempt.activated({ ...outcome, retryAt: this.host.backoff.until(this.identity) });
 				return;
@@ -1484,7 +1836,10 @@ export class ChordObject implements Target {
 			unfit.push([holder, error]);
 		});
 		if (unfit === undefined) return false;
-		for (const [holder] of unfit) this.#holders.delete(holder);
+		for (const [holder] of unfit) {
+			this.#holders.delete(holder);
+			this.#extras?.demand?.released(holder);
+		}
 		this.host.unreferenced(
 			this,
 			unfit.map(([holder]) => holder),
@@ -1539,9 +1894,11 @@ export class ChordObject implements Target {
 		if (this.#extras?.wakes !== undefined) this.#extras.wakes.during = undefined;
 		if (cause.kind === "transient") this.host.backoff.failed(this.identity);
 		else this.host.backoff.delete(this.identity);
-		const failure: Failed = { kind: "failed", cause, retryAt: this.host.backoff.until(this.identity) };
+		// Kept as its state as an inert copy; `onError` gets the original.
+		const kept = keptCause(cause);
+		const failure: Failed = { kind: "failed", cause: kept, retryAt: this.host.backoff.until(this.identity) };
 		this.#state = { kind: "failed", failure };
-		this.#lastFailure = cause.error;
+		this.#lastFailure = kept.error;
 		attempt.seal(this.ended());
 		const closing = attempt.close(END).then((failures) => {
 			attempt.detach();
@@ -1605,7 +1962,7 @@ export class ChordObject implements Target {
 	 * reference made later never attached to it: it takes nothing from it).
 	 */
 	#stopFollowing(attempt: Attempt): void {
-		if (this.#extras?.old === attempt) this.#extras.old = undefined;
+		if (this.#extras?.old?.attempt === attempt) this.#extras.old = undefined;
 		if (this.#exposed !== attempt || !this.#following) return;
 		this.#following = false;
 		this.#notify();
@@ -1642,16 +1999,24 @@ export class ChordObject implements Target {
 		const { error } = ending;
 		const state = this.#state;
 		if (state.kind === "ended") return { kind: "none" };
+		// Kept for its holders and late callers, its attempts' abandonment and their jobs' seal: one inert copy.
+		const kept = keptError(error);
 		// A restart's teardown (its old attempt's end) finishes before this one (they share its documents).
 		const previous = this.host.endingOf(this.identity);
-		// Its ending rejects the callers of a restart's old attempt too, at once; that attempt's end closes it.
-		this.#extras?.old?.seal(error);
+		// Its ending rejects the callers of a restart's old attempt too, at once, and of calls a readmission spared; that
+		// attempt's end closes it.
+		this.#extras?.old?.attempt.seal(error, "restart", kept);
+		this.#endSpared(error);
 		this.#dropKept();
 		this.#extras?.readiness?.release();
+		// Ended: no attempt of it takes anything any more; the holds kept for one go once what they belong to ended.
+		for (const handover of this.#extras?.handovers ?? NO_HANDOVERS) handover.taken = true;
+		this.#releaseHandovers();
 		if (this.#extras !== undefined) this.#extras.readiness = undefined;
 		if (this.#extras !== undefined) this.#extras.showsReadiness = undefined;
 		if (this.#extras !== undefined) this.#extras.startSuccessor = undefined;
-		this.#state = { kind: "ended", ended: { kind: "ended", error } };
+		this.#state = { kind: "ended", ended: { kind: "ended", error: kept } };
+		this.#context.cut();
 		this.#wakeGate();
 		for (const records of this.#extras?.jobs?.values() ?? NO_JOBS) records.end(error);
 		const flush = this.#extras?.flush;
@@ -1668,7 +2033,8 @@ export class ChordObject implements Target {
 		// Its attempt's contexts abort before its references end: a call's context links both, and a transaction its
 		// end cancels then finds the attempt's end as what aborted it, not its caller's (ERNDL-1190). The seal below
 		// finishes the attempt's end.
-		if (state.kind === "activating" || state.kind === "live") state.attempt.abandon({ kind: "ended", error });
+		if (state.kind === "activating" || state.kind === "live")
+			state.attempt.abandon({ kind: "ended", error }, { kind: "ended", error: kept });
 		const holders = this.#holders.snapshot();
 		this.#holders.clear();
 		this.host.unreferenced(this, holders, this.#context);
@@ -1686,7 +2052,7 @@ export class ChordObject implements Target {
 		// A failed attempt is closed (or closing) since it failed.
 		if (state.kind === "waiting" || state.kind === "failed") return { kind: "end", previous };
 		if (state.kind === "live") this.#withdraw(state.attempt);
-		state.attempt.seal(error);
+		state.attempt.seal(error, "restart", kept);
 		return { kind: "close", attempt: state.attempt, previous };
 	}
 
@@ -1764,13 +2130,29 @@ export class ChordObject implements Target {
 	 * live and while it activates again, the cause while failed, `released` once it ended.
 	 */
 	#live(): Attempt {
+		const serving = this.#serving();
+		if (serving.kind === "live" || serving.kind === "old") return serving.attempt;
+		throw serving.error;
+	}
+
+	/**
+	 * The attempt serving its members, by its state: the live one, or a restart's open old attempt while its successor
+	 * activates; `failed` (ended, or failed with its cause) or `loading` (waiting, activating) when none serves.
+	 */
+	#serving(): Serving {
 		const state = this.#state;
-		if (state.kind === "live") return state.attempt;
-		const old = this.openOldAttempt;
+		// The live state itself, or the old attempt's record: calls reach their attempt through here, with nothing made
+		// per call.
+		if (state.kind === "live") return state;
+		const old = this.#openOld();
 		if (old !== undefined && state.kind === "activating") return old;
-		if (state.kind === "ended") throw this.ended();
-		if (state.kind === "failed") throw state.failure.cause.error;
-		throw new ChordError({ code: "not_ready", message: `${this.label}: not live yet` });
+		if (state.kind === "ended") return { kind: "failed", error: this.ended() };
+		if (state.kind === "failed") return { kind: "failed", error: state.failure.cause.error };
+		return { kind: "loading", error: this.#notLiveYet() };
+	}
+
+	#notLiveYet(): ChordError {
+		return new ChordError({ code: "not_ready", message: `${this.label}: not live yet` });
 	}
 
 	/** The settlement of its first outcome (once): dependents parked on it check their first pass again. */
