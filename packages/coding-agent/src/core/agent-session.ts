@@ -59,6 +59,7 @@ import {
 	withReloadedApiProviders,
 } from "@earendil-works/pi-ai/compat";
 import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
+import { releaseSessionText } from "../sharing/text-arena.ts";
 import { stripFrontmatter } from "../utils/frontmatter.ts";
 import { processImage } from "../utils/image-process.ts";
 import { sleep } from "../utils/sleep.ts";
@@ -1568,6 +1569,8 @@ export class AgentSession {
 			this._cacheWarmer.cancel();
 		}
 		cleanupSessionResources(this.sessionId);
+		// Lets go of the texts this session shares with others; nothing to do for a session that shared none.
+		releaseSessionText(this.sessionId);
 	}
 
 	// =========================================================================

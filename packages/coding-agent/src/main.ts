@@ -608,6 +608,11 @@ function loadSharedHostCommand() {
 	return import("./modes/shared-host/cli.ts");
 }
 
+// Loaded only for `pi sharing`: the door to the bundled sharing tools.
+function loadSharingCommand() {
+	return import("./sharing/cli.ts");
+}
+
 export async function main(cliArgs: string[], options?: MainOptions) {
 	resetTimings();
 	// First, before anything reads the agent dir, and before subcommands are recognized so the flag works with them.
@@ -629,6 +634,15 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 	if (offlineMode) {
 		process.env.PI_OFFLINE = "1";
 		process.env.PI_SKIP_VERSION_CHECK = "1";
+	}
+	// `pi sharing <tool>` runs one of the bundled sharing tools and ends with its exit code (docs/sharing.md).
+	// First of the doors: the words after `sharing` belong to the tool, whatever they are. It gets them as they
+	// were typed, so they are taken from `cliArgs`, past the `--agent-dir` pairs that `args` no longer has.
+	if (args[0] === "sharing") {
+		const { runSharingCommand } = await loadSharingCommand();
+		let command = 0;
+		while (cliArgs[command] === "--agent-dir") command += 2;
+		process.exit(await runSharingCommand(cliArgs.slice(command + 1)));
 	}
 	// Shared host (opt-in): `pi shared-host` starts the host, `pi --shared-host <socket> --session <file>`
 	// makes this pane a relay of it. The door is loaded only here, so a standalone pi never loads the host.

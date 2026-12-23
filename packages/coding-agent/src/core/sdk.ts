@@ -1,8 +1,10 @@
 import { join } from "node:path";
 import { Agent, type AgentMessage, setDefaultStreamFn, type ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { ModelsSimpleStreamOptions } from "@earendil-works/pi-ai";
+import type { KnownApi, ModelsSimpleStreamOptions } from "@earendil-works/pi-ai";
 import { clampThinkingLevel, type Message, type Model, streamSimple } from "@earendil-works/pi-ai/compat";
 import { getAgentDir } from "../config.ts";
+import { sharedFetchFor } from "../sharing/fetch-coalesce.ts";
+import { internSessionText } from "../sharing/text-arena.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { AgentSession, markRuntimeStreamFunction } from "./agent-session.ts";
 import { formatNoModelsAvailableMessage } from "./auth-guidance.ts";
@@ -152,6 +154,33 @@ export {
 
 function getDefaultAgentDir(): string {
 	return getAgentDir();
+}
+
+/**
+ * Whether the adapter of an API sends with the fetch it is given, so that a sharing fetch can be handed to it. The
+ * Bedrock adapter sends through the AWS SDK and fails every request that brings a fetch of its own. A record over
+ * KnownApi, so a new API does not compile without an answer.
+ */
+const SENDS_WITH_GIVEN_FETCH: Readonly<Record<KnownApi, boolean>> = {
+	"anthropic-messages": true,
+	"azure-openai-responses": true,
+	"bedrock-converse-stream": false,
+	"google-generative-ai": true,
+	"google-interactions": true,
+	"google-vertex": true,
+	"mistral-conversations": true,
+	"openai-codex-responses": true,
+	"openai-completions": true,
+	"openai-responses": true,
+	"pi-messages": true,
+};
+
+/**
+ * Whether identical requests to a model may share one upstream call. Not for an API that is not Pi's own: an extension's
+ * adapter may refuse a fetch as well, and a virtual model is routed after this, possibly to Bedrock.
+ */
+function canShareRequests(model: Model<any>): boolean {
+	return (SENDS_WITH_GIVEN_FETCH as Readonly<Record<string, boolean | undefined>>)[model.api] === true;
 }
 
 /**
@@ -328,13 +357,19 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		() => settingsManager.getCacheWarmingMode(),
 		async (event) => extensionRunnerRef.current?.emitCacheWarmingDecision(event) ?? event.action,
 	);
-	const buildRequestOptions = (options: ModelsSimpleStreamOptions = {}): ModelsSimpleStreamOptions => {
+	const buildRequestOptions = (
+		model: Model<any>,
+		options: ModelsSimpleStreamOptions = {},
+	): ModelsSimpleStreamOptions => {
 		const providerRetrySettings = settingsManager.getProviderRetrySettings();
 		const httpIdleTimeoutMs = settingsManager.getHttpIdleTimeoutMs();
 		const effectiveTimeoutMs = httpIdleTimeoutMs === 0 ? 2147483647 : httpIdleTimeoutMs;
 		const headerRunner = extensionRunnerRef.current;
 		return {
 			...options,
+			// Requests that are the same byte for byte and in flight together share one upstream call, across the
+			// sessions of this process. One wrapper per fetch, so they can meet. PI_SHARED_FETCH=0 turns it off.
+			...(canShareRequests(model) && { fetch: sharedFetchFor(options.fetch ?? globalThis.fetch) }),
 			timeoutMs: options.timeoutMs ?? providerRetrySettings.timeoutMs ?? effectiveTimeoutMs,
 			websocketConnectTimeoutMs: options.websocketConnectTimeoutMs ?? settingsManager.getWebSocketConnectTimeoutMs(),
 			maxRetries: options.maxRetries ?? providerRetrySettings.maxRetries,
@@ -403,7 +438,7 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		},
 		convertToLlm: convertToLlmWithBlockImages,
 		streamFn: async (model, context, options) => {
-			const requestOptions = buildRequestOptions(options);
+			const requestOptions = buildRequestOptions(model, options);
 			// Compaction and summaries use their own routing ids; only session requests
 			// replace the cache entry, so warming restarts from them. Keep warming while
 			// the current transcript still extends the request's prefix. Agent state may
@@ -412,6 +447,10 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			if (options?.sessionId === sessionManager.getSessionId()) {
 				cacheWarmer.start({ model, context, options: requestOptions }, cacheContextIsCurrent(model));
 			}
+			// Long texts that other sessions of this process hold as well become one copy (a no-op unless the text
+			// arena is on). The system prompt is not passed: it lives in the system messages, and agent.state
+			// renders a new string from them on every read.
+			internSessionText(sessionManager.getSessionId(), { messages: agent.state.messages });
 			return modelRuntime.streamSimple(model, context, requestOptions);
 		},
 		onPayload: transformProviderPayload,

@@ -151,6 +151,9 @@ for platform in "${PLATFORMS[@]}"; do
     mkdir -p "$OUTPUT_DIR/$platform/assets"
     cp dist/modes/interactive/assets/* "$OUTPUT_DIR/$platform/assets/"
     cp -r dist/core/export-html "$OUTPUT_DIR/$platform/"
+    # The programs that `pi sharing` starts are files next to the executable.
+    mkdir -p "$OUTPUT_DIR/$platform/sharing"
+    cp -r dist/sharing/assets "$OUTPUT_DIR/$platform/sharing/"
     cp -r docs "$OUTPUT_DIR/$platform/"
     cp -r examples "$OUTPUT_DIR/$platform/"
 

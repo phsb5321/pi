@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+"""Launcher of artifact-share: the command line of artifact_share.py, which lies in the same folder."""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import artifact_share  # noqa: E402  (imported as a module, so that Python keeps its bytecode)
+
+sys.exit(artifact_share.main(sys.argv[1:]))

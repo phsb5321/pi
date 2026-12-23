@@ -16,6 +16,7 @@ pi auth login <provider> [--api-key] [--no-browser]
 pi auth logout <provider>
 pi auth <check|print-api-key|print-bearer-token> [options]
 pi mcp <add|remove|list|login|logout> [options]
+pi sharing <doctor|meter|artifact|broker|req-cache|uplink|boot|trial|help> [arguments]
 ```
 
 <a id="modes"></a>
@@ -356,3 +357,19 @@ These commands work outside a session, so agents can run them through `bash`. Se
 `add` and `remove` change `~/.pi/agent/mcp.json`, or `.pi/mcp.json` in the current directory with `--local` (`-l`). `add` also takes `--exposure <mode>` (see [Exposure](mcp.md#control-tool-exposure)) and `--description <text>` and does not connect; run `pi mcp list` to check the server.
 
 Project `.pi/mcp.json` files are only read for projects that are already trusted.
+
+## Sharing commands
+
+`pi sharing <command>` starts one of the bundled sharing tools with the rest of the command line as it is and exits with the tool's exit code. See [Share Resources Between Seats](sharing.md).
+
+| Command | Description |
+|---|---|
+| `pi sharing doctor [--json]` | Report the Node version, whether Python is available, where the bundled tools are and whether they are all present; exit with `1` when one is missing |
+| `pi sharing meter ...` | Measure private and shared memory and CPU time per process (read-only) |
+| `pi sharing artifact ...` | Share build results and downloads between workspaces |
+| `pi sharing broker daemon ...`, `pi sharing broker ...` | Run a read-only test command once for all callers: the daemon and its client |
+| `pi sharing req-cache ...` | Run a local proxy that shares identical model requests between processes |
+| `pi sharing uplink ...` | Run a proxy that holds one upstream connection for many seats |
+| `pi sharing boot dir ROOT TREE...` | Print the Node compile cache directory for the code in the trees |
+| `pi sharing trial ...` | Design and analyze a trial of a sharing change |
+| `pi sharing help` | List the commands |
