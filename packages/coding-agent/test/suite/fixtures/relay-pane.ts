@@ -45,7 +45,10 @@ export class RelayPane {
 			env: { ...process.env, PANE_COLS: String(columns), PANE_ROWS: String(rows) },
 		});
 		this.process.stdout.on("data", (data: Buffer) => this.screen.write(data));
-		this.exited = new Promise((resolve) => this.process.on("exit", (code) => resolve(code ?? -1)));
+		// "close", not "exit": the last output has then arrived, and the empty write waits until it is on the screen.
+		this.exited = new Promise((resolve) =>
+			this.process.on("close", (code) => this.screen.write("", () => resolve(code ?? -1))),
+		);
 	}
 
 	text(): string {

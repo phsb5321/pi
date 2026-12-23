@@ -1,3 +1,4 @@
+// vitest: isolated (no grammar may be loaded before the first use: the module cache and highlight.js's registry, module-level)
 import { readdirSync } from "fs";
 import hljs from "highlight.js/lib/core.js";
 import { createRequire } from "module";

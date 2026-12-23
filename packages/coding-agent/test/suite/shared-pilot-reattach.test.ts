@@ -68,7 +68,7 @@ describe("shared pilot reattach: detach and reattach lose no entry", () => {
 		await new Promise((resolve) => setTimeout(resolve, 300));
 		socket.write(frame("d", "while detached\r"));
 		await waitUntil(() => readFileSync(file, "utf8").includes("echo: while detached"), "the detached turn on disk");
-		expect(painted.join("")).toContain("while detached");
+		await waitUntil(() => painted.join("").includes("while detached"), "the detached turn on the second relay");
 		socket.destroy();
 		await waitUntil(async () => (await host.status()).seats[0]?.attached === false, "the host to detach again");
 		const ids1 = entryIds(file);

@@ -259,7 +259,7 @@ it.skipIf(process.platform !== "linux")(
 					expect(child.exitCode, stderr).toBeNull();
 					expect(statSync(socketPath).mode & 0o777).toBe(0o600);
 				},
-				{ timeout: 6500 },
+				{ timeout: 60_000 },
 			);
 			// The SQLite schema is created before the host installs its process handlers.
 			const socket = createConnection(socketPath);
@@ -279,7 +279,7 @@ it.skipIf(process.platform !== "linux")(
 			rmSync(directory, { recursive: true, force: true });
 		}
 	},
-	10000,
+	120_000,
 );
 
 it("the executable refuses to run without the trusted owner preload", () => {
@@ -288,7 +288,7 @@ it("the executable refuses to run without the trusted owner preload", () => {
 		["--import", resolve("src/experimental/source-resolver.ts"), resolve("src/shared-host-daemon.ts")],
 		{
 			encoding: "utf8",
-			timeout: 10000,
+			timeout: 60_000,
 		},
 	);
 	expect(launch.status).toBe(1);

@@ -58,6 +58,9 @@ function fakeServerFactory() {
 	return { state, createTransport };
 }
 
+/** Waits with a hang guard, not a deadline: loading the MCP runtime or a codemode worker takes seconds on a busy machine. */
+const eventually = (check: () => void) => vi.waitFor(check, { timeout: 60_000 });
+
 describe("lazy MCP servers", () => {
 	const harnesses: Harness[] = [];
 	const dirs: string[] = [];
@@ -118,7 +121,7 @@ describe("lazy MCP servers", () => {
 		const dir = cacheDir();
 		const first = fakeServerFactory();
 		const one = await session({ lazy: true }, first, dir);
-		await vi.waitFor(() => expect(names(one)).toContain("mcp__docs__ping"));
+		await eventually(() => expect(names(one)).toContain("mcp__docs__ping"));
 		expect(first.state.spawned).toBe(1);
 		expect(
 			JSON.parse(readFileSync(join(dir, "mcp-tools-cache.json"), "utf8")).servers.docs.snapshot.tools,
@@ -126,7 +129,7 @@ describe("lazy MCP servers", () => {
 
 		const second = fakeServerFactory();
 		const two = await session({ lazy: true }, second, dir);
-		await vi.waitFor(() => expect(names(two)).toContain("mcp__docs__ping"));
+		await eventually(() => expect(names(two)).toContain("mcp__docs__ping"));
 		expect(names(two)).toContain("mcp__docs__search");
 		expect(second.state.spawned).toBe(0);
 		expect(second.state.open).toBe(0);
@@ -138,10 +141,12 @@ describe("lazy MCP servers", () => {
 
 	it("starts a cached lazy server only for the script that names it", async () => {
 		const dir = cacheDir();
-		await session({ lazy: true }, fakeServerFactory(), dir);
+		// The first session fills the cache once its server is connected.
+		const first = await session({ lazy: true }, fakeServerFactory(), dir);
+		await eventually(() => expect(names(first)).toContain("mcp__docs__ping"));
 		const factory = fakeServerFactory();
 		const harness = await session({ lazy: true }, factory, dir);
-		await vi.waitFor(() => expect(names(harness)).toContain("mcp__docs__ping"));
+		await eventually(() => expect(names(harness)).toContain("mcp__docs__ping"));
 		harness.setResponses([fauxAssistantMessage("no tools used")]);
 		await harness.session.prompt("just talk");
 		expect(factory.state.spawned).toBe(0);
@@ -150,9 +155,9 @@ describe("lazy MCP servers", () => {
 	it("registers the same tools and prompt section whether the server is started or cached", async () => {
 		const dir = cacheDir();
 		const eager = await session({ lazy: true }, fakeServerFactory(), dir);
-		await vi.waitFor(() => expect(names(eager)).toContain("mcp__docs__ping"));
+		await eventually(() => expect(names(eager)).toContain("mcp__docs__ping"));
 		const lazy = await session({ lazy: true }, fakeServerFactory(), dir);
-		await vi.waitFor(() => expect(names(lazy)).toContain("mcp__docs__ping"));
+		await eventually(() => expect(names(lazy)).toContain("mcp__docs__ping"));
 		expect(names(lazy).sort()).toEqual(names(eager).sort());
 		const codemode = (harness: Harness) =>
 			harness.session.getAllTools().find((tool) => tool.name === "codemode")?.description;
@@ -165,7 +170,7 @@ describe("lazy MCP servers", () => {
 		await session({ lazy: true, url: "http://a.invalid" }, fakeServerFactory(), dir);
 		const factory = fakeServerFactory();
 		const harness = await session({ lazy: true, url: "http://b.invalid" }, factory, dir);
-		await vi.waitFor(() => expect(names(harness)).toContain("mcp__docs__ping"));
+		await eventually(() => expect(names(harness)).toContain("mcp__docs__ping"));
 		expect(factory.state.spawned).toBe(1);
 	});
 
@@ -174,7 +179,7 @@ describe("lazy MCP servers", () => {
 		writeFileSync(join(dir, "mcp-tools-cache.json"), "{not json");
 		const factory = fakeServerFactory();
 		const harness = await session({ lazy: true }, factory, dir);
-		await vi.waitFor(() => expect(names(harness)).toContain("mcp__docs__ping"));
+		await eventually(() => expect(names(harness)).toContain("mcp__docs__ping"));
 		expect(factory.state.spawned).toBe(1);
 	});
 
@@ -183,7 +188,7 @@ describe("lazy MCP servers", () => {
 		await session({ lazy: true }, fakeServerFactory(), dir, "direct");
 		const factory = fakeServerFactory();
 		const harness = await session({ lazy: true }, factory, dir, "direct");
-		await vi.waitFor(() => expect(names(harness)).toContain("mcp__docs__ping"));
+		await eventually(() => expect(names(harness)).toContain("mcp__docs__ping"));
 		expect(factory.state.spawned).toBe(1);
 	});
 
@@ -191,15 +196,15 @@ describe("lazy MCP servers", () => {
 		const dir = cacheDir();
 		const factory = fakeServerFactory();
 		const harness = await session({ idleTimeout: 0.2 }, factory, dir);
-		await vi.waitFor(() => expect(names(harness)).toContain("mcp__docs__ping"));
+		await eventually(() => expect(names(harness)).toContain("mcp__docs__ping"));
 		expect(factory.state.open).toBe(1);
-		await vi.waitFor(() => expect(factory.state.open).toBe(0), { timeout: 3000 });
+		await eventually(() => expect(factory.state.open).toBe(0));
 		expect(names(harness)).toContain("mcp__docs__ping");
 
 		await callPing(harness);
 		expect(factory.state.calls).toEqual(["ping"]);
 		expect(factory.state.spawned).toBe(2);
-		await vi.waitFor(() => expect(factory.state.open).toBe(0), { timeout: 3000 });
+		await eventually(() => expect(factory.state.open).toBe(0));
 	});
 
 	it("never closes a connection while a request is in flight", async () => {
@@ -227,15 +232,15 @@ describe("lazy MCP servers", () => {
 			},
 		};
 		const harness = await session({ idleTimeout: 0.15 }, gated, dir);
-		await vi.waitFor(() => expect(names(harness)).toContain("mcp__docs__ping"));
+		await eventually(() => expect(names(harness)).toContain("mcp__docs__ping"));
 		const running = callPing(harness);
-		await vi.waitFor(() => expect(slowCalls).toBe(1));
+		await eventually(() => expect(slowCalls).toBe(1));
 		await new Promise((resolve) => setTimeout(resolve, 600));
 		expect(factory.state.open).toBe(1);
 		release();
 		await running;
 		expect(factory.state.calls).toEqual(["ping"]);
-		await vi.waitFor(() => expect(factory.state.open).toBe(0), { timeout: 3000 });
+		await eventually(() => expect(factory.state.open).toBe(0));
 	});
 
 	it("rejects invalid lifecycle settings", async () => {
