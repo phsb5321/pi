@@ -1075,6 +1075,8 @@ export class Editor implements Component, Focusable {
 	}
 
 	restoreDraft(snapshot: EditorSnapshot): void {
+		// Replaced text did not come from the completion that removed a trigger (see removedTrigger).
+		this.removedTrigger = undefined;
 		this.undoStack.clear();
 		this.state = { ...snapshot.state, lines: [...snapshot.state.lines] };
 		this.pastes = new Map(snapshot.pastes);

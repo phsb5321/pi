@@ -2675,6 +2675,12 @@ describe("Editor component", () => {
 				},
 				// Text replaced from outside (Ctrl+G, a dialog restoring the draft).
 				(editor: Editor) => editor.setText("src/"),
+				// The draft of another pane on the same shared session.
+				(editor: Editor) => {
+					const other = create().editor;
+					other.setText("src/");
+					editor.restoreDraft(other.snapshotDraft());
+				},
 				// History: the same prompt recalled.
 				(editor: Editor) => {
 					editor.addToHistory("src/");
