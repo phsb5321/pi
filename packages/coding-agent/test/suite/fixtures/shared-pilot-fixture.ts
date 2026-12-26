@@ -242,13 +242,13 @@ export async function openProbePanes(
 			extensions: "launcher",
 			extensionPaths: [join(PACKAGE_ROOT, "test", "suite", "fixtures", extension)],
 		},
-		{ [receiptVariable]: receiptPath },
+		// An extension of a seat must not see this one.
+		{ [receiptVariable]: join(root, "host-environment.txt") },
 	);
 	onFinish(host.stop);
 	const attach = async (name: string, id: string, cwd: string) => {
-		const pane = new Pane(relayArgs(host.socketPath, sessionFileFor(seat, id)), seat.env({ RAM29_SEAT: name }), {
-			cwd,
-		});
+		const env = seat.env({ RAM29_SEAT: name, [receiptVariable]: receiptPath });
+		const pane = new Pane(relayArgs(host.socketPath, sessionFileFor(seat, id)), env, { cwd });
 		onFinish(() => pane.close());
 		await pane.waitFor(ATTACHED);
 		return pane;

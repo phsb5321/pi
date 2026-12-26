@@ -45,6 +45,7 @@ const MAX_FIRST_LINE_BYTES = 4 * 1024 * 1024;
 const HELLO_TIMEOUT_MS = 5000;
 const OPEN = "open ";
 const STATUS = "status";
+const RELEASE = "release ";
 
 /** Most the host queues for one relay. Past it, output is dropped until the relay reads again (F3). */
 export const MAX_QUEUED_BYTES = 256 * 1024;
@@ -66,6 +67,8 @@ export interface SharedSocketServerOptions {
 	grantTtlMs?: number;
 	/** Seats the pane that sent this open request. Throws to refuse; the message reaches the pane. */
 	open?: (request: unknown) => Promise<{ readonly grantFile: string }>;
+	/** Lets go of the session that this request names. Throws to refuse; the message is the reason. */
+	release?: (request: unknown) => Promise<void>;
 	/** Answers a `status` request with one JSON line. */
 	status?: () => unknown;
 	/** A grant was used: the pane attached, or the host refused the attach. */
@@ -291,7 +294,7 @@ export class SharedSocketServer {
 		}
 	}
 
-	/** One control line: a pane asks for a seat, or a probe asks for the status. */
+	/** One control line: a pane asks for a seat, a probe asks for the status, or an operator takes a session back. */
 	private control(socket: Socket, line: string): void {
 		const reply = (text: string) => {
 			if (!socket.destroyed) socket.end(`${text}\n`);
@@ -302,21 +305,25 @@ export class SharedSocketServer {
 			);
 			return;
 		}
-		if (!this.options.open) {
-			reply("refused this host does not seat panes");
-			return;
-		}
+		const verb = line.startsWith(RELEASE) ? "release" : "open";
+		const { open, release } = this.options;
+		const answer = (request: unknown): Promise<string> | undefined =>
+			verb === "release"
+				? release?.(request).then(() => "ok")
+				: open?.(request).then(({ grantFile }) => `ok ${grantFile}`);
 		let request: unknown;
 		try {
-			request = JSON.parse(line.slice(OPEN.length));
+			request = JSON.parse(line.slice(verb.length + 1));
 		} catch {
-			reply("refused malformed open request");
+			reply(`refused malformed ${verb} request`);
 			return;
 		}
-		this.options.open(request).then(
-			({ grantFile }) => reply(`ok ${grantFile}`),
-			(error: unknown) => reply(`refused ${error instanceof Error ? error.message : "open failed"}`),
-		);
+		const answered = answer(request);
+		if (!answered) reply("refused this host does not seat panes");
+		else
+			answered.then(reply, (error: unknown) =>
+				reply(`refused ${error instanceof Error ? error.message : `${verb} failed`}`),
+			);
 	}
 
 	private accept(socket: Socket): void {
@@ -426,7 +433,7 @@ export class SharedSocketServer {
 				clearTimeout(helloTimer);
 				const line = pending.subarray(0, end).toString("utf8");
 				pending = pending.subarray(end + 1);
-				if (line.startsWith(OPEN) || line === STATUS) {
+				if (line.startsWith(OPEN) || line.startsWith(RELEASE) || line === STATUS) {
 					this.control(socket, line);
 					return;
 				}

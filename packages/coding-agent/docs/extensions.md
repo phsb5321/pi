@@ -255,7 +255,7 @@ Extension factories may run in invocations that never start a session. Do not st
 
 Defer background resource startup until `session_start` or the command/tool/event that needs the resource. Register an idempotent `session_shutdown` handler to close any session-scoped resources you start.
 
-In a shared host (`pi shared-host`) one process runs the sessions of many panes. Each session has its own copy of your extension's modules, and there `process.env`, `process.cwd()` and the default environment and directory of child processes are those of the session's pane. `process.exit()` throws, because it would end every session. `globalThis` is shared by all of them, so do not keep a session's state there.
+In a shared host (`pi shared-host`) one process runs the sessions of many panes. Each session has its own copy of your extension's modules, and there `process.env`, `process.cwd()` and the default environment and directory of child processes are those of the session's pane. `process.exit()` throws, because it would end every session. `globalThis` is shared by all of them, so do not keep a session's state there. When its pane is gone and nothing runs, the session gets `session_shutdown` with `reason: "quit"`, as a standalone pi does.
 
 ### Extension Styles
 

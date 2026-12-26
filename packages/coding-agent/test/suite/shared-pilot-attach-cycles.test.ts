@@ -341,11 +341,11 @@ function processesMatching(needle: string): number[] {
 // A host with an inspector and the reload receipt path in its environment
 // ---------------------------------------------------------------------------------------------
 
-async function startCycleHost(seat: Seat, extraEnv: Record<string, string>) {
+async function startCycleHost(seat: Seat) {
 	const socketPath = join(seat.socketDir, "host.sock");
 	const start = pi(
 		hostArgs(seat, { faux: true, extensions: "launcher", extensionPaths: [RELOAD_EXTENSION] }),
-		seat.env({ ...extraEnv, NODE_OPTIONS: "--inspect=0" }),
+		seat.env({ NODE_OPTIONS: "--inspect=0" }),
 		seat.cwd,
 	);
 	if (start.code !== 0) throw new Error(`pi shared-host exited ${start.code}:\n${start.stdout}${start.stderr}`);
@@ -398,7 +398,7 @@ describe("shared pilot attach cycles: attach, turn, reload and detach retain not
 		const seat = makeSeat(root, "a");
 		const file = sessionFileFor(seat, "66666666-6666-4666-8666-666666666666");
 		const receiptPath = join(root, "session-start-receipts.txt");
-		const host = await startCycleHost(seat, { RAM29_RECEIPT: receiptPath });
+		const host = await startCycleHost(seat);
 		cleanups.push(() => host.stop());
 		// The fixture records `cmd:reload` from its own command handler and `event:<reason>` from the
 		// host's session_start, so the two are counted separately.
@@ -422,7 +422,8 @@ describe("shared pilot attach cycles: attach, turn, reload and detach retain not
 
 		for (let cycle = 1; cycle <= CYCLES; cycle++) {
 			const started = Date.now();
-			const pane = new Pane(relayArgs(host.socketPath, file), seat.env({}), { cwd: seat.cwd });
+			const env = seat.env({ RAM29_RECEIPT: receiptPath });
+			const pane = new Pane(relayArgs(host.socketPath, file), env, { cwd: seat.cwd });
 			cleanups.push(() => pane.close());
 			await pane.waitFor(ATTACHED);
 			if (cycle === 1) {

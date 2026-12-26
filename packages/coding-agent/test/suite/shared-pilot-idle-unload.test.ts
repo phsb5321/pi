@@ -6,6 +6,7 @@
  * and the extensions are the product's own; only the provider is synthetic.
  */
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import { join } from "node:path";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
@@ -88,7 +89,8 @@ describe("shared pilot host: idle sessions are unloaded", () => {
 		/** The text of every message that the provider got, per call. */
 		const requests: string[][] = [];
 		const loaded: WeakRef<AgentSession>[] = [];
-		const contexts: SharedClientContext[] = [];
+		/** Weak: a context leads to its session, and a test asks whether a session has left the memory. */
+		const contexts: WeakRef<SharedClientContext>[] = [];
 		const loads = { now: 0, most: 0 };
 		const host = await startPilotHost({
 			sessionsDir: at("sessions"),
@@ -108,7 +110,7 @@ describe("shared pilot host: idle sessions are unloaded", () => {
 						try {
 							const session = await inner.create(context);
 							loaded.push(new WeakRef(session));
-							contexts.push(context);
+							contexts.push(new WeakRef(context));
 							return session;
 						} finally {
 							loads.now--;
@@ -130,7 +132,9 @@ describe("shared pilot host: idle sessions are unloaded", () => {
 				}
 			};
 			const grant = () => host.opener.open({ sessionFile, cwd: at("cwd"), env: { SEAT: name } });
-			return { sessionFile, attach, grant, pane: await attach(), context: contexts.at(-1)! };
+			const pane = await attach();
+			// A seat that comes back unloaded has none yet.
+			return { sessionFile, attach, grant, pane, context: contexts.at(-1)?.deref() as SharedClientContext };
 		};
 		/** The session that is loaded now. */
 		const session = () => loaded.at(-1)!.deref()!;
@@ -243,6 +247,68 @@ describe("shared pilot host: idle sessions are unloaded", () => {
 		expect(await sessions.evictIdle()).toBe(1);
 		await pane.prompt("fourth");
 		expect(session().getActiveToolNames()).toEqual(["read"]);
+	});
+
+	it("lets go of a seat whose pane is gone, once its turn is done, and opens it again from the file", async () => {
+		const { host, probe, loaded, open, requests } = await start({ unloadAfterMs: 0, paneGoneMs: 50 });
+		const seats = () => (host.status() as { seats: unknown[] }).seats.length;
+		// In its own function, so that this test does not hold the pane, which leads to the session.
+		const { attach, sessionFile } = await (async () => {
+			const { pane, attach, sessionFile } = await open("a");
+			await pane.prompt("first");
+			// Longer than the limit, but the pane is there.
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			expect(seats()).toBe(1);
+
+			const running = pane.prompt("slow");
+			pane.detach();
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			expect(seats()).toBe(1);
+			await running.catch(() => undefined);
+			return { attach, sessionFile };
+		})();
+		await vi.waitFor(() => expect(seats()).toBe(0), 10_000);
+		expect(probe.events).toEqual(["start:startup", "stop:quit"]);
+		expect(readFileSync(sessionFile, "utf8")).toContain("echo: slow");
+		await vi.waitFor(() => {
+			gc();
+			// Not `toBeUndefined` on the session: a failure would print all of it.
+			expect(loaded[0].deref() === undefined).toBe(true);
+		}, 10_000);
+
+		const again = await attach();
+		await again.prompt("second");
+		expect(requests.at(-1)).toEqual(expect.arrayContaining(["first", "echo: slow", "second"]));
+	});
+
+	it("gives a session back on request, but not while a pane is attached", async () => {
+		const { host, open } = await start({ unloadAfterMs: 0 });
+		const ask = (line: string) =>
+			new Promise<string>((resolve, reject) => {
+				let text = "";
+				const socket = connect(host.socketPath, () => socket.write(`${line}\n`));
+				socket.on("data", (chunk) => {
+					text += chunk;
+				});
+				socket.on("end", () => resolve(text.trim()));
+				socket.on("error", reject);
+			});
+		const { pane, sessionFile, attach } = await open("a");
+		await pane.prompt("first");
+		const release = `release ${JSON.stringify({ sessionFile })}`;
+		expect(await ask(release)).toBe("refused a pane is attached");
+		pane.detach();
+		// A pane that asks during the release waits for it and gets a new seat.
+		const [answer, again] = await Promise.all([ask(release), new Promise((r) => setTimeout(r, 5)).then(attach)]);
+		expect(answer).toMatch(/^ok$|^refused a pane is /);
+		await again.prompt("second");
+		again.detach();
+		expect(await ask(release)).toBe("ok");
+		expect((host.status() as { seats: unknown[] }).seats).toEqual([]);
+		// It is not here any more, which is what the caller wants.
+		expect(await ask(release)).toBe("ok");
+		expect(await ask("release {}")).toBe("refused release request needs sessionFile");
+		expect(await ask("release x")).toBe("refused malformed release request");
 	});
 
 	it("never unloads a running turn, and takes input that arrives during an unload", async () => {

@@ -189,6 +189,7 @@ describe("shared pilot provider fence: a seat reaches a provider only under its 
 			{ sessionsDir: s.root, plan: (input) => planPilotSession(input, s.deps) },
 			{
 				isAttached: () => false,
+				releaseIdle: async () => undefined,
 				async register(registration) {
 					const session = await registration.open({ ...s.context, clientId: registration.clientId });
 					await session.dispose();

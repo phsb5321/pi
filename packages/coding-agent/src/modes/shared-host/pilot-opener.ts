@@ -74,7 +74,7 @@ function inside(root: string, path: string): boolean {
 	return path === root || path.startsWith(root + sep);
 }
 
-type RegistrationHost = Pick<SharedSessionHost, "register" | "isAttached">;
+type RegistrationHost = Pick<SharedSessionHost, "register" | "isAttached" | "releaseIdle">;
 
 export class PilotOpener {
 	/** Real path of the directory this host serves. */
@@ -82,7 +82,8 @@ export class PilotOpener {
 	private readonly options: PilotOpenerOptions;
 	private readonly host: RegistrationHost;
 	private readonly seats = new Map<string, { seat: PilotSeat; secret: string; plan: PilotSeatPlan }>();
-	private readonly opening = new Map<string, Promise<PilotSeat>>();
+	/** Files that are being opened or let go. A pane that names one waits for the outcome. */
+	private readonly opening = new Map<string, Promise<unknown>>();
 	/** Seats whose grant is out with a pane that has not attached yet. */
 	private readonly claims = new Set<string>();
 	private closed = false;
@@ -164,6 +165,29 @@ export class PilotOpener {
 		const registered = this.seats.get(file);
 		if (!registered) throw new Error(`Seat for ${file} was not registered`);
 		return { clientId: registered.seat.clientId, secret: registered.secret };
+	}
+
+	/**
+	 * Lets go of a session that has no pane and nothing left to do: its memory is freed, and a standalone pi can open the
+	 * file. Resolves to undefined, also when this host does not have the session, or to the reason why it stays.
+	 */
+	async letGo(sessionFile: string): Promise<string | undefined> {
+		const { file } = this.resolve(sessionFile);
+		await this.opening.get(file)?.catch(() => undefined);
+		const hosted = this.seats.get(file);
+		if (!hosted) return undefined;
+		const { clientId } = hosted.seat;
+		if (this.claims.has(clientId)) return "a pane is about to be attached";
+		const going = this.host.releaseIdle(clientId).then((held) => {
+			if (held === undefined) this.seats.delete(file);
+			return held;
+		});
+		this.opening.set(file, going);
+		try {
+			return await going;
+		} finally {
+			this.opening.delete(file);
+		}
 	}
 
 	close(): void {

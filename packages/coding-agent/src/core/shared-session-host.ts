@@ -814,6 +814,18 @@ export class SharedSessionHost {
 	}
 
 	/**
+	 * Releases a client that has no pane and nothing left to do, as a standalone pi ends with its pane.
+	 * Resolves to undefined, or to the reason why the client stays.
+	 */
+	async releaseIdle(clientId: string): Promise<string | undefined> {
+		const hosted = this.clients.get(clientId);
+		if (!hosted) return undefined;
+		const held = hosted.current ? "a pane is attached" : (this.heldBy(clientId) ?? hosted.session.unrecordedState);
+		if (held === undefined) await this.releaseClient(clientId, hosted);
+		return held;
+	}
+
+	/**
 	 * The one release of a client. `releasing` is set synchronously, before the first await, so an attach or a second release that
 	 * arrives while this one waits sees it. The promise is kept when it rejects: the client stays RELEASING (never attachable
 	 * again) and every caller gets that same outcome. The host does not retry a failed release.

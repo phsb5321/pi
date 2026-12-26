@@ -35,6 +35,9 @@
  * A pane that comes back after a restart of the host asks for an unloaded seat (`unloaded: true`), so a host
  * with many seats starts at once instead of loading them all.
  *
+ * A seat without a pane: its session goes on until it has nothing left to do, and is let go 5 minutes after the pane went.
+ * A `release` request does the same at once, so that a standalone pi can open the file.
+ *
  * A pane sends no flags. Its launcher exports them in `PI_SEAT_ARGS` (see `seatFlags`).
  *
  * ponytail: there is no transcript lock against a standalone Pi on the same file.
@@ -166,6 +169,8 @@ export interface PilotHostOptions {
 	 * longer than this before it kills the host.
 	 */
 	readonly drainMs?: number;
+	/** How long a seat stays after its pane is gone, once it has nothing left to do. Default 5 minutes. */
+	readonly paneGoneMs?: number;
 	readonly log?: (line: string) => void;
 }
 
@@ -175,6 +180,8 @@ const DEFAULT_MAX_LOADED = 64;
 const MAX_LOADING = 2;
 /** How often idle sessions are looked for, at most. */
 const UNLOAD_SWEEP_MS = 30_000;
+/** Long enough for a relay that reconnects or a pane that is restored; without an end, every closed pane would cost memory. */
+const DEFAULT_PANE_GONE_MS = 5 * 60_000;
 
 export interface PilotHost {
 	readonly socketPath: string;
@@ -590,6 +597,28 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 			},
 			Math.min(unloadAfterMs, UNLOAD_SWEEP_MS),
 		).unref();
+	const paneGoneMs = options.paneGoneMs ?? DEFAULT_PANE_GONE_MS;
+	/** Since when each seat has no pane. */
+	const gone = new Map<string, number>();
+	const letGo = setInterval(
+		async () => {
+			for (const { sessionFile, clientId, attached } of opener.list()) {
+				const since = gone.get(sessionFile) ?? Date.now();
+				if (attached) gone.delete(sessionFile);
+				else gone.set(sessionFile, since);
+				if (attached || Date.now() - since < paneGoneMs) continue;
+				try {
+					// A seat that still works is asked again on the next round.
+					if ((await opener.letGo(sessionFile)) !== undefined) continue;
+					gone.delete(sessionFile);
+					log(`let go of ${clientId}: its pane is gone`);
+				} catch (error) {
+					log(`${clientId}: ${error instanceof Error ? error.message : String(error)}`);
+				}
+			}
+		},
+		Math.min(paneGoneMs, UNLOAD_SWEEP_MS),
+	).unref();
 	let server: SharedSocketServer | undefined;
 	server = await SharedSocketServer.listen({
 		host,
@@ -604,6 +633,12 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 			const issued = server?.issueGrant(credentials);
 			if (!issued) throw new Error("Shared host is closing");
 			return { grantFile: issued };
+		},
+		release: async (request) => {
+			const { sessionFile } = (request ?? {}) as Record<string, unknown>;
+			if (typeof sessionFile !== "string") throw new Error("release request needs sessionFile");
+			const held = await opener.letGo(sessionFile);
+			if (held !== undefined) throw new Error(held);
 		},
 	});
 	log(
@@ -620,6 +655,7 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 		status,
 		close: async () => {
 			clearInterval(sweep);
+			clearInterval(letGo);
 			opener.close();
 			// Before `closing`: from then on a request is refused, and the refusal would be saved as the end of the turn.
 			await turns.drain(options.drainMs ?? DEFAULT_DRAIN_MS);
