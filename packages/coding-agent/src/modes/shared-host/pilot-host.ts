@@ -12,8 +12,9 @@
  * socket server seats panes and renders their screens.
  *
  * The session's environment comes from the pane that opened it, through `runtime.sessionEnv`: extension
- * contexts, the shell tools, MCP servers, key commands and output files all start from it. The rest of this
- * process (Node, settings, the extension modules per cwd) is the host's.
+ * contexts, the shell tools, MCP servers, key commands and output files all start from it. The seat's extension
+ * modules see it, and the seat's directory, as their `process` (`core/extensions/seat-process.ts`). The rest of
+ * this process (Node, settings) is the host's.
  *
  * Provider authority: this host has none of its own. A trusted owner preload configures one
  * `PilotSeatBindingResolver`; without it the host does not start. For the canonical seat identity that
@@ -24,9 +25,8 @@
  * the existing shared invocation fence to the assigned model, which rechecks that seat's authority at
  * preparation and immediately before the invocation.
  *
- * Extensions: the host loads the launcher's `--extension` paths and the built-ins, never the user's
- * extensions directory. Whether that set is safe for several sessions in one process is an open
- * question (evidence/MOBILIZE-20261204/EXT-GLOBALS/AUDIT.md); the pilot says so instead of guessing.
+ * Extensions: a seat loads what a standalone pi loads for the same pane. Every seat evaluates its own copy of each
+ * module, so module state is never shared. What an extension puts on `globalThis` still is.
  *
  * Idle seats: a session that nobody used for `unloadAfterMs` is unloaded and loaded again on the next input
  * (`SessionLru`). The seat, its grant, its environment, its scratch root and the pane's screen and draft stay in
@@ -71,7 +71,10 @@ import { HostedInterface } from "./hosted-interface.ts";
 import { PilotOpener, type PilotOpenRequest, type PilotSessionPlan } from "./pilot-opener.ts";
 import { SharedSocketServer } from "./socket-server.ts";
 
-/** `launcher`: the launcher's `--extension` paths and the built-ins. `builtin`: the built-ins only. */
+/**
+ * `launcher`: what a standalone pi loads for the same pane: the launcher's `--extension` paths, the extensions of the
+ * agent directory and of a trusted project, and the built-ins. `builtin`: the built-ins only.
+ */
 export type PilotExtensionSet = "launcher" | "builtin";
 
 /** The canonical identity of a seat, produced by the admitted open path (never by the caller). */
@@ -141,7 +144,7 @@ export interface PilotHostOptions {
 	readonly agentDir?: string;
 	/** Default `launcher`. */
 	readonly extensions?: PilotExtensionSet;
-	/** The launcher's `--extension` paths. */
+	/** Extensions for every seat of this host, on top of what each seat's launcher asks for. */
 	readonly extensionPaths?: readonly string[];
 	/** Registers the `faux` provider with the models `echo` and `tool`. Test suites only. */
 	readonly faux?: boolean;
@@ -248,15 +251,15 @@ function parseModel(model: string | undefined): { provider: string; id: string; 
 /**
  * The launcher's flags for one seat. A pane runs only the relay, which sends no flags, so its launcher exports
  * them as a JSON array in `PI_SEAT_ARGS`. Only the flags returned here count: the model comes from the owner's
- * assignment and the extensions from the host's own command line.
+ * assignment. A second list of extensions, on the host's command line, had lost more than 30 files of a normal seat.
  */
 function seatFlags(env: Readonly<Record<string, string>>) {
 	if (!env.PI_SEAT_ARGS) return {};
 	const args: unknown = JSON.parse(env.PI_SEAT_ARGS);
 	if (!Array.isArray(args) || !args.every((arg) => typeof arg === "string"))
 		throw new Error("PI_SEAT_ARGS must be a JSON array of strings");
-	const { skills, noSkills, appendSystemPrompt, excludeTools } = parseArgs(args);
-	return { skills, noSkills, appendSystemPrompt, excludeTools };
+	const { skills, noSkills, appendSystemPrompt, excludeTools, extensions, noExtensions } = parseArgs(args);
+	return { skills, noSkills, appendSystemPrompt, excludeTools, extensions, noExtensions };
 }
 
 /** Opens the file like the standalone `--session <file>`: the header keeps its id and cwd. */
@@ -340,10 +343,14 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 			const manager = sessionManager ?? SessionManager.open(identity.sessionFile);
 			sessionManager = undefined;
 			const flags = seatFlags(context.env);
-			// Nobody can answer a trust question here: an undecided project stays untrusted, as in print mode.
+			// Nobody can answer a trust question here. Without a decision the user's default counts, and "ask" means no.
+			const untrusted = SettingsManager.create(cwd, deps.agentDir, { projectTrusted: false });
 			const projectTrusted =
-				new ProjectTrustStore(deps.agentDir).get(cwd) ?? !hasTrustRequiringProjectResources(cwd);
-			const settingsManager = SettingsManager.create(cwd, deps.agentDir, { projectTrusted });
+				new ProjectTrustStore(deps.agentDir).get(cwd) ??
+				(!hasTrustRequiringProjectResources(cwd) || untrusted.getDefaultProjectTrust() === "always");
+			const settingsManager = projectTrusted
+				? SettingsManager.create(cwd, deps.agentDir, { projectTrusted })
+				: untrusted;
 			const binding = await resolveBinding(requestedModel);
 			// An unload changes nothing about the seat: another assignment needs a new open, as for a resident one.
 			checkOwner?.(binding);
@@ -382,19 +389,20 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 				agentDir: deps.agentDir,
 				settingsManager,
 				extensionFactories: builtInExtensions,
-				// Discovery is off, and it is discovery that finds the built-ins, so name them.
-				noExtensions: true,
-				additionalExtensionPaths: [
-					...(deps.extensions === "builtin" ? [] : deps.extensionPaths),
-					...builtInExtensions.map(({ name }) => `${BUILTIN_PATH_PREFIX}${name}`),
-				],
+				extensionSeat: { cwd, env: context.env },
+				...(deps.extensions === "builtin"
+					? {
+							// Without discovery nothing finds the built-ins, so name them.
+							noExtensions: true,
+							additionalExtensionPaths: builtInExtensions.map(({ name }) => `${BUILTIN_PATH_PREFIX}${name}`),
+						}
+					: {
+							noExtensions: flags.noExtensions,
+							additionalExtensionPaths: [...deps.extensionPaths, ...(flags.extensions ?? [])],
+						}),
 				additionalSkillPaths: flags.skills,
 				noSkills: flags.noSkills,
 				appendSystemPrompt: flags.appendSystemPrompt,
-				extensionsOverride: (result) => {
-					result.runtime.sessionEnv = context.env;
-					return result;
-				},
 			});
 			await loader.reload();
 			const { session } = await createAgentSession({

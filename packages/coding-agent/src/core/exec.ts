@@ -51,6 +51,8 @@ export async function execCommand(
 	args: string[],
 	cwd: string,
 	options?: ExecOptions,
+	/** Default: this process's environment. A shared host passes the environment of the seat's pane. */
+	env?: Readonly<NodeJS.ProcessEnv>,
 ): Promise<ExecResult> {
 	const maxBuffer = options?.maxBuffer ?? DEFAULT_EXEC_MAX_BUFFER;
 	if (!Number.isInteger(maxBuffer) || maxBuffer < 0 || maxBuffer > bufferConstants.MAX_STRING_LENGTH) {
@@ -59,6 +61,7 @@ export async function execCommand(
 
 	const proc = spawn(command, args, {
 		cwd,
+		env,
 		shell: false,
 		stdio: ["ignore", "pipe", "pipe"],
 	});

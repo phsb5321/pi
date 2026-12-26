@@ -27,6 +27,7 @@ import {
 } from "../source-info.ts";
 import { time } from "../timings.ts";
 import type { ModelRouteRequest, VirtualModelDefinition } from "../virtual-models.ts";
+import { createSeatScope, type ExtensionSeat, SEAT_PROLOGUE, type SeatScope } from "./seat-process.ts";
 import type {
 	EntryRenderer,
 	Extension,
@@ -49,6 +50,9 @@ import type {
 } from "./types.ts";
 
 const require = createRequire(import.meta.url);
+
+/** An extension with its own top-level `process` keeps it. */
+const DECLARES_PROCESS = /^\s*(?:const|let|class|function)\s+process\b/m;
 
 /**
  * jiti's transpile cache. A standalone Pi leaves it at jiti's default (`os.tmpdir()/jiti`, or off when JITI_FS_CACHE / JITI_CACHE say
@@ -76,7 +80,8 @@ const transpiled = new Map<string, { readonly source: string; readonly code: str
 
 /**
  * A shared host transpiles an extension file once, not once per session and per load. Only the text is shared: jiti still evaluates
- * the module for every load, so each session has its own module state, and V8 keeps one compiled copy of equal text.
+ * the module for every load, so each session has its own module state, and V8 keeps one compiled copy of equal text. The prologue
+ * is the same text for every seat too; it finds the seat when the module is evaluated.
  */
 function transpileOnce(transpile: (options: Parameters<JitiTransform>[0]) => string): JitiTransform {
 	return (options) => {
@@ -85,7 +90,8 @@ function transpileOnce(transpile: (options: Parameters<JitiTransform>[0]) => str
 		const hash = createHash("sha256").update(source).digest("hex");
 		let entry = transpiled.get(key);
 		if (entry?.source !== hash) {
-			entry = { source: hash, code: transpile(options) };
+			const code = transpile(options);
+			entry = { source: hash, code: DECLARES_PROCESS.test(code) ? code : SEAT_PROLOGUE + code };
 			transpiled.set(key, entry);
 		}
 		return { code: entry.code };
@@ -486,7 +492,7 @@ function createExtensionAPI(
 
 		exec(command: string, args: string[], options?: ExecOptions) {
 			assertActive();
-			return execCommand(command, args, options?.cwd ?? cwd, options);
+			return execCommand(command, args, options?.cwd ?? cwd, options, runtime.sessionEnv);
 		},
 
 		getActiveTools(): string[] {
@@ -663,7 +669,7 @@ function isCurrentCacheToken(cacheToken: ExtensionCacheToken | undefined): cache
 	);
 }
 
-async function loadExtensionModule(extensionPath: string, cacheToken?: ExtensionCacheToken) {
+async function loadExtensionModule(extensionPath: string, cacheToken?: ExtensionCacheToken, seat?: SeatScope) {
 	if (isCurrentCacheToken(cacheToken)) {
 		const cachedFactory = extensionCache.get(extensionPath);
 		if (cachedFactory) {
@@ -680,11 +686,17 @@ async function loadExtensionModule(extensionPath: string, cacheToken?: Extension
 		: isTypeScriptSourceRuntime
 			? { virtualModules: await getVirtualModules(), tsconfigPaths: true }
 			: { alias: getAliases() };
-	const options = { moduleCache: false, ...extensionTranspileCacheOption(), ...resolutionOptions };
+	const options = {
+		moduleCache: false,
+		...extensionTranspileCacheOption(),
+		...(seat ? { fsCache: false } : {}),
+		...resolutionOptions,
+	};
 	const jiti = createJitiImpl(import.meta.url, {
 		...options,
+		...(seat ? { seat } : {}),
 		// On a miss a plain instance transpiles, with jiti's own transform.
-		...(transpileCacheOff
+		...(transpileCacheOff || seat
 			? { transform: transpileOnce((missing) => createJitiImpl(import.meta.url, options).transform(missing)) }
 			: {}),
 	});
@@ -748,11 +760,12 @@ async function loadExtension(
 	eventBus: EventBus,
 	runtime: ExtensionRuntime,
 	cacheToken?: ExtensionCacheToken,
+	seat?: SeatScope,
 ): Promise<{ extension: Extension | null; error: string | null }> {
 	const resolvedPath = resolvePath(extensionPath, cwd);
 
 	try {
-		const factory = await loadExtensionModule(resolvedPath, cacheToken);
+		const factory = await loadExtensionModule(resolvedPath, cacheToken, seat);
 		time(`${extensionPath} module import`, "extensions");
 		if (!factory) {
 			return { extension: null, error: `Extension does not export a valid factory function: ${extensionPath}` };
@@ -790,7 +803,9 @@ async function loadExtensionsInternal(
 	eventBus?: EventBus,
 	runtime?: ExtensionRuntime,
 	useCache = false,
+	seat?: ExtensionSeat,
 ): Promise<LoadExtensionsResult> {
+	const seatScope = seat && createSeatScope(seat);
 	const extensions: Extension[] = [];
 	const errors: Array<{ path: string; error: string }> = [];
 	const warnings: Array<{ path: string; warning: string }> = [];
@@ -798,6 +813,7 @@ async function loadExtensionsInternal(
 	const resolvedCwd = cacheToken?.cwd ?? resolvePath(cwd);
 	const resolvedEventBus = eventBus ?? createEventBus();
 	const resolvedRuntime = runtime ?? createExtensionRuntime();
+	if (seat) resolvedRuntime.sessionEnv = seat.env;
 
 	for (const extPath of paths) {
 		const { extension, error } = await loadExtension(
@@ -806,6 +822,7 @@ async function loadExtensionsInternal(
 			resolvedEventBus,
 			resolvedRuntime,
 			cacheToken,
+			seatScope,
 		);
 
 		if (error) {
@@ -840,9 +857,10 @@ export async function loadExtensionsCached(
 	cwd: string,
 	eventBus?: EventBus,
 	runtime?: ExtensionRuntime,
+	seat?: ExtensionSeat,
 ): Promise<LoadExtensionsResult> {
 	// In a shared host, even sessions in the same cwd must not reuse a factory's module state.
-	return loadExtensionsInternal(paths, cwd, eventBus, runtime, !transpileCacheOff);
+	return loadExtensionsInternal(paths, cwd, eventBus, runtime, !transpileCacheOff && !seat, seat);
 }
 
 function isExtensionFile(name: string): boolean {

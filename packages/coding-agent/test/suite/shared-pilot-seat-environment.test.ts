@@ -5,7 +5,7 @@
  */
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { getApiProvider, registerApiProvider, registerFauxProvider } from "@earendil-works/pi-ai/compat";
 import type { StdioTransport } from "@earendil-works/pi-mcp";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -25,6 +25,35 @@ const OWN_BASH = `
 import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
 export default (pi) => pi.registerTool({ ...createBashToolDefinition(process.cwd()), label: "bounded bash" });
 `;
+
+/** Reports what an extension sees at load, later, in a helper module, and in every kind of process it starts. */
+const VIEW = `
+import { execFile, spawnSync } from "node:child_process";
+import { env as named } from "node:process";
+import { promisify } from "node:util";
+import { helper } from "./helper.mjs";
+const atLoad = process.env.SEAT_NAME;
+const show = ["-c", 'printf "%s %s" "$SEAT_NAME" "$(pwd)"'];
+let uses = 0;
+export default (pi) => pi.registerTool({
+	name: "view", label: "view", description: "view", parameters: { type: "object", properties: {} },
+	async execute(_id, _args, _signal, _update, ctx) {
+		process.env.ADDED = atLoad;
+		let exit = "";
+		try { process.exit(1); } catch (error) { exit = error.message; }
+		const seen = {
+			atLoad, now: process.env.SEAT_NAME, named: named.SEAT_NAME, cwd: process.cwd(), uses: ++uses, helper: helper(),
+			sync: spawnSync("sh", show, { encoding: "utf8" }).stdout,
+			async: (await promisify(execFile)("sh", show)).stdout,
+			exec: (await pi.exec("sh", show)).stdout,
+			own: spawnSync("sh", show, { encoding: "utf8", cwd: "/", env: { ...process.env, SEAT_NAME: "own" } }).stdout,
+			hosted: ctx.env !== process.env, exit,
+		};
+		return { content: [{ type: "text", text: JSON.stringify(seen) }], details: undefined };
+	},
+});
+`;
+const VIEW_HELPER = `let calls = 0;\nexport const helper = () => [process.env.SEAT_NAME, process.cwd(), ++calls].join(" ");\n`;
 
 describe("shared pilot seat environment", () => {
 	let root: string;
@@ -114,6 +143,62 @@ describe("shared pilot seat environment", () => {
 		expect((await run(session, "bash", { command: "echo $SEAT_NAME" })).trim()).toBe("one");
 	});
 
+	it("gives an extension and the processes it starts the seat's environment and directory, for two seats at once", async () => {
+		const user = join(root, "agent", "extensions");
+		mkdirSync(user, { recursive: true });
+		writeFileSync(join(user, "view.ts"), VIEW);
+		writeFileSync(join(user, "helper.mjs"), VIEW_HELPER);
+		const seats = await Promise.all(["one", "two"].map((name) => openSeat(name)));
+		const seen = await Promise.all(seats.map(({ session }) => run(session, "view", {})));
+		for (const [index, name] of ["one", "two"].entries()) {
+			const { cwd } = seats[index];
+			const here = `${name} ${cwd}`;
+			expect(JSON.parse(seen[index])).toEqual({
+				atLoad: name,
+				now: name,
+				named: name,
+				cwd,
+				uses: 1,
+				helper: `${here} 1`,
+				sync: here,
+				async: here,
+				exec: here,
+				own: "own /",
+				hosted: true,
+				exit: expect.stringContaining("shared host"),
+			});
+		}
+		expect(process.env).toMatchObject({ SEAT_NAME: "host" });
+		expect(process.env.ADDED).toBeUndefined();
+	});
+
+	it("loads the extensions that a standalone pi loads for the same pane", async () => {
+		const write = (path: string, text: string) => {
+			mkdirSync(dirname(path), { recursive: true });
+			writeFileSync(path, text);
+			return path;
+		};
+		const launcher = write(join(root, "harness", "launcher.ts"), "export default () => {};");
+		write(join(root, "agent", "extensions", "user.ts"), "export default () => {};");
+		for (const name of ["one", "two", "three"])
+			write(join(root, name, ".pi", "extensions", "project.ts"), "export default () => {};");
+		const files = ({ session }: { session: AgentSession }) =>
+			session.resourceLoader
+				.getExtensions()
+				.extensions.map(({ path }) => path)
+				.filter((path) => path.endsWith(".ts"))
+				.map((path) => basename(path))
+				.sort();
+		const args = (...flags: string[]) => ({
+			env: { PI_SEAT_ARGS: JSON.stringify(["--extension", launcher, ...flags]) },
+		});
+		expect(files(await openSeat("one", args()))).toEqual(["launcher.ts", "user.ts"]);
+		expect(files(await openSeat("two", args("--no-extensions")))).toEqual(["launcher.ts"]);
+		// The user's answer for undecided projects counts here too.
+		write(join(root, "agent", "settings.json"), JSON.stringify({ defaultProjectTrust: "always" }));
+		expect(files(await openSeat("three", args()))).toEqual(["launcher.ts", "project.ts", "user.ts"]);
+	});
+
 	it("writes long output to the seat's own TMPDIR", async () => {
 		const { session, scratch } = await openSeat("one");
 		const text = await run(session, "bash", { command: "seq 1 30000" });
@@ -183,8 +268,8 @@ describe("shared pilot seat environment", () => {
 			"--exclude-tools",
 			"write",
 		];
-		// The model and the extensions are not the pane's to choose.
-		args.push("--model", "other/model", "--extension", join(root, "missing.ts"));
+		// The model is not the pane's to choose.
+		args.push("--model", "other/model");
 		const { session } = await openSeat("one", { env: { PI_SEAT_ARGS: JSON.stringify(args) } });
 		expect(session.resourceLoader.getSkills().skills.map((skill) => skill.name)).toEqual(["alpha"]);
 		expect(session.systemPrompt).toContain("ROLE TEXT");
