@@ -381,6 +381,58 @@ describe("lane wait", () => {
 		expect(h.faux.state.callCount).toBe(2);
 	});
 
+	it.each(["tui", "rpc"] as const)(
+		"a %s command awaiting idle cancels a lane wait, but a host observer does not",
+		async (mode) => {
+			const beforeSettle = vi.fn();
+			const control = vi.fn();
+			const h = await createHarness({
+				extensionFactories: [
+					(pi) => {
+						pi.on("agent_before_settle", beforeSettle);
+						pi.registerCommand("new-model", {
+							handler: async (_args, ctx) => {
+								await ctx.waitForIdle();
+								control(ctx.isIdle());
+							},
+						});
+					},
+				],
+			});
+			seats.push(h);
+			const interrupt = vi.fn(() => void h.session.abort());
+			const unused = async () => {
+				throw new Error("Unexpected session change");
+			};
+			await h.session.bindExtensions({
+				mode,
+				abortHandler: mode === "tui" ? interrupt : undefined,
+				commandContextActions: {
+					waitForIdle: () => h.session.waitForIdle(),
+					newSession: unused,
+					fork: unused,
+					navigateTree: unused,
+					switchSession: unused,
+					reload: unused,
+				},
+			});
+			h.setResponses([failed("quota exceeded", 15 * MINUTE), fauxAssistantMessage("unexpected retry")]);
+			const { turn } = await start(h);
+			const host = h.session.waitForIdle();
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(h.session.isRetrying).toBe(true);
+			const command = h.session.prompt("/new-model");
+			await vi.advanceTimersByTimeAsync(999);
+			expect(control).toHaveBeenCalledWith(true);
+			await Promise.all([command, turn, host]);
+			expect(interrupt).toHaveBeenCalledTimes(mode === "tui" ? 1 : 0);
+			expect(h.eventsOfType("agent_settled")[0].aborted).toBe(true);
+			expect(beforeSettle).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(LIMIT);
+			expect(h.faux.state.callCount).toBe(1);
+		},
+	);
+
 	it("keeps the static indicator and aborts the whole turn on Escape, including a pending poll", async () => {
 		initTheme("dark");
 		const beforeSettle = vi.fn();

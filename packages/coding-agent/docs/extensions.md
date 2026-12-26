@@ -1366,7 +1366,9 @@ This reports the current base prompt inputs. It does not include per-turn `befor
 
 ### ctx.waitForIdle()
 
-Wait for the agent to fully settle, including automatic retries, auto-compaction retries, and queued continuations:
+In terminal and RPC commands, `ctx.waitForIdle()` cancels a pending [lane wait](#lane_status) like Escape. The interrupted turn makes no further model calls. Calling `AgentSession.waitForIdle()` directly does not cancel a lane wait.
+
+For other work, wait for the agent to fully settle, including automatic retries, auto-compaction retries, and queued continuations:
 
 ```typescript
 pi.registerCommand("my-cmd", {

@@ -3709,7 +3709,19 @@ export class AgentSession {
 
 	private _applyExtensionBindings(runner: ExtensionRunner): void {
 		runner.setUIContext(this._extensionUIContext, this._extensionMode);
-		runner.bindCommandContext(this._extensionCommandContextActions);
+		const actions = this._extensionCommandContextActions;
+		if (actions && (this._extensionMode === "tui" || this._extensionMode === "rpc")) {
+			runner.bindCommandContext({
+				...actions,
+				waitForIdle: () => {
+					// A command needs the seat back. Host observers must not interrupt it.
+					if (this.isRetrying && this._lanePlan?.kind === "wait") runner.createContext().abort();
+					return actions.waitForIdle();
+				},
+			});
+		} else {
+			runner.bindCommandContext(actions);
+		}
 
 		this._extensionErrorUnsubscriber?.();
 		this._extensionErrorUnsubscriber = this._extensionErrorListener
