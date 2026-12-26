@@ -7,7 +7,7 @@ import { initTheme } from "../../src/modes/interactive/theme/theme.ts";
 import { createHarness, getAssistantTexts, getUserTexts, type Harness, type HarnessOptions } from "./harness.ts";
 
 const MINUTE = 60_000;
-const LIMIT = 12 * 60 * MINUTE;
+const LIMIT = 60 * MINUTE;
 const seats: Harness[] = [];
 
 function failed(errorMessage: string, retryAfterMs?: number) {
@@ -92,7 +92,7 @@ describe("lane wait", () => {
 		expect(h.eventsOfType("agent_end")[0].willRetry).toBe(false);
 	});
 
-	it("waits exactly 12 hours in RPC without retrying early or changing the model", async () => {
+	it("waits exactly one hour in RPC without retrying early or changing the model", async () => {
 		const h = await seat({}, "rpc");
 		const selected = h.session.model;
 		h.setResponses([failed("quota exceeded", LIMIT), fauxAssistantMessage("served")]);
@@ -109,7 +109,7 @@ describe("lane wait", () => {
 		expect(h.session.isRetrying).toBe(false);
 	});
 
-	it.each(["provider", "handler"])("stops on a %s reset over 12 hours and persists the time", async (source) => {
+	it.each(["provider", "handler"])("stops on a %s reset over one hour and persists the time", async (source) => {
 		const reset = Date.now() + LIMIT + 1;
 		const h = await seat(source === "handler" ? withStatus(() => ({ accepting: false, retryAt: reset })) : {});
 		h.setResponses([failed("503 quota", source === "provider" ? LIMIT + 1 : undefined)]);
@@ -121,14 +121,120 @@ describe("lane wait", () => {
 		});
 	});
 
-	it("does not renew the 12-hour allowance after a failed probe", async () => {
+	it.each([
+		{ first: LIMIT - MINUTE, second: 2 * MINUTE },
+		{ first: LIMIT, second: undefined },
+	])("never renews the one-hour allowance after a failed probe at $first ms", async ({ first, second }) => {
 		const h = await seat();
-		h.setResponses([failed("503", LIMIT - MINUTE), failed("503", 2 * MINUTE)]);
+		h.setResponses([failed("503", first), failed("503", second), fauxAssistantMessage("late")]);
 		const { turn } = await start(h);
 		await vi.advanceTimersByTimeAsync(LIMIT);
 		await turn;
 		expect(h.faux.state.callCount).toBe(2);
 		expect(h.eventsOfType("agent_end").map((e) => e.willRetry)).toEqual([true, false]);
+		expect(h.session.messages.at(-1)).toMatchObject({ errorMessage: expect.stringContaining("1 hour") });
+	});
+
+	it("keeps the original deadline while the lane stays blocked", async () => {
+		const h = await seat(withStatus(() => ({ accepting: false })));
+		h.setResponses([failed("quota exceeded")]);
+		const { turn } = await start(h);
+		await vi.advanceTimersByTimeAsync(LIMIT);
+		await turn;
+		expect(h.faux.state.callCount).toBe(1);
+		expect(h.eventsOfType("lane_wait")).toHaveLength(1);
+		expect(h.eventsOfType("lane_wait_end")[0].errorMessage).toContain("1 hour");
+	});
+
+	it("updates the status only when the reset changes and stops on a later reset beyond the limit", async () => {
+		let retryAt = Date.now() + 5 * MINUTE;
+		const h = await seat(withStatus(() => ({ accepting: false, retryAt })));
+		vi.spyOn(Math, "random").mockReturnValue(0.5);
+		h.setResponses([failed("429", MINUTE)]);
+		const { turn } = await start(h);
+		await vi.advanceTimersByTimeAsync(MINUTE);
+		const first = retryAt;
+		retryAt += MINUTE;
+		await vi.advanceTimersByTimeAsync(MINUTE);
+		expect(h.eventsOfType("lane_wait").map((e) => e.until)).toEqual([first, retryAt]);
+		retryAt += LIMIT;
+		await vi.advanceTimersByTimeAsync(MINUTE);
+		await turn;
+		expect(h.faux.state.callCount).toBe(1);
+		expect(h.eventsOfType("lane_wait_end")[0].errorMessage).toContain(
+			new Date(retryAt).toLocaleString("en-GB", { hour12: false }),
+		);
+	});
+
+	it("honors the last valid answer and does not treat silence as reopening", async () => {
+		let status: boolean | undefined = false;
+		const h = await seat({
+			extensionFactories: [
+				(pi) => {
+					pi.on("lane_status", () => (status === false ? { accepting: true } : undefined));
+					pi.on("lane_status", () => (status === undefined ? undefined : { accepting: status }));
+					pi.on("lane_status", () => ({ accepting: true, retryAt: Number.NaN }));
+				},
+			],
+		});
+		vi.spyOn(Math, "random").mockReturnValue(0.5);
+		h.setResponses([failed("quota exceeded", 5 * MINUTE), fauxAssistantMessage("ok")]);
+		const { turn } = await start(h);
+		expect(h.eventsOfType("lane_wait")[0].blocked).toBe(true);
+		status = undefined;
+		await vi.advanceTimersByTimeAsync(2 * MINUTE);
+		expect(h.faux.state.callCount).toBe(1);
+		status = true;
+		await vi.advanceTimersByTimeAsync(45_000);
+		await turn;
+		expect(h.faux.state.callCount).toBe(2);
+	});
+
+	it("wakes on a model change even during the first admission check", async () => {
+		const entered = Promise.withResolvers<void>();
+		const h = await seat({
+			models: [{ id: "one" }, { id: "two" }],
+			extensionFactories: [
+				(pi) => {
+					pi.on("lane_status", () => {
+						entered.resolve();
+						return new Promise<never>(() => {});
+					});
+				},
+			],
+		});
+		h.setResponses([
+			failed("quota exceeded", LIMIT),
+			(_ctx, _options, _state, model) => fauxAssistantMessage(model.id),
+		]);
+		const turn = h.session.prompt("original");
+		await entered.promise;
+		await h.session.setModel(h.models[1]);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(h.faux.state.callCount).toBe(2);
+		await turn;
+		expect(getAssistantTexts(h)).toEqual(["two"]);
+		expect(h.eventsOfType("lane_wait")).toHaveLength(0);
+	});
+
+	it("falls back to the provider time when the admission check never answers", async () => {
+		const h = await seat({
+			extensionFactories: [
+				(pi) => {
+					pi.on("lane_status", () => new Promise<never>(() => {}));
+				},
+			],
+		});
+		vi.spyOn(Math, "random").mockReturnValue(0.5);
+		h.setResponses([failed("quota exceeded", 2 * MINUTE), fauxAssistantMessage("ok")]);
+		const turn = h.session.prompt("original");
+		await vi.advanceTimersByTimeAsync(5_000);
+		expect(h.eventsOfType("lane_wait")).toHaveLength(1);
+		await vi.advanceTimersByTimeAsync(2 * MINUTE - 5_001);
+		expect(h.faux.state.callCount).toBe(1);
+		await vi.advanceTimersByTimeAsync(22_501);
+		await turn;
+		expect(getAssistantTexts(h)).toEqual(["ok"]);
 	});
 
 	it("does not treat an untimed quota or a client error as a lane outage", async () => {
@@ -290,13 +396,14 @@ describe("lane wait", () => {
 		vi.spyOn(Math, "random").mockReturnValue(0.5);
 		h.setResponses([failed("quota exceeded")]);
 		const { turn } = await start(h);
-		const editor = { onAction: vi.fn(), onEscape: () => {} };
+		const editor = { onAction: vi.fn(), onEscape: () => {}, getText: () => "draft", setText: vi.fn() };
 		const show = vi.fn<(indicator: StatusIndicator) => void>();
 		const requestRender = vi.fn();
 		const mode = Object.assign(Object.create(InteractiveMode.prototype) as object, {
 			isInitialized: true,
 			runtimeHost: { session: h.session },
 			defaultEditor: editor,
+			editor,
 			ui: { requestRender },
 			footer: { invalidate: vi.fn() },
 			programStatus: { handleEvent: vi.fn() },
@@ -313,8 +420,10 @@ describe("lane wait", () => {
 		expect(checks).toBe(3);
 		expect(requestRender).not.toHaveBeenCalled();
 		expect(h.eventsOfType("lane_wait")).toHaveLength(1);
+		await h.session.prompt("queued", { streamingBehavior: "followUp" });
 		editor.onEscape();
 		await turn;
+		expect(editor.setText).toHaveBeenCalledWith("queued\n\ndraft");
 		expect(h.eventsOfType("agent_settled")[0].aborted).toBe(true);
 		expect(beforeSettle).not.toHaveBeenCalled();
 		expect(h.faux.state.callCount).toBe(1);

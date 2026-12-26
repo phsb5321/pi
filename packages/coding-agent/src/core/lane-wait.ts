@@ -5,10 +5,12 @@ import type { ExtensionRunner, LaneStatusEvent, LaneStatusEventResult } from "./
 
 const MINUTE = 60_000;
 const STEP = 45_000;
-const MAX_WAIT = 12 * 60 * MINUTE;
+const MAX_WAIT = 60 * MINUTE;
+const EXPIRED = "Lane still unavailable after 1 hour.";
 const UNREACHABLE = /\b(?:ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|UND_ERR_CONNECT_TIMEOUT)\b/i;
 
 export type LanePlan =
+	| { kind: "resume" }
 	| { kind: "stop"; error: string }
 	| {
 			kind: "wait";
@@ -21,21 +23,21 @@ export type LanePlan =
 	  };
 
 function tooLate(reset: number): string {
-	return `Lane reopens at ${new Date(reset).toLocaleString("en-GB", { hour12: false })}. Automatic wait is limited to 12 hours.`;
+	return `Lane reopens at ${new Date(reset).toLocaleString("en-GB", { hour12: false })}. Automatic wait is limited to 1 hour.`;
 }
 
 // An extension may be checking the same unreachable gateway. Never let it hold Escape or a model change hostage.
-async function check(runner: ExtensionRunner, event: LaneStatusEvent, signal?: AbortSignal) {
-	if (signal?.aborted || !runner.hasHandlers("lane_status")) return;
+async function check(runner: ExtensionRunner, event: LaneStatusEvent, signal: AbortSignal) {
+	if (signal.aborted || !runner.hasHandlers("lane_status")) return;
 	const cancelled = Promise.withResolvers<undefined>();
 	const cancel = () => cancelled.resolve(undefined);
 	const timeout = setTimeout(cancel, 5_000);
-	signal?.addEventListener("abort", cancel, { once: true });
+	signal.addEventListener("abort", cancel, { once: true });
 	try {
 		return await Promise.race([runner.emitLaneStatus(event), cancelled.promise]);
 	} finally {
 		clearTimeout(timeout);
-		signal?.removeEventListener("abort", cancel);
+		signal.removeEventListener("abort", cancel);
 	}
 }
 
@@ -44,7 +46,7 @@ export async function planLaneWait(
 	message: AssistantMessage,
 	baseUrl: string,
 	runner: ExtensionRunner,
-	signal: AbortSignal | undefined,
+	signal: AbortSignal,
 	remainingRetryDelay: number,
 	previous?: LanePlan,
 ): Promise<LanePlan | undefined> {
@@ -62,11 +64,13 @@ export async function planLaneWait(
 		retryAt: waitMs > 0 ? now + waitMs : undefined,
 	};
 	const status = await check(runner, event, signal);
+	if (signal.aborted) return signal.reason === "model_select" ? { kind: "resume" } : undefined;
 	const blocked = status?.accepting === false;
 	const prior = previous?.kind === "wait" ? previous : undefined;
 	const deadline = prior?.deadline ?? now + MAX_WAIT;
 	const reset = Math.max(event.retryAt ?? 0, blocked ? (status.retryAt ?? 0) : 0);
 	if (reset > deadline) return { kind: "stop", error: tooLate(reset) };
+	if (now >= deadline) return { kind: "stop", error: EXPIRED };
 	if (!blocked) {
 		if (!event.retryAt && !/\b5\d\d\b/.test(errorMessage) && !UNREACHABLE.test(errorMessage)) return;
 		if (!prior && waitMs <= remainingRetryDelay) return;
@@ -99,7 +103,7 @@ export async function waitForLane(
 		const result = status;
 		const blocked = result?.accepting === false;
 		if (blocked && result.retryAt && result.retryAt > deadline) return tooLate(result.retryAt);
-		if (now > deadline || (now === deadline && blocked)) return "Lane still unavailable after 12 hours.";
+		if (now > deadline || (now === deadline && blocked)) return EXPIRED;
 		if (!blocked && (now >= probeAt || (wasBlocked && status?.accepting))) return;
 		if (blocked) {
 			wasBlocked = true;

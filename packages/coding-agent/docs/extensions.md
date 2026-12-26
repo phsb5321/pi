@@ -956,7 +956,7 @@ pi.on("lane_status", (event) => {
 
 A blocked lane or a delay longer than `retry.maxAgentDelayMs` skips ordinary retries. Otherwise Pi uses them first. While waiting, Pi checks the lane every 45 seconds with a random start. A blocked lane that starts accepting requests wakes the session. A lane that was accepting all along can still have a model-specific limit: Pi tries once after a minute, then respects the provider's reset. Without a reset or an answer, server and connection failures back off for 1, 2, 4, 8, then 10 minutes. An untimed quota error alone does not park the session.
 
-Pi never selects another model. Changing the model resumes the turn immediately. Input queues as it does during streaming; Escape aborts the turn. Pi stops rather than automatically continuing a turn after more than 12 hours.
+Pi never selects another model. Changing the model resumes the turn immediately. Input queues as it does during streaming; Escape aborts the turn. Pi waits at most one hour for the lane to reopen. A failed probe does not restart that clock. If a reset falls beyond the deadline, Pi stops and reports the reset time.
 
 ### Model Events
 

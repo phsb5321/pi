@@ -475,6 +475,7 @@ export class AgentSession {
 	private _retryAbortController: AbortController | undefined = undefined;
 	private _retryAttempt = 0;
 	private _lanePlan?: LanePlan;
+	private _laneCheck?: AbortController;
 	/** Gateway queue waits in the current prompt; not part of the retry budget. */
 	private _queueWaitTotalMs = 0;
 	private _queueWaitCount = 0;
@@ -1295,14 +1296,21 @@ export class AgentSession {
 			) {
 				const settings = this.settingsManager.getRetrySettings();
 				const canRetry = this._retryAttempt < settings.maxRetries && isRetryableAssistantError(message);
-				this._lanePlan = await planLaneWait(
-					message,
-					this._modelForMessage(message)?.baseUrl ?? "",
-					this._extensionRunner,
-					this.agent.signal,
-					canRetry ? settings.maxAgentDelayMs : -1,
-					this._lanePlan,
-				);
+				// A selection can change while the first extension check is still in flight.
+				const controller = new AbortController();
+				this._laneCheck = controller;
+				try {
+					this._lanePlan = await planLaneWait(
+						message,
+						this._modelForMessage(message)?.baseUrl ?? "",
+						this._extensionRunner,
+						controller.signal,
+						canRetry ? settings.maxAgentDelayMs : -1,
+						this._lanePlan,
+					);
+				} finally {
+					this._laneCheck = undefined;
+				}
 				if (this._lanePlan?.kind === "stop") {
 					message.errorMessage = `${message.errorMessage ?? "Provider unavailable"} ${this._lanePlan.error}`;
 				}
@@ -1375,7 +1383,7 @@ export class AgentSession {
 			const message = event.messages[i];
 			if (message.role === "assistant") {
 				const assistant = message as AssistantMessage;
-				if (this._lanePlan) return this._lanePlan.kind === "wait";
+				if (this._lanePlan) return this._lanePlan.kind !== "stop";
 				if (assistant.gatewayQueued) {
 					return this._queueWaitTotalMs + this._queueWaitDelayMs(assistant, settings) <= settings.maxQueueWaitMs;
 				}
@@ -2804,6 +2812,7 @@ export class AgentSession {
 		if (this._isAgentRunActive) {
 			this._agentRunAbortRequested = true;
 		}
+		this._laneCheck?.abort();
 		this.abortRetry();
 		this.abortCompaction();
 		this.abortBranchSummary();
@@ -2829,9 +2838,10 @@ export class AgentSession {
 		source: "set" | "cycle" | "restore",
 	): Promise<void> {
 		if (modelsAreEqual(previousModel, nextModel)) return;
+		this._laneCheck?.abort("model_select");
 		if (this._lanePlan?.kind === "wait") {
 			this._retryAbortController?.abort("model_select");
-			this._lanePlan = undefined;
+			this._lanePlan = { kind: "resume" };
 		}
 		await this._extensionRunner.emit({
 			type: "model_select",
@@ -4143,6 +4153,10 @@ export class AgentSession {
 		}
 		if (message.gatewayQueued) return this._prepareQueueWait(message, settings);
 		if (this._lanePlan?.kind === "stop") return false;
+		if (this._lanePlan?.kind === "resume") {
+			this._omitRecoveryAttempt(message);
+			return true;
+		}
 		if (this._lanePlan?.kind === "wait") {
 			const controller = new AbortController();
 			this._retryAbortController = controller;
