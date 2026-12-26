@@ -385,6 +385,37 @@ describe("shared pilot host: idle sessions are unloaded", () => {
 		owner.binding = assigned;
 	});
 
+	it("wakes into Pi's editor after a restart and delivers text typed during the next turn", async () => {
+		const root = newRoot();
+		const before = await start({}, PROBE, root);
+		await (await before.open("a")).pane.prompt("first");
+		await before.host.close();
+
+		const { open, sessions, requests, session } = await start({}, PROBE, root);
+		const { pane } = await open("a", true);
+		let output = "";
+		const terminal = new RemoteTerminal(
+			(data) => {
+				output += data;
+			},
+			100,
+			30,
+		);
+		const screen = pane.present!(terminal, () => {});
+		undo.push(() => screen.stop());
+		expect(output).toContain("echo: first");
+		expect(sessions.liveCount).toBe(0);
+
+		terminal.input("slow\r");
+		await vi.waitFor(() => expect(requests[0]?.at(-1)).toBe("slow"), { timeout: 30_000 });
+		expect(session().isStreaming).toBe(true);
+		terminal.input("during the turn\r");
+		await vi.waitFor(() => expect(requests[1]?.at(-1)).toBe("during the turn"), { timeout: 30_000 });
+		await session().waitForIdle();
+		expect(requests).toHaveLength(2);
+		expect(output).not.toMatch(/seat is asleep|waking this seat|shared host|hosted seat/i);
+	});
+
 	it("loads at most two seats at once, and every seat gets its turn", async () => {
 		const { sessions, loads, open, requests } = await start();
 		const names = ["a", "b", "c", "d", "e"];

@@ -219,7 +219,7 @@ export interface McpServerListing {
  */
 /** A shared host runs many seats in one process and gives each its own env; the MCP config is not edited from there (no lock, no lost updates). */
 export const HOSTED_CONFIG_READONLY =
-	"The MCP config is read-only in a shared host: edit mcp.json from a standalone Pi (a running seat keeps its servers until it reloads).";
+	"The MCP config is read-only here. Edit mcp.json directly and use /reload to apply the changes.";
 
 export function isHostedSession(sessionEnv: unknown, hostEnv: unknown = process.env): boolean {
 	return sessionEnv !== hostEnv;

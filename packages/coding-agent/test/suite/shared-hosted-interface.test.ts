@@ -192,7 +192,8 @@ describe("hosted seat interface", () => {
 
 		await pane.waitFor("/ commands");
 		await pane.type("/new");
-		await pane.waitFor("A hosted seat cannot start a new session yet");
+		await pane.waitFor("Cannot start a new session here");
+		expect(pane.text()).not.toMatch(/hosted seat|shared host/i);
 
 		expect(harness.session.sessionId).toBe(sessionId);
 	});
@@ -294,7 +295,7 @@ describe("hosted seat interface", () => {
 
 		expect(await paneA.exited).toBe(0);
 		expect(paneA.onAlternateScreen()).toBe(false);
-		expect(paneA.text()).toContain("the interface of this hosted seat failed: a line that is too wide");
+		expect(paneA.text()).toContain("the interface failed: a line that is too wide");
 		await paneB.type("still there?");
 		await paneB.waitFor("b still answers");
 		expect(endFailedSeat(new Error("outside of every seat"))).toBe(false);

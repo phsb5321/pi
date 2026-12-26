@@ -7,6 +7,7 @@ describe("MCP config in a shared host", () => {
 	it("is read-only for a hosted session and writable for a standalone one", () => {
 		expect(isHostedSession({ HERDR_PANE_ID: "w1:pA" })).toBe(true);
 		expect(isHostedSession(process.env)).toBe(false);
-		expect(HOSTED_CONFIG_READONLY).toContain("read-only in a shared host");
+		expect(HOSTED_CONFIG_READONLY).toContain("read-only");
+		expect(HOSTED_CONFIG_READONLY).not.toMatch(/shared host|seat/);
 	});
 });

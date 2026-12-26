@@ -22,7 +22,7 @@ import { ensurePrivateDirectory } from "./seat-scratch.ts";
 import type { SessionEntry } from "./session-manager.ts";
 
 /** `customType` of the messages that tell a seat about a stop of its host. */
-export const HOST_RECOVERY_MESSAGE = "shared-host-recovery";
+export const HOST_RECOVERY_MESSAGE = "turn-recovery";
 /** A turn that was continued after a crash is not continued again when the host crashes within this time: it may be the cause. */
 const REPEAT_WINDOW_MS = 10 * 60_000;
 
@@ -143,10 +143,10 @@ function recoveryNote(cut: CutTurn, continued: boolean): string {
 	const unsent =
 		cut.unsent.length > 0 ? ` Not sent: ${cut.unsent.map((text) => JSON.stringify(text)).join(", ")}.` : "";
 	if (!continued)
-		return `The Pi host stopped again soon after it had continued this turn. It did not continue the turn a second time, because the turn may be the cause. Send a message to go on.${calls}${unsent}`;
+		return `Pi stopped again soon after it had continued this turn. It did not continue the turn a second time, because the turn may be the cause. Send a message to go on.${calls}${unsent}`;
 	if (cut.started)
-		return `The Pi host stopped while this turn was running. It is back and continues from the last saved step.${calls}`;
-	return `The Pi host stopped before it could start this turn.${unsent ? " It is back and sends your message now." : " Nothing of it was saved."}`;
+		return `Pi stopped while this turn was running. It is back and continues from the last saved step.${calls}`;
+	return `Pi stopped before it could start this turn.${unsent ? " It is back and sends your message now." : " Nothing of it was saved."}`;
 }
 
 interface KeptSeat {
@@ -314,7 +314,7 @@ export class TurnKeeper {
 			seat.unsubscribe();
 			// Disposal ends the tools and saves nothing more, so the transcript stops at the last saved step.
 			seat.session.dispose();
-			seat.release?.(new Error("The shared host is stopping"));
+			seat.release?.(new Error("Pi is stopping"));
 		}
 	}
 }

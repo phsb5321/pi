@@ -62,7 +62,7 @@ function chatLines({ terminal, messages }: SharedInterfacePane): string[] {
 		}
 		return message.role === "assistant" ? [...new AssistantMessageComponent(message).render(terminal.columns)] : [];
 	});
-	return [...lines.slice(-(terminal.rows - 2)), "", "This seat is asleep. Any key wakes it."];
+	return lines.slice(-terminal.rows);
 }
 
 /** The seats whose interface runs, for a change of the theme that they share. */
@@ -201,7 +201,7 @@ class HostedSessionRuntime extends AgentSessionRuntime {
 	private readonly refuse: (action: string) => void;
 
 	constructor(session: AgentSession, services: AgentSessionServices, refuse: (action: string) => void) {
-		super(session, services, () => Promise.reject(new Error("A hosted seat keeps its session")));
+		super(session, services, () => Promise.reject(new Error("Cannot replace the current session")));
 		this.refuse = refuse;
 	}
 
@@ -219,7 +219,7 @@ class HostedSessionRuntime extends AgentSessionRuntime {
 	}
 
 	override fork(): Promise<{ cancelled: boolean }> {
-		return this.keepSession("fork its session");
+		return this.keepSession("fork this session");
 	}
 
 	override importFromJsonl(): Promise<{ cancelled: boolean }> {
@@ -283,7 +283,7 @@ class HostedInteractiveMode extends InteractiveMode {
 		if (!text) return;
 		this.early.push(text);
 		this.editor.setText("");
-		this.showStatus("Startup is still in progress; your message is sent when it is done");
+		this.showStatus("Startup is still in progress");
 	}
 
 	/** Quitting disconnects the pane. The session stays with the host. */
@@ -299,12 +299,12 @@ class HostedInteractiveMode extends InteractiveMode {
 	protected override startPaneTtl(): void {}
 
 	protected override handleCtrlZ(): void {
-		this.showStatus("Suspend is not available in a hosted seat");
+		this.showStatus("Suspend is not available in this terminal");
 	}
 
 	/** An editor would take over the host's terminal, which is not this pane. */
 	protected override async handleOpenExternalEditor(): Promise<void> {
-		this.showStatus("The external editor is not available in a hosted seat");
+		this.showStatus("The external editor is not available in this terminal");
 	}
 
 	/** Ends the pane of this seat (`endFailedSeat`), not the process. */
@@ -483,7 +483,7 @@ export class HostedInterface implements SharedInterface {
 			// It failed already; what matters is that it no longer draws.
 		}
 		if (!pane) return;
-		pane.terminal.write(`${RESTORE_TERMINAL}pi: the interface of this hosted seat failed: ${reason}\r\n`);
+		pane.terminal.write(`${RESTORE_TERMINAL}pi: the interface failed: ${reason}\r\n`);
 		pane.leave();
 	}
 
@@ -517,7 +517,6 @@ export class HostedInterface implements SharedInterface {
 					return;
 				}
 				this.typed = [data];
-				terminal.write(`\x1b[${terminal.rows};1H\x1b[2K\x1b[2mwaking this seat\u2026\x1b[0m`);
 				pane.wake().then(
 					(release) => {
 						// The pane may have gone meanwhile, and another one may be here. What was typed counts either way.
@@ -562,7 +561,7 @@ export class HostedInterface implements SharedInterface {
 		};
 		return this.run(async () => {
 			const runtime = new HostedSessionRuntime(seat.session, seat.services, (action) =>
-				mode.showWarning(`A hosted seat cannot ${action} yet. Leave with /quit, then start Pi again for that.`),
+				mode.showWarning(`Cannot ${action} here. Use /quit and restart Pi.`),
 			);
 			const mode: HostedInteractiveMode = new HostedInteractiveMode(
 				seat.session,

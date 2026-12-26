@@ -112,6 +112,8 @@ describe("turns across hosts", () => {
 		const second = await nextHost(root, "answer");
 		expect(second.errors).toEqual([]);
 		expect(notes(second.harness)).toEqual([expect.stringContaining("continues from the last saved step")]);
+		expect(HOST_RECOVERY_MESSAGE).not.toContain("host");
+		expect(notes(second.harness)[0]).not.toContain("host");
 		expect(userTexts(root)).toEqual(["hello"]);
 		expect(getMessageText(second.harness.session.messages.at(-1))).toBe("answer");
 		expect(record(root)).toBeUndefined();
@@ -277,6 +279,7 @@ describe("pi-relay without a host", () => {
 		await until(() => pane.text().includes("first screen"), "the first screen");
 		stop();
 		await until(() => pane.text().includes("Waiting for it"), "the waiting line");
+		expect(pane.text()).not.toContain("host");
 		pane.run.stdin.write("typed meanwhile\r");
 		let received = "";
 		const second = (socket: Socket) => {

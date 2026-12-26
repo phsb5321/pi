@@ -328,8 +328,8 @@ static int reattach(const char *socket_path, const struct buf *request) {
 	for (;;) {
 		int s = FAILED, code = 0;
 		char *grant;
-		if (why[0]) snprintf(text, sizeof text, "Pi host stopped at %s and does not seat this pane yet (%.200s). Still trying. Ctrl+C leaves.", since, why);
-		else snprintf(text, sizeof text, "Pi host stopped at %s. Waiting for it; this pane comes back by itself. Ctrl+C leaves.", since);
+		if (why[0]) snprintf(text, sizeof text, "Pi stopped at %s. Cannot reopen this session yet (%.200s). Still trying. Ctrl+C leaves.", since, why);
+		else snprintf(text, sizeof text, "Pi stopped at %s. Waiting for it to restart. Ctrl+C leaves.", since);
 		say(text);
 		/* Half to all of the pause: the panes of one host must not come back in step. */
 		if (wait_for(-1, pause / 2 + rand() % (pause / 2 + 1)) < 0) break;
