@@ -1288,7 +1288,7 @@ export class AgentSession {
 			if (
 				message.stopReason === "error" &&
 				!message.gatewayQueued &&
-				process.env.PI_LANE_WAIT === "1" &&
+				this._extensionRunner.createContext().env.PI_LANE_WAIT === "1" &&
 				(this._extensionMode === "tui" || this._extensionMode === "rpc") &&
 				this.autoRetryEnabled &&
 				!this._agentRunAbortRequested &&
@@ -2858,6 +2858,7 @@ export class AgentSession {
 	 * @throws Error if no auth is configured for the model
 	 */
 	async setModel(model: Model<any>, options: ModelMutationOptions = {}): Promise<void> {
+		this._modelRuntime.assertSelectable(model);
 		if (!(await this._modelRuntime.checkAuth(model.provider))) {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
 		}
@@ -2924,6 +2925,7 @@ export class AgentSession {
 		const nextIndex = getNextCycleIndex(currentIndex, scopedModels.length, direction);
 		if (nextIndex === undefined) return undefined;
 		const next = scopedModels[nextIndex];
+		this._modelRuntime.assertSelectable(next.model);
 		const thinkingLevel = this._getThinkingLevelForModelSwitch(next.model, next.thinkingLevel);
 
 		// Apply model
@@ -2956,6 +2958,7 @@ export class AgentSession {
 		const nextIndex = getNextCycleIndex(currentIndex, availableModels.length, direction);
 		if (nextIndex === undefined) return undefined;
 		const nextModel = availableModels[nextIndex];
+		this._modelRuntime.assertSelectable(nextModel);
 
 		const thinkingLevel = this._getThinkingLevelForModelSwitch(nextModel);
 		this.agent.state.model = nextModel;

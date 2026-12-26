@@ -22,14 +22,14 @@ Fork-only evidence document — never PR this file upstream.
 | variant (commit/branch) | probe | n seats | idle PSS MiB | idle SwapPss MiB | mid-turn PSS+SwapPss MiB | Δ vs baseline |
 |---|---|---|---:|---:|---:|---|
 | side-projects | smaps_rollup v2 | 113 (91 idle / 20 mid) | 141.9 | 35.6 | 180.7 | 0 (baseline) |
-| delicasa | smaps_rollup v2 | 87 (86 idle / 0 mid) | 95.0 | 0.0 | — | 0 (baseline) |
+| work | smaps_rollup v2 | 87 (86 idle / 0 mid) | 95.0 | 0.0 | — | 0 (baseline) |
 | home | smaps_rollup v2 | 46 (45 idle / 1 mid) | 120.5 | 36.5 | 165.5 | 0 (baseline) |
 | home-projects | smaps_rollup v2 | 48 (40 idle / 2 mid) | 104.6 | 32.8 | 244.2 | 0 (baseline) |
 | study | smaps_rollup v2 | 11 (11 idle / 0 mid) | 74.5 | 41.4 | — | 0 (baseline) |
 | swarm | smaps_rollup v2 | 1 (1 idle / 0 mid) | 29.2 | 74.5 | — | 0 (baseline) |
 | **FLEET** | smaps_rollup v2 | **306 (274 / 23)** | **115.1** | **24.5** | **185.6** | 0 (baseline) |
 
-idle PSS+SwapPss (sum) column: side-projects 177.5 · delicasa 95.0 ·
+idle PSS+SwapPss (sum) column: side-projects 177.5 · work 95.0 ·
 home 157.0 · home-projects 137.4 · study 116.0 · swarm 103.7 ·
 **FLEET 139.7 MiB/seat**.
 
@@ -38,7 +38,7 @@ home 157.0 · home-projects 137.4 · study 116.0 · swarm 103.7 ·
 | session | n | total GiB | idle GiB (n) | mid-turn GiB (n) | idle P50/P90 MiB | mid P50/P90 MiB |
 |---|---:|---:|---:|---:|---|---|
 | side-projects | 113 | 19.58 | 15.78 (91) | 3.53 (20) | 155.7 / 246.1 | 150.6 / 252.6 |
-| delicasa | 87 | 8.06 | 7.98 (86) | — | 93.6 / 106.5 | — |
+| work | 87 | 8.06 | 7.98 (86) | — | 93.6 / 106.5 | — |
 | home | 46 | 7.06 | 6.90 (45) | 0.16 (1) | 148.0 / 217.7 | 165.5 / 165.5 |
 | home-projects | 48 | 7.03 | 5.37 (40) | 0.48 (2) | 117.2 / 174.8 | 244.2 / 283.5 |
 | study | 11 | 1.25 | 1.25 (11) | — | 109.3 / 129.5 | — |

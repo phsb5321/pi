@@ -239,11 +239,19 @@ describe("lane wait", () => {
 
 	it("does not treat an untimed quota or a client error as a lane outage", async () => {
 		const h = await seat(withStatus(() => undefined));
-		for (const message of ["insufficient_quota", "401 auth failed", "400 request id 15001"]) {
+		const messages = [
+			"insufficient_quota",
+			"401 auth failed",
+			"400 request id 15001",
+			"400 messages.512.content.0: unexpected tool_use_id",
+			"400 Invalid 'input[530].call_id': string too long",
+			"Error: 400 max_tokens must be at least 512",
+		];
+		for (const message of messages) {
 			h.setResponses([failed(message)]);
 			await h.session.prompt("original");
 		}
-		expect(h.faux.state.callCount).toBe(3);
+		expect(h.faux.state.callCount).toBe(messages.length);
 		expect(h.eventsOfType("lane_wait")).toEqual([]);
 	});
 

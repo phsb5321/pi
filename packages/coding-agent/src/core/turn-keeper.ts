@@ -36,6 +36,8 @@ export interface TurnRecord {
 	readonly continuedAt?: number;
 	/** The host stopped on purpose (new release, reboot), so the turn is not suspected of having killed it. */
 	readonly planned?: boolean;
+	/** The turn waits for its model lane to reopen. Its transcript ends with an error, but it is not over. */
+	readonly waiting?: boolean;
 }
 
 export class TurnJournal {
@@ -120,7 +122,7 @@ export function findCutTurn(branch: readonly SessionEntry[], record: TurnRecord)
 		} else if (message.role === "assistant") {
 			calls.clear();
 			for (const part of message.content) if (part.type === "toolCall") calls.set(part.id, part.name);
-			ended = message.stopReason !== "toolUse";
+			ended = message.stopReason !== "toolUse" && !(record.waiting && message.stopReason === "error");
 			started = true;
 		}
 	}
@@ -189,6 +191,8 @@ export class TurnKeeper {
 		const unsubscribe = session.subscribe((event) => {
 			if (event.type === "agent_start") this.record(seat);
 			else if (event.type === "agent_settled") this.end(seat);
+			else if (event.type === "lane_wait") this.wait(seat, true);
+			else if (event.type === "lane_wait_end") this.wait(seat, undefined);
 		});
 		const prompt = session.prompt.bind(session);
 		// Read before anything can start here: a record that appears later is this session's own running turn.
@@ -250,6 +254,10 @@ export class TurnKeeper {
 		});
 	}
 
+	private wait(seat: KeptSeat, waiting: true | undefined): void {
+		if (seat.turn && seat.turn.waiting !== waiting) this.save(seat, { ...seat.turn, waiting });
+	}
+
 	/** The turn is over. A turn that `drain` stopped is not: its prompt also settles, but its record is for the next host. */
 	private end(seat: KeptSeat): void {
 		if (seat.turn && !seat.recovering && !seat.stopped) this.save(seat, undefined);
@@ -290,7 +298,12 @@ export class TurnKeeper {
 		if (!record.planned && record.continuedAt !== undefined && now - record.continuedAt < REPEAT_WINDOW_MS)
 			return tell(false, false);
 		// Written before the turn runs again: if it kills this host too, the next one can tell.
-		this.save(seat, { ...record, planned: undefined, continuedAt: record.planned ? record.continuedAt : now });
+		this.save(seat, {
+			...record,
+			planned: undefined,
+			waiting: undefined,
+			continuedAt: record.planned ? record.continuedAt : now,
+		});
 		await tell(true, cut.started);
 		// They are in the record already.
 		for (const text of cut.unsent) await seat.prompt(text);
@@ -305,7 +318,8 @@ export class TurnKeeper {
 		this.draining = true;
 		const seats = [...this.seats.values()].flatMap((seat) => seat.deref() ?? []);
 		for (const seat of seats) if (seat.turn) this.save(seat, { ...seat.turn, planned: true });
-		const busy = () => seats.filter((seat) => !seat.release && !seat.session.isIdle);
+		// A lane can stay closed for an hour, and the next host waits for it just as well.
+		const busy = () => seats.filter((seat) => !seat.release && !seat.turn?.waiting && !seat.session.isIdle);
 		const deadline = Date.now() + ms;
 		while (busy().length > 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
 		for (const seat of seats) {

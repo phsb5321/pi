@@ -7,6 +7,8 @@ const MINUTE = 60_000;
 const STEP = 45_000;
 const MAX_WAIT = 60 * MINUTE;
 const EXPIRED = "Lane still unavailable after 1 hour.";
+// Only where a status code stands: "400 messages.512: ..." is a permanent error.
+const OUTAGE = /^(?:(?:error|http|status|code)[\s:=(]*)*5\d\d\b/i;
 const UNREACHABLE = /\b(?:ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|UND_ERR_CONNECT_TIMEOUT)\b/i;
 
 export type LanePlan =
@@ -72,7 +74,7 @@ export async function planLaneWait(
 	if (reset > deadline) return { kind: "stop", error: tooLate(reset) };
 	if (now >= deadline) return { kind: "stop", error: EXPIRED };
 	if (!blocked) {
-		if (!event.retryAt && !/\b5\d\d\b/.test(errorMessage) && !UNREACHABLE.test(errorMessage)) return;
+		if (!event.retryAt && !OUTAGE.test(errorMessage) && !UNREACHABLE.test(errorMessage)) return;
 		if (!prior && waitMs <= remainingRetryDelay) return;
 	}
 

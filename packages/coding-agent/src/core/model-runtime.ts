@@ -811,6 +811,15 @@ export class ModelRuntime implements Models {
 		await this.refresh({ allowNetwork: false });
 	}
 
+	/** A shared host serves only the model that a seat is assigned to. Refuse another one when it is chosen, not on every later turn. */
+	assertSelectable(model: AnyModel): void {
+		const expected = this.sharedInvocationFence?.expected;
+		if (!expected || (model.provider === expected.provider && model.id === expected.id)) return;
+		throw new Error(
+			`This shared seat is assigned to ${expected.provider}/${expected.id} and cannot change to ${model.provider}/${model.id}. Open the session in a normal Pi to use another model.`,
+		);
+	}
+
 	private assertSharedInvocation(
 		model: AnyModel,
 		operation: SharedInvocationOperation,
