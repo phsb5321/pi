@@ -381,15 +381,22 @@ describe("lane wait", () => {
 		expect(h.faux.state.callCount).toBe(2);
 	});
 
-	it.each(["tui", "rpc"] as const)(
-		"a %s command awaiting idle cancels a lane wait, but a host observer does not",
-		async (mode) => {
+	it.each([
+		{ mode: "tui", checking: false },
+		{ mode: "rpc", checking: false },
+		{ mode: "tui", checking: true },
+		{ mode: "rpc", checking: true },
+	] as const)(
+		"a $mode command awaiting idle cancels a lane wait, but a host observer does not (checking admission: $checking)",
+		async ({ mode, checking }) => {
 			const beforeSettle = vi.fn();
 			const control = vi.fn();
+			const check = vi.fn(() => new Promise<never>(() => {}));
 			const h = await createHarness({
 				extensionFactories: [
 					(pi) => {
 						pi.on("agent_before_settle", beforeSettle);
+						if (checking) pi.on("lane_status", check);
 						pi.registerCommand("new-model", {
 							handler: async (_args, ctx) => {
 								await ctx.waitForIdle();
@@ -417,10 +424,13 @@ describe("lane wait", () => {
 				},
 			});
 			h.setResponses([failed("quota exceeded", 15 * MINUTE), fauxAssistantMessage("unexpected retry")]);
-			const { turn } = await start(h);
+			const turn = h.session.prompt("original");
+			await vi.advanceTimersByTimeAsync(0);
+			expect(check).toHaveBeenCalledTimes(checking ? 1 : 0);
 			const host = h.session.waitForIdle();
 			await vi.advanceTimersByTimeAsync(1000);
-			expect(h.session.isRetrying).toBe(true);
+			expect(h.session.isIdle).toBe(false);
+			expect(h.session.isRetrying).toBe(!checking);
 			const command = h.session.prompt("/new-model");
 			await vi.advanceTimersByTimeAsync(999);
 			expect(control).toHaveBeenCalledWith(true);

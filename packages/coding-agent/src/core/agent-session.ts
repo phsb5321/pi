@@ -3715,7 +3715,9 @@ export class AgentSession {
 				...actions,
 				waitForIdle: () => {
 					// A command needs the seat back. Host observers must not interrupt it.
-					if (this.isRetrying && this._lanePlan?.kind === "wait") runner.createContext().abort();
+					if (this._laneCheck || (this.isRetrying && this._lanePlan?.kind === "wait")) {
+						runner.createContext().abort();
+					}
 					return actions.waitForIdle();
 				},
 			});
