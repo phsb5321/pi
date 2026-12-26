@@ -964,6 +964,22 @@ export interface ContextWithSystemEvent {
 	messages: AgentMessage[];
 }
 
+/** A provider error, then periodic checks while waiting. Times are Unix milliseconds. */
+export interface LaneStatusEvent {
+	type: "lane_status";
+	provider: string;
+	model: string;
+	baseUrl: string;
+	errorMessage: string;
+	retryAt?: number;
+}
+
+export interface LaneStatusEventResult {
+	accepting: boolean;
+	retryAt?: number;
+	reason?: string;
+}
+
 /** Fired before a provider request is sent. Can replace the payload. */
 export interface BeforeProviderRequestEvent {
 	type: "before_provider_request";
@@ -1480,6 +1496,7 @@ export type ExtensionEvent =
 	| ContextEvent
 	| ContextWithSystemEvent
 	| CacheWarmingDecisionEvent
+	| LaneStatusEvent
 	| BeforeProviderRequestEvent
 	| BeforeProviderHeadersEvent
 	| AfterProviderResponseEvent
@@ -1736,6 +1753,7 @@ export interface ExtensionAPI {
 		event: "cache_warming_decision",
 		handler: ExtensionHandler<CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult>,
 	): () => void;
+	on(event: "lane_status", handler: ExtensionHandler<LaneStatusEvent, LaneStatusEventResult>): () => void;
 	on(
 		event: "before_provider_request",
 		handler: ExtensionHandler<BeforeProviderRequestEvent, BeforeProviderRequestEventResult>,

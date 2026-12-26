@@ -112,6 +112,8 @@ export type {
 	InputSource,
 	KeybindingHints,
 	KeybindingsManager,
+	LaneStatusEvent,
+	LaneStatusEventResult,
 	LoadExtensionsResult,
 	LsToolCallEvent,
 	LsToolResultEvent,

@@ -404,6 +404,7 @@ Other operations change the current session without replacing the runtime:
 | `!` or `!!` command | `user_bash` (can intercept) |
 | Extension dialog or custom screen waits for the user | `ui_prompt_start`, `ui_prompt_end` |
 | Idle prompt-cache refresh | `cache_warming_decision` |
+| Provider availability | `lane_status` |
 | Extension registers or removes an MCP server after startup | `mcp_servers_change` |
 
 <a id="events-and-concurrency"></a>
@@ -940,6 +941,22 @@ pi.on("cache_warming_decision", (event, ctx) => {
 ```
 
 Return `{ action: "warm" }` or `{ action: "stop" }` to override; the last handler that returns an action wins. `"stop"` ends warming until the next real request.
+
+#### lane_status
+
+With `PI_LANE_WAIT=1` and automatic retry enabled, terminal and RPC sessions ask extensions about provider failures before deciding whether to wait. Print and JSON sessions never park. The last handler to answer wins. Return nothing if the lane is unknown. The event carries `provider`, `model`, `baseUrl`, `errorMessage` and, when the provider gave a delay, `retryAt` (Unix milliseconds).
+
+```typescript
+pi.on("lane_status", (event) => {
+  if (event.provider !== "my-provider") return;
+  const reset = getKnownReset(event.model);
+  return reset > Date.now() ? { accepting: false, retryAt: reset, reason: "weekly limit" } : { accepting: true };
+});
+```
+
+A blocked lane or a delay longer than `retry.maxAgentDelayMs` skips ordinary retries. Otherwise Pi uses them first. While waiting, Pi checks the lane every 45 seconds with a random start. A blocked lane that starts accepting requests wakes the session. A lane that was accepting all along can still have a model-specific limit: Pi tries once after a minute, then respects the provider's reset. Without a reset or an answer, server and connection failures back off for 1, 2, 4, 8, then 10 minutes. An untimed quota error alone does not park the session.
+
+Pi never selects another model. Changing the model resumes the turn immediately. Input queues as it does during streaming; Escape aborts the turn. Pi stops rather than automatically continuing a turn after more than 12 hours.
 
 ### Model Events
 

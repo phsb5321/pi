@@ -4076,6 +4076,29 @@ export class InteractiveMode {
 				break;
 			}
 
+			case "lane_wait": {
+				// Keep the usual streaming Escape binding: it restores queued text and aborts the whole run.
+				const time = new Date(event.until).toLocaleString("en-GB", { dateStyle: "short", timeStyle: "short" });
+				const action = event.blocked ? "Waiting for lane until" : "Retrying lane at";
+				this.showStatusIndicator(
+					new StatusIndicator(
+						"retry",
+						this.ui,
+						(text) => text,
+						(text) => theme.fg("muted", text),
+						`${action} ${time} (${keyText("app.interrupt")} to cancel)`,
+						{ frames: [] },
+					),
+				);
+				break;
+			}
+
+			case "lane_wait_end":
+				this.clearStatusIndicator("retry");
+				if (event.errorMessage) this.showError(event.errorMessage);
+				this.ui.requestRender();
+				break;
+
 			case "queue_wait_start": {
 				// Gateway queue bounce: one status line that updates in place, Esc cancels the wait.
 				this.retryEscapeHandler ??= this.defaultEditor.onEscape;

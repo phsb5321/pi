@@ -61,6 +61,8 @@ import type {
 	InputEvent,
 	InputEventResult,
 	InputSource,
+	LaneStatusEvent,
+	LaneStatusEventResult,
 	LoadExtensionsResult,
 	MarkdownTransformer,
 	MessageEndEvent,
@@ -192,6 +194,7 @@ type RunnerEmitEvent = Exclude<
 	| ContextEvent
 	| ContextWithSystemEvent
 	| CacheWarmingDecisionEvent
+	| LaneStatusEvent
 	| BeforeProviderRequestEvent
 	| BeforeProviderHeadersEvent
 	| BeforeAgentStartEvent
@@ -1204,14 +1207,34 @@ export class ExtensionRunner {
 
 	/** Returns the event's own action unless a handler overrides it; the last override wins. */
 	async emitCacheWarmingDecision(event: CacheWarmingDecisionEvent): Promise<CacheWarmingAction> {
-		const ctx = this.createContext();
-		let action = event.action;
+		const action = await this.emitDecision(
+			event,
+			(answer) => (answer as CacheWarmingDecisionEventResult | undefined)?.action,
+		);
+		return action ?? event.action;
+	}
 
+	/** An unanswered check is unknown, not permission to send a request. */
+	async emitLaneStatus(event: LaneStatusEvent): Promise<LaneStatusEventResult | undefined> {
+		return this.emitDecision(event, (answer) => {
+			const status = answer as LaneStatusEventResult | undefined;
+			if (typeof status?.accepting !== "boolean") return;
+			if (status.retryAt !== undefined && (!Number.isFinite(status.retryAt) || status.retryAt < 0)) return;
+			return status;
+		});
+	}
+
+	private async emitDecision<T>(
+		event: CacheWarmingDecisionEvent | LaneStatusEvent,
+		read: (answer: unknown) => T | undefined,
+	): Promise<T | undefined> {
+		const ctx = this.createContext();
+		let decision: T | undefined;
 		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, event.type)) {
 			for (const handler of handlers) {
 				try {
-					const result = (await handler(event, ctx)) as CacheWarmingDecisionEventResult | undefined;
-					if (result?.action !== undefined) action = result.action;
+					const result = read(await handler(event, ctx));
+					if (result !== undefined) decision = result;
 				} catch (err) {
 					this.emitError({
 						extensionPath: ext.path,
@@ -1222,8 +1245,7 @@ export class ExtensionRunner {
 				}
 			}
 		}
-
-		return action;
+		return decision;
 	}
 
 	async emitMessageEnd(event: MessageEndEvent): Promise<AgentMessage | undefined> {

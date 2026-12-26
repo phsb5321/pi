@@ -117,6 +117,7 @@ import {
 	wrapRegisteredTools,
 } from "./extensions/index.ts";
 import { type BeforeAgentStartTrigger, emitSessionShutdownEvent } from "./extensions/runner.ts";
+import { type LanePlan, planLaneWait, waitForLane } from "./lane-wait.ts";
 import { createToolNameMatcher, isMcpToolName } from "./mcp-servers.ts";
 import { type BashExecutionMessage, type CustomMessage, convertToLlm } from "./messages.ts";
 import { ModelRegistry } from "./model-registry.ts";
@@ -239,6 +240,8 @@ export type AgentSessionEvent =
 	| { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
 	| { type: "queue_wait_start"; waitMs: number; waitCount: number; totalWaitMs: number }
 	| { type: "queue_wait_end" }
+	| { type: "lane_wait"; until: number; blocked: boolean }
+	| { type: "lane_wait_end"; errorMessage?: string }
 	| {
 			type: "summarization_retry_scheduled";
 			attempt: number;
@@ -471,6 +474,7 @@ export class AgentSession {
 	// Retry state
 	private _retryAbortController: AbortController | undefined = undefined;
 	private _retryAttempt = 0;
+	private _lanePlan?: LanePlan;
 	/** Gateway queue waits in the current prompt; not part of the retry budget. */
 	private _queueWaitTotalMs = 0;
 	private _queueWaitCount = 0;
@@ -1278,6 +1282,34 @@ export class AgentSession {
 
 		// Emit to extensions first, then notify public listeners.
 		await this._emitExtensionEvent(event);
+		if (event.type === "message_end" && event.message.role === "assistant") {
+			const message = event.message;
+			if (
+				message.stopReason === "error" &&
+				!message.gatewayQueued &&
+				process.env.PI_LANE_WAIT === "1" &&
+				(this._extensionMode === "tui" || this._extensionMode === "rpc") &&
+				this.autoRetryEnabled &&
+				!this._agentRunAbortRequested &&
+				!isContextOverflow(message, (this._modelForMessage(message) ?? this.model)?.contextWindow ?? 0)
+			) {
+				const settings = this.settingsManager.getRetrySettings();
+				const canRetry = this._retryAttempt < settings.maxRetries && isRetryableAssistantError(message);
+				this._lanePlan = await planLaneWait(
+					message,
+					this._modelForMessage(message)?.baseUrl ?? "",
+					this._extensionRunner,
+					this.agent.signal,
+					canRetry ? settings.maxAgentDelayMs : -1,
+					this._lanePlan,
+				);
+				if (this._lanePlan?.kind === "stop") {
+					message.errorMessage = `${message.errorMessage ?? "Provider unavailable"} ${this._lanePlan.error}`;
+				}
+			} else {
+				this._lanePlan = undefined;
+			}
+		}
 		this._emit(event.type === "agent_end" ? { ...event, willRetry: this._willRetryAfterAgentEnd(event) } : event);
 
 		// Handle session persistence
@@ -1343,6 +1375,7 @@ export class AgentSession {
 			const message = event.messages[i];
 			if (message.role === "assistant") {
 				const assistant = message as AssistantMessage;
+				if (this._lanePlan) return this._lanePlan.kind === "wait";
 				if (assistant.gatewayQueued) {
 					return this._queueWaitTotalMs + this._queueWaitDelayMs(assistant, settings) <= settings.maxQueueWaitMs;
 				}
@@ -2122,6 +2155,7 @@ export class AgentSession {
 		} finally {
 			if (this._agentRunAbortRequested) this._finishCancelledRetry();
 			this._failedResponse = undefined;
+			this._lanePlan = undefined;
 			this._runSystemPromptOptions = undefined;
 			this._flushPendingBashMessages();
 			this._flushPendingCustomMessages();
@@ -2197,7 +2231,7 @@ export class AgentSession {
 		}
 		if (!message) return this.agent.hasQueuedMessages();
 
-		if (this._isRetryableError(message) && (await this._prepareRetry(message))) {
+		if ((this._lanePlan || this._isRetryableError(message)) && (await this._prepareRetry(message))) {
 			if (this._agentRunAbortRequested) this._finishCancelledRetry();
 			this._failedResponse = message;
 			return !this._agentRunAbortRequested;
@@ -2795,6 +2829,10 @@ export class AgentSession {
 		source: "set" | "cycle" | "restore",
 	): Promise<void> {
 		if (modelsAreEqual(previousModel, nextModel)) return;
+		if (this._lanePlan?.kind === "wait") {
+			this._retryAbortController?.abort("model_select");
+			this._lanePlan = undefined;
+		}
 		await this._extensionRunner.emit({
 			type: "model_select",
 			model: nextModel,
@@ -4104,6 +4142,30 @@ export class AgentSession {
 			return false;
 		}
 		if (message.gatewayQueued) return this._prepareQueueWait(message, settings);
+		if (this._lanePlan?.kind === "stop") return false;
+		if (this._lanePlan?.kind === "wait") {
+			const controller = new AbortController();
+			this._retryAbortController = controller;
+			let errorMessage: string | undefined;
+			try {
+				errorMessage = await waitForLane(
+					this._lanePlan,
+					this._extensionRunner,
+					controller.signal,
+					(until, blocked) => {
+						this._emit({ type: "lane_wait", until, blocked });
+					},
+				);
+			} catch (error) {
+				if (!controller.signal.aborted) throw error;
+			} finally {
+				this._retryAbortController = undefined;
+				this._emit({ type: "lane_wait_end", errorMessage });
+			}
+			if (errorMessage || (controller.signal.aborted && controller.signal.reason !== "model_select")) return false;
+			this._omitRecoveryAttempt(message);
+			return true;
+		}
 
 		this._retryAttempt++;
 
