@@ -12,7 +12,7 @@
  */
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { getAgentDir } from "./config.ts";
+import { APP_NAME, getAgentDir } from "./config.ts";
 import { applyHttpProxySettings, configureHttpDispatcher } from "./core/http-dispatcher.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
 import { endFailedSeat } from "./modes/shared-host/hosted-interface.ts";
@@ -21,6 +21,10 @@ import { getPilotHostAuthority, type PilotExtensionSet, startPilotHost } from ".
 const USAGE =
 	"usage: shared-pilot-host --sessions <dir> [--socket-dir <dir>] [--scratch-dir <dir>] [--agent-dir <dir>] [--extensions launcher|builtin] [--extension <path>]... [--unload-after <seconds>] [--max-loaded <sessions>] [--faux]\n" +
 	"  the owner authority must be configured by a preload: node --import <owner module> shared-pilot-host ...";
+
+// The name of a standalone pi. Schedulers and out-of-memory policies that know pi by its process name must treat the
+// process of many seats at least as well as the process of one.
+process.title = APP_NAME;
 
 async function main(argv: string[]): Promise<number> {
 	const { values } = parseArgs({

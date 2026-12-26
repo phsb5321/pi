@@ -476,6 +476,23 @@ export function parseOpenRequest(request: unknown): PilotOpenRequest {
 	return { sessionFile, cwd, env: Object.freeze(snapshot), model, unloaded };
 }
 
+/** Runs tasks in the order they came, at most `limit` at a time. */
+function limitConcurrency(limit: number): <T>(task: () => Promise<T>) => Promise<T> {
+	let free = limit;
+	const waiting: Array<() => void> = [];
+	return async (task) => {
+		if (free > 0) free--;
+		else await new Promise<void>((resolve) => waiting.push(resolve));
+		try {
+			return await task();
+		} finally {
+			const next = waiting.shift();
+			if (next) next();
+			else free++;
+		}
+	};
+}
+
 export async function startPilotHost(options: PilotHostOptions): Promise<PilotHost> {
 	const log = options.log ?? (() => {});
 	// Every seat's screen listens for the process exit, so the default warning at 11 listeners means nothing here.
@@ -538,12 +555,14 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 					objection: (session) => session.extensionRunner.findUnloadObjection(),
 				})
 			: undefined;
+	// `SessionLru` has its own limit. Without it, every pane of a restarted host asks for its session at the same moment.
+	const oneOfFew = limitConcurrency(MAX_LOADING);
 	const opener = new PilotOpener(
 		{
 			sessionsDir: options.sessionsDir,
 			plan: async (request) => {
 				const seat = await plan(request, deps);
-				if (!sessions) return seat;
+				if (!sessions) return { ...seat, create: (context) => oneOfFew(() => seat.create(context)) };
 				const load = async (_file: string, context: SharedClientContext) => ({
 					session: await seat.create(context),
 				});

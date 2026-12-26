@@ -281,6 +281,13 @@ describe("shared pilot host: idle sessions are unloaded", () => {
 		expect(requests.at(-1)).toEqual(expect.arrayContaining(["first", "echo: slow", "second"]));
 	});
 
+	it("loads at most two seats at a time, also when nothing is ever unloaded", async () => {
+		const { loads, open } = await start({ unloadAfterMs: 0 });
+		const seats = await Promise.all(["a", "b", "c", "d", "e"].map((name) => open(name)));
+		expect(seats).toHaveLength(5);
+		expect(loads.most).toBeLessThanOrEqual(2);
+	});
+
 	it("gives a session back on request, but not while a pane is attached", async () => {
 		const { host, open } = await start({ unloadAfterMs: 0 });
 		const ask = (line: string) =>
