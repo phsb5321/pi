@@ -564,6 +564,7 @@ export async function findInitialModel(options: {
 	defaultThinkingLevel?: ThinkingLevel;
 	modelThinkingLevels?: Record<string, ThinkingLevel>;
 	modelRuntime: ModelRuntime;
+	allowedProviders?: ReadonlySet<string>;
 }): Promise<InitialModelResult> {
 	const {
 		scopedModels,
@@ -577,9 +578,9 @@ export async function findInitialModel(options: {
 
 	let model: Model<Api> | undefined;
 
-	// 1. Use first model from scoped models (skip if continuing/resuming)
-	if (scopedModels.length > 0 && !isContinuing) {
-		const scopedModel = scopedModels[0];
+	const allows = (provider: string) => options.allowedProviders?.has(provider) ?? true;
+	const scopedModel = !isContinuing && scopedModels.find(({ model }) => allows(model.provider));
+	if (scopedModel) {
 		const perModel = modelThinkingLevels?.[`${scopedModel.model.provider}/${scopedModel.model.id}`];
 		return {
 			model: scopedModel.model,
@@ -594,7 +595,12 @@ export async function findInitialModel(options: {
 	const pending = new Map<string, string>();
 	if (process.env.PI_OFFLINE === undefined) {
 		for (const provider of modelRuntime.getProviders()) {
-			if (provider.getDefaultModelId && provider.refreshModels && modelRuntime.hasConfiguredAuth(provider.id)) {
+			if (
+				allows(provider.id) &&
+				provider.getDefaultModelId &&
+				provider.refreshModels &&
+				modelRuntime.hasConfiguredAuth(provider.id)
+			) {
 				pending.set(provider.id, provider.name);
 			}
 		}
@@ -612,7 +618,7 @@ export async function findInitialModel(options: {
 	}
 
 	async function restore(provider: string, id: string) {
-		if (!modelRuntime.hasConfiguredAuth(provider)) return undefined;
+		if (!allows(provider) || !modelRuntime.hasConfiguredAuth(provider)) return undefined;
 		const cached = modelRuntime.getModel(provider, id);
 		if (cached || !pending.has(provider)) return cached;
 		await discover(provider);
@@ -627,7 +633,10 @@ export async function findInitialModel(options: {
 	if (!model && defaultProvider && defaultModelId) model = await restore(defaultProvider, defaultModelId);
 
 	if (!model) {
-		const byProvider = Map.groupBy(modelRuntime.getAvailableSnapshot(), (entry) => entry.provider);
+		const byProvider = Map.groupBy(
+			modelRuntime.getAvailableSnapshot().filter((entry) => allows(entry.provider)),
+			(entry) => entry.provider,
+		);
 		const providers = new Set([...Object.keys(defaultModelPerProvider), ...byProvider.keys(), ...pending.keys()]);
 		for (const id of providers) {
 			let models = byProvider.get(id);
@@ -639,7 +648,7 @@ export async function findInitialModel(options: {
 			model = findProviderDefault(modelRuntime, id, models);
 			if (model) break;
 		}
-		model ??= modelRuntime.getAvailableSnapshot()[0];
+		model ??= modelRuntime.getAvailableSnapshot().find((entry) => allows(entry.provider));
 	}
 	const perModel = model && modelThinkingLevels?.[`${model.provider}/${model.id}`];
 	return {

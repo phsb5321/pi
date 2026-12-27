@@ -40,7 +40,13 @@ describe("AgentSessionRuntime characterization", () => {
 
 	async function createRuntimeForTest(
 		extensionFactory: ExtensionFactory,
-		options?: { cwd?: string; sessionDir?: string; bootstrapModel?: boolean; bootstrapThinkingLevel?: boolean },
+		options?: {
+			cwd?: string;
+			sessionDir?: string;
+			bootstrapModel?: boolean;
+			bootstrapThinkingLevel?: boolean;
+			allowedStartupProviders?: ReadonlySet<string>;
+		},
 	) {
 		const tempDir =
 			options?.cwd ?? join(tmpdir(), `pi-runtime-suite-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -88,7 +94,12 @@ describe("AgentSessionRuntime characterization", () => {
 				noThemes: true,
 			},
 		};
-		const createRuntime: CreateAgentSessionRuntimeFactory = async ({ cwd, sessionManager, sessionStartEvent }) => {
+		const createRuntime: CreateAgentSessionRuntimeFactory = async ({
+			cwd,
+			sessionManager,
+			sessionStartEvent,
+			modelSelection,
+		}) => {
 			const services = await createAgentSessionServices({
 				...runtimeOptions,
 				cwd,
@@ -98,8 +109,9 @@ describe("AgentSessionRuntime characterization", () => {
 					services,
 					sessionManager,
 					sessionStartEvent,
-					model: runtimeOptions.model,
-					thinkingLevel: runtimeOptions.thinkingLevel,
+					model: modelSelection?.model ?? runtimeOptions.model,
+					allowedStartupProviders: options?.allowedStartupProviders,
+					thinkingLevel: modelSelection?.thinkingLevel ?? runtimeOptions.thinkingLevel,
 				})),
 				services,
 				diagnostics: services.diagnostics,
@@ -351,6 +363,29 @@ describe("AgentSessionRuntime characterization", () => {
 			{ type: "session_shutdown", reason: "resume", targetSessionFile: originalSessionFile },
 			{ type: "session_start", reason: "resume", previousSessionFile: secondSessionFile },
 		]);
+	});
+
+	it("starts a new conversation with the seat's model and thinking level", async () => {
+		const { runtime, faux } = await createRuntimeForTest(() => {});
+		await runtime.session.setModel(faux.getModel("faux-2")!, { persist: false });
+		await runtime.newSession();
+		expect(runtime.session.model?.id).toBe("faux-2");
+
+		await runtime.session.setModel(faux.getModel("faux-1")!, { persist: false });
+		runtime.session.setThinkingLevel("high");
+		await runtime.newSession();
+		expect(runtime.session.thinkingLevel).toBe("high");
+	});
+
+	it.each([true, false])("does not start on an ineligible provider (explicit: %s)", async (bootstrapModel) => {
+		const { runtime } = await createRuntimeForTest(() => {}, {
+			bootstrapModel,
+			allowedStartupProviders: new Set(["western-only"]),
+		});
+		expect(runtime.session.model?.provider).toBe("unknown");
+		expect(runtime.modelFallbackMessage).toMatch(/not allowed|no eligible/i);
+		await runtime.newSession();
+		expect(runtime.session.model?.provider).toBe("unknown");
 	});
 
 	it("honors session_before_switch cancellation for new and resume", async () => {

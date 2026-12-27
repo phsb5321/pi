@@ -904,6 +904,28 @@ describe("default model selection", () => {
 		expect(result.model?.id).toBe("anthropic/claude-opus-4-6");
 	});
 
+	test("findInitialModel falls back only to providers that the seat may start on", async () => {
+		const seen = (provider: string, id: string) => ({ provider, id }) as Model<"anthropic-messages">;
+		const kimi = seen("kimi-coding", "k3.1-pro");
+		const claude = seen("claude-lane", "claude-opus-5-6");
+		const start = async (available: Model<"anthropic-messages">[], allowedProviders?: ReadonlySet<string>) => {
+			const modelRuntime = {
+				getProviders: () => [],
+				getProvider: () => undefined,
+				hasConfiguredAuth: (provider: string) => provider !== "minimax",
+				getAvailableSnapshot: () => available,
+			} as unknown as Parameters<typeof findInitialModel>[0]["modelRuntime"];
+			const closedDefault = { defaultProvider: "minimax", defaultModelId: "MiniMax-M4" };
+			const options = { scopedModels: [], isContinuing: false, modelRuntime, allowedProviders, ...closedDefault };
+			return (await findInitialModel(options)).model?.provider;
+		};
+
+		// Without the list, a closed default hands the seat to whichever model comes first.
+		expect(await start([kimi, claude])).toBe("kimi-coding");
+		expect(await start([kimi, claude], new Set(["claude-lane"]))).toBe("claude-lane");
+		expect(await start([kimi], new Set(["claude-lane"]))).toBeUndefined();
+	});
+
 	test("findInitialModel ignores an unauthenticated saved default", async () => {
 		const savedDeepSeekModel: Model<"anthropic-messages"> = {
 			id: "deepseek-v4-flash",

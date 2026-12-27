@@ -59,6 +59,8 @@ export interface CreateAgentSessionOptions {
 
 	/** Model to use. Default: from settings, else first available */
 	model?: Model<any>;
+	/** Providers eligible for initial selection, including restore and fallback. Empty allows none. */
+	allowedStartupProviders?: ReadonlySet<string>;
 	/** Thinking level. Default: from settings, else 'medium' (clamped to model capabilities) */
 	thinkingLevel?: ThinkingLevel;
 	/** Models available for cycling (Ctrl+P in interactive mode) */
@@ -243,6 +245,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 	let model = options.model;
 	let modelFallbackMessage: string | undefined;
+	const allowedProviders = options.allowedStartupProviders;
+	if (model && allowedProviders && !allowedProviders.has(model.provider)) {
+		modelFallbackMessage = `Provider ${model.provider} is not allowed for this seat's startup.`;
+		model = undefined;
+	}
 
 	// Assistant messages name the physical model that answered, so a virtual selection is only in
 	// model_change entries.
@@ -250,7 +257,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 		modelRuntime.getModel(provider, modelId),
 	);
 
-	if (!model) {
+	// Refuse an explicitly selected ineligible model without selecting another behind the operator's back.
+	if (!model && !modelFallbackMessage) {
 		const result = await findInitialModel({
 			scopedModels: [],
 			isContinuing: hasExistingSession,
@@ -260,11 +268,15 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 			defaultThinkingLevel: settingsManager.getDefaultThinkingLevel(),
 			modelThinkingLevels: settingsManager.getAllModelThinkingLevels(),
 			modelRuntime,
+			allowedProviders,
 		});
 		model = result.model;
 		modelFallbackMessage = result.fallbackMessage;
 		if (!model) {
-			modelFallbackMessage = [modelFallbackMessage, formatNoModelsAvailableMessage()].filter(Boolean).join(" ");
+			const unavailable = allowedProviders
+				? "No eligible startup model for this seat. Select an approved provider."
+				: formatNoModelsAvailableMessage();
+			modelFallbackMessage = [modelFallbackMessage, unavailable].filter(Boolean).join(" ");
 		} else if (modelFallbackMessage) {
 			modelFallbackMessage += ` Using ${model.provider}/${model.id}`;
 		}

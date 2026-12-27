@@ -41,6 +41,8 @@ export type CreateAgentSessionRuntimeFactory = (options: {
 	sessionManager: SessionManager;
 	sessionStartEvent?: SessionStartEvent;
 	projectTrustContext?: ProjectTrustContext;
+	/** The outgoing seat's selection for /new, not for /resume or /fork. */
+	modelSelection?: Pick<AgentSession, "model" | "thinkingLevel">;
 }) => Promise<CreateAgentSessionRuntimeResult>;
 
 /**
@@ -277,6 +279,7 @@ export class AgentSessionRuntime {
 			sessionManager.newSession({ parentSession: options.parentSession });
 		}
 
+		const { model, thinkingLevel } = this.session;
 		await this.teardownCurrent("new", sessionManager.getSessionFile());
 		this.apply(
 			await this.createRuntime({
@@ -284,6 +287,7 @@ export class AgentSessionRuntime {
 				agentDir: this.services.agentDir,
 				sessionManager,
 				sessionStartEvent: { type: "session_start", reason: "new", previousSessionFile },
+				modelSelection: model && model.api !== "unknown" ? { model, thinkingLevel } : undefined,
 			}),
 		);
 		if (options?.setup) {

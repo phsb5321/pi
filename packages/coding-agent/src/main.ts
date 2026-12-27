@@ -832,12 +832,15 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 			console.error(chalk.dim(event.message));
 		}
 	};
+	const startupProviders = process.env.PI_STARTUP_ALLOWED_PROVIDERS;
+	const allowedStartupProviders = startupProviders === undefined ? undefined : new Set(startupProviders.split(","));
 	const createRuntime: CreateAgentSessionRuntimeFactory = async ({
 		cwd,
 		agentDir,
 		sessionManager,
 		sessionStartEvent,
 		projectTrustContext,
+		modelSelection,
 	}) => {
 		const isInitialRuntime = sessionStartEvent === undefined;
 		const projectTrustDiagnostics: AgentSessionRuntimeDiagnostic[] = [];
@@ -928,7 +931,7 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 			diagnostics: sessionOptionDiagnostics,
 		} = buildSessionOptions(
 			parsed,
-			scopedModels,
+			scopedModels.filter(({ model }) => allowedStartupProviders?.has(model.provider) ?? true),
 			sessionManager.buildSessionContext().messages.length > 0,
 			modelRuntime,
 			settingsManager,
@@ -967,12 +970,17 @@ export async function main(cliArgs: string[], options?: MainOptions) {
 			process.exit(0);
 		}
 
+		const outgoingModel = modelSelection?.model;
+		const model = outgoingModel
+			? (modelRuntime.getModel(outgoingModel.provider, outgoingModel.id) ?? outgoingModel)
+			: sessionOptions.model;
 		const created = await createAgentSessionFromServices({
 			services,
 			sessionManager,
 			sessionStartEvent,
-			model: sessionOptions.model,
-			thinkingLevel: sessionOptions.thinkingLevel,
+			model,
+			allowedStartupProviders,
+			thinkingLevel: modelSelection?.thinkingLevel ?? sessionOptions.thinkingLevel,
 			scopedModels: sessionOptions.scopedModels,
 			tools: sessionOptions.tools,
 			excludeTools: sessionOptions.excludeTools,
