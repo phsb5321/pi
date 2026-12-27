@@ -210,6 +210,10 @@ export class PilotOpener {
 			cwd: plan.cwd,
 			env: request.env,
 			open: (context) => plan.create(context),
+			onReleased: () => {
+				this.seats.delete(file);
+				this.claims.delete(clientId);
+			},
 		});
 		const seat: PilotSeat = { clientId, sessionId, sessionFile: file, cwd: plan.cwd };
 		this.seats.set(file, { seat, secret, plan });

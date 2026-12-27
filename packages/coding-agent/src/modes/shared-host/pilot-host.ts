@@ -55,6 +55,7 @@ import {
 } from "@earendil-works/pi-ai/compat";
 import { parseArgs } from "../../cli/args.ts";
 import { getAgentDir } from "../../config.ts";
+import { registerExtensionProviders } from "../../core/agent-session-services.ts";
 import { disableExtensionTranspileCache } from "../../core/extensions/loader.ts";
 import { ModelRuntime, type SharedProviderAuthority } from "../../core/model-runtime.ts";
 import { type ScopedConfigValueOptions, seatConfigScope } from "../../core/resolve-config-value.ts";
@@ -364,6 +365,31 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 			// One fresh runtime per seat: a shared runtime would let one seat's binding stand for another.
 			// Key commands such as a privacy gate or an account choice look at the seat's directory and environment.
 			const modelRuntime = await deps.createModelRuntime(seatConfigScope(cwd, context.env));
+			modelRuntime.preserveHostRegistrations();
+			context.keepHostProviders?.();
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir: deps.agentDir,
+				settingsManager,
+				extensionFactories: builtInExtensions,
+				extensionSeat: { cwd, env: context.env },
+				...(deps.extensions === "builtin"
+					? {
+							// Without discovery nothing finds the built-ins, so name them.
+							noExtensions: true,
+							additionalExtensionPaths: builtInExtensions.map(({ name }) => `${BUILTIN_PATH_PREFIX}${name}`),
+						}
+					: {
+							noExtensions: flags.noExtensions,
+							additionalExtensionPaths: [...deps.extensionPaths, ...(flags.extensions ?? [])],
+						}),
+				additionalSkillPaths: flags.skills,
+				noSkills: flags.noSkills,
+				appendSystemPrompt: flags.appendSystemPrompt,
+			});
+			await loader.reload();
+			// The assigned model (or its API) may be supplied by an extension. Check the effective catalog.
+			const diagnostics = await registerExtensionProviders(loader, modelRuntime);
 			const model = modelRuntime.getModel(binding.provider, binding.model);
 			if (!model) throw new Error(`Model ${binding.provider}/${binding.model} is not available in the shared host`);
 			if (binding.api !== undefined && model.api !== binding.api)
@@ -390,28 +416,6 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 			if (authorize(preparation) !== true) throw new Error("Shared provider invocation refused by current owner");
 			// A replacement assignment, even with the same selector, cannot take over the resident runtime.
 			const revalidate = recheck(binding, preparation);
-			context.keepHostProviders?.();
-			const loader = new DefaultResourceLoader({
-				cwd,
-				agentDir: deps.agentDir,
-				settingsManager,
-				extensionFactories: builtInExtensions,
-				extensionSeat: { cwd, env: context.env },
-				...(deps.extensions === "builtin"
-					? {
-							// Without discovery nothing finds the built-ins, so name them.
-							noExtensions: true,
-							additionalExtensionPaths: builtInExtensions.map(({ name }) => `${BUILTIN_PATH_PREFIX}${name}`),
-						}
-					: {
-							noExtensions: flags.noExtensions,
-							additionalExtensionPaths: [...deps.extensionPaths, ...(flags.extensions ?? [])],
-						}),
-				additionalSkillPaths: flags.skills,
-				noSkills: flags.noSkills,
-				appendSystemPrompt: flags.appendSystemPrompt,
-			});
-			await loader.reload();
 			const { session } = await createAgentSession({
 				cwd,
 				agentDir: deps.agentDir,
@@ -436,7 +440,7 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 					modelRuntime,
 					settingsManager,
 					resourceLoader: loader,
-					diagnostics: [],
+					diagnostics,
 				}),
 			);
 			session.subscribe((event) => {

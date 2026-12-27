@@ -107,6 +107,8 @@ export type SharedHostedSession = Omit<AgentSession, "dispose"> & {
 };
 
 export interface SharedClientRegistration extends SharedClientCredentials {
+	/** Forget the opener's plan only after the writer was verifiably disposed. */
+	readonly onReleased?: () => void;
 	readonly cwd: string;
 	readonly env: Readonly<Record<string, string | undefined>>;
 	/** Create the client's session. Its SessionManager must use `context.cwd`. */
@@ -132,6 +134,12 @@ export interface SharedInterfacePane {
 	readonly terminal: Terminal;
 	/** Disconnects the pane: its user quit. */
 	readonly leave: () => void;
+	/** Ask this relay (not the TUI) for consent, then save the editor and relinquish this writer. */
+	readonly reopen?: (
+		model: string,
+		child: boolean,
+		prepare: () => Promise<{ id: string; name?: string }>,
+	) => Promise<boolean>;
 	/** The end of the chat, for a seat that was never loaded in this host and so has no last screen. */
 	readonly messages: () => readonly AgentMessage[];
 	/** Loads the session if the host unloaded it, and keeps it loaded until the returned release is called. Counts as use. */
@@ -165,7 +173,11 @@ export interface SharedAttachment {
 	readonly cwd: string;
 	readonly env: Readonly<Record<string, string>>;
 	/** Connect a terminal to the seat's own interface. Absent when the session came without one. */
-	readonly present?: (terminal: Terminal, leave: () => void) => SharedInterfaceConnection;
+	readonly present?: (
+		terminal: Terminal,
+		leave: () => void,
+		reopen?: SharedInterfacePane["reopen"],
+	) => SharedInterfaceConnection;
 	/** Entries after `options.after` up to attach time (all when no cursor), read on each access. */
 	readonly missed: readonly SessionEntry[];
 	subscribe(listener: (event: SharedAttachmentEvent) => void): () => void;
@@ -204,6 +216,7 @@ interface PendingUi {
 }
 
 interface HostedClient {
+	readonly onReleased?: () => void;
 	draft?: SharedDraft;
 	inputs: number;
 	reloadState: "ready" | "reloading" | "failed";
@@ -544,6 +557,7 @@ export class SharedSessionHost {
 			reloadState: "ready",
 			run,
 			releaseScratch: dropScratch,
+			onReleased: registration.onReleased,
 			secretDigest: digest(secret),
 			context,
 			session,
@@ -568,7 +582,8 @@ export class SharedSessionHost {
 
 	/** Whether a client currently has an attachment. */
 	isAttached(clientId: string): boolean {
-		return this.clients.get(clientId)?.current !== undefined;
+		const client = this.clients.get(clientId);
+		return client?.current !== undefined || client?.releasing !== undefined;
 	}
 
 	private deliver(hosted: HostedClient, event: SharedAttachmentEvent): void {
@@ -714,13 +729,13 @@ export class SharedSessionHost {
 			env: context.env,
 			present:
 				ui &&
-				((terminal, leave) => {
+				((terminal, leave, reopen) => {
 					if (this.closed || !attached()) throw new Error("Shared client is detached");
 					// The interface follows the session itself. Nobody reads this attachment's events, so keep none.
 					state.buffer = undefined;
 					const wake = async () => (await session.prepareCommand?.()) ?? (() => {});
 					const messages = () => session.messages.slice(-20);
-					return ui.connect({ terminal, leave, messages, wake });
+					return ui.connect({ terminal, leave, messages, wake, reopen });
 				}),
 			draftKey: () => (!this.closed && attached() ? draft : undefined),
 			replyDrafts: () => (!this.closed && attached() ? replies : undefined),
@@ -844,6 +859,7 @@ export class SharedSessionHost {
 			// Only after the session is released: a tool of this seat may still have been writing into its root.
 			hosted.releaseScratch();
 			this.clients.delete(clientId);
+			hosted.onReleased?.();
 		})();
 		return hosted.releasing;
 	}

@@ -1261,21 +1261,21 @@ export class SessionManager {
 		}
 		if (!this.persist || !this.sessionFile) return;
 
-		if (!this.flushed) {
-			if (!this._hasConversation()) return;
-			mkdirSync(dirname(this.sessionFile), { recursive: true });
-			const fd = openSync(this.sessionFile, "wx");
-			try {
-				for (const e of this.fileEntries) {
-					writeFileSync(fd, `${JSON.stringify(e)}\n`);
-				}
-			} finally {
-				closeSync(fd);
-			}
-			this.flushed = true;
-		} else {
-			appendFileSync(this.sessionFile, `${JSON.stringify(entry)}\n`);
+		if (this.flushed) appendFileSync(this.sessionFile, `${JSON.stringify(entry)}\n`);
+		else if (this._hasConversation()) this.ensureSessionFile();
+	}
+
+	/** A handoff needs a stable parent id even before the first user message. Never replace an existing file. */
+	ensureSessionFile(): void {
+		if (this.flushed || !this.persist || !this.sessionFile || this.writerCustody) return;
+		mkdirSync(dirname(this.sessionFile), { recursive: true });
+		const fd = openSync(this.sessionFile, "wx", 0o600);
+		try {
+			for (const entry of this.fileEntries) writeFileSync(fd, `${JSON.stringify(entry)}\n`);
+		} finally {
+			closeSync(fd);
 		}
+		this.flushed = true;
 	}
 
 	private _appendEntry(entry: SessionEntry): void {

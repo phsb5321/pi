@@ -19,10 +19,14 @@
  * replacing it. Upgrade path: let the opener move a seat to another session file.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
+import { writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { type ProgramStatus, sliceByColumn, type Terminal, TuiMainScreen } from "@earendil-works/pi-tui";
 import type { AgentSession } from "../../core/agent-session.ts";
 import { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
 import type { AgentSessionServices } from "../../core/agent-session-services.ts";
+import { SessionManager } from "../../core/session-manager.ts";
 import type {
 	SharedInterface,
 	SharedInterfaceConnection,
@@ -196,6 +200,9 @@ class SeatTerminal implements Terminal {
 	}
 }
 
+type NewSession = NonNullable<Parameters<AgentSessionRuntime["newSession"]>[0]>;
+type ChildRequest = NewSession & { hostedModel?: { target: string; draft?: string } };
+
 /** The runtime the interface sees. The host owns the session, so nothing here ends or replaces it. */
 class HostedSessionRuntime extends AgentSessionRuntime {
 	private readonly refuse: (action: string) => void;
@@ -210,7 +217,18 @@ class HostedSessionRuntime extends AgentSessionRuntime {
 		return Promise.resolve({ cancelled: true });
 	}
 
-	override newSession(): Promise<{ cancelled: boolean }> {
+	requestChild?: (target: string, child: ChildRequest) => Promise<boolean>;
+
+	override async newSession(options?: ChildRequest): Promise<{ cancelled: boolean }> {
+		// Parity supplies the parent-bound setup. It cannot authorize anything: the relay still asks the person.
+		if (
+			options?.hostedModel &&
+			options.parentSession === this.session.sessionFile &&
+			options.setup &&
+			this.requestChild
+		) {
+			return { cancelled: !(await this.requestChild(options.hostedModel.target, options)) };
+		}
 		return this.keepSession("start a new session");
 	}
 
@@ -238,16 +256,19 @@ class HostedInteractiveMode extends InteractiveMode {
 	private readonly enter: Run;
 	private readonly leave: () => void;
 	private readonly operations: BashOperations;
+	private readonly relay: () => SharedInterfacePane["reopen"];
+	private changing = false;
 	/** Messages sent before start-up was done. */
 	private readonly early: string[] = [];
 
 	constructor(
 		session: AgentSession,
-		runtime: AgentSessionRuntime,
+		runtime: HostedSessionRuntime,
 		terminal: Terminal,
 		operations: BashOperations,
 		enter: Run,
 		leave: () => void,
+		relay: () => SharedInterfacePane["reopen"],
 		env: Readonly<Record<string, string>>,
 	) {
 		super(runtime, { terminal });
@@ -259,6 +280,69 @@ class HostedInteractiveMode extends InteractiveMode {
 		this.operations = operations;
 		this.enter = enter;
 		this.leave = leave;
+		this.relay = relay;
+		this.requestModelChange = async (target) => {
+			await this.changeModel(target);
+		};
+		runtime.requestChild = (target, child) => this.changeModel(target, child);
+	}
+
+	private async changeModel(target: string, child?: ChildRequest): Promise<boolean> {
+		const session = this.hostedSession;
+		const parent = session.sessionFile;
+		const reopen = this.relay();
+		if (this.changing) return false;
+		this.changing = true;
+		try {
+			if (!parent || !reopen) throw new Error("Attach the pane with the current Pi launcher and try again");
+			const changed = await reopen(target, !!child, async () => {
+				if (!session.isIdle && !session.isWaitingForLane)
+					throw new Error("Wait for this turn or cancel it, then retry");
+				if (session.isBashRunning || session.isCompacting)
+					throw new Error("Wait for the current operation and retry");
+				// Same policy as Escape: queued text is recoverable but never submitted to a different model as a command.
+				const queued = this.restoreQueuedMessagesToEditor();
+				const resume = await session.interruptLaneWait();
+				if (session.unrecordedState)
+					throw new Error(`Cannot switch while ${session.unrecordedState}; finish it and retry`);
+				session.sessionManager.ensureSessionFile();
+				const manager = child
+					? SessionManager.create(session.sessionManager.getCwd(), dirname(parent), { parentSession: parent })
+					: session.sessionManager;
+				if (child) {
+					await child.setup?.(manager);
+					manager.ensureSessionFile();
+				}
+				const file = manager.getSessionFile();
+				if (
+					!file ||
+					dirname(file) !== dirname(parent) ||
+					(child && (file === parent || manager.getHeader()?.parentSession !== parent))
+				)
+					throw new Error("Invalid child session; resume the parent");
+				const draft = [child?.hostedModel?.draft, this.draft].filter(Boolean).join("\n\n");
+				const id = randomUUID();
+				const data = {
+					file,
+					parent,
+					sessionId: manager.getSessionId(),
+					model: target.replace(/:(off|minimal|low|medium|high|xhigh|max)$/, ""),
+					child: !!child,
+					resume,
+					draft,
+					queued,
+				};
+				writeFileSync(join(dirname(file), `.pi-${id}.handoff`), JSON.stringify(data), { mode: 0o600, flag: "wx" });
+				return { id, name: child ? basename(file) : undefined };
+			});
+			if (!changed) this.showStatus("Model change cancelled");
+			return changed;
+		} catch (error) {
+			this.showError(`Model unchanged: ${error instanceof Error ? error.message : String(error)}`);
+			return false;
+		} finally {
+			this.changing = false;
+		}
 	}
 
 	/**
@@ -360,6 +444,7 @@ class HostedInteractiveMode extends InteractiveMode {
 
 	/** What an unload would lose here, or undefined. The session answers for itself; the seat keeps draft and screen. */
 	heldBy(): string | undefined {
+		if (this.changing) return "a model change is pending";
 		if (this.extensionDialogs.length > 0 || this.activeSelectorToken !== undefined) return "a dialog is open";
 		if (this.compactionQueuedMessages.length > 0) return "messages wait for a compaction";
 		return undefined;
@@ -570,6 +655,7 @@ export class HostedInterface implements SharedInterface {
 				bashOperations,
 				this.run,
 				() => this.pane?.leave(),
+				() => this.pane?.reopen,
 				this.options.env ?? {},
 			);
 			this.mode = mode;

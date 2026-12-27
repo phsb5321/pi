@@ -1299,11 +1299,85 @@ export class InteractiveMode {
 		// Initialize available provider count for footer display
 		await this.updateAvailableProviderCount();
 
+		this.restoreRelayHandoff();
+
 		// The Pi to Radius morph plays once. It needs fullscreen mode, so other modes leave it for a later start.
 		// It dissolves the screen as drawn, so the completed startup state is flushed first.
 		if (RADIUS_INTRO_ENABLED && !this.settingsManager.getRadiusIntroShown()) {
 			this.ui.renderNow();
 			if (this.playRadius()) this.settingsManager.setRadiusIntroShown();
+		}
+	}
+
+	/** The launcher's second Pi may be standalone. Only consume the one-shot handoff for this file and model. */
+	private restoreRelayHandoff(): void {
+		const id = this.session.extensionRunner.createContext().env.PI_RELAY_HANDOFF;
+		const file = this.session.sessionFile;
+		if (!id || !file || !/^[a-f0-9-]{36}$/.test(id)) return;
+		const handoff = path.join(path.dirname(file), `.pi-${id}.handoff`);
+		if (!fs.existsSync(handoff)) return; // Already taken, including after /reload or an idle unload.
+		try {
+			const fd = fs.openSync(handoff, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+			let data: {
+				file: string;
+				sessionId: string;
+				parent: string;
+				model: string;
+				draft: string;
+				queued: number;
+				resume: boolean;
+				child: boolean;
+			};
+			try {
+				const stat = fs.fstatSync(fd);
+				if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.mode & 0o077)
+					throw new Error("unsafe handoff file");
+				data = JSON.parse(fs.readFileSync(fd, "utf8"));
+			} finally {
+				fs.closeSync(fd);
+			}
+			const model = this.session.model;
+			if (
+				!model ||
+				data.file !== file ||
+				data.sessionId !== this.session.sessionId ||
+				data.model !== `${model.provider}/${model.id}` ||
+				typeof data.draft !== "string" ||
+				typeof data.child !== "boolean" ||
+				typeof data.resume !== "boolean" ||
+				typeof data.parent !== "string" ||
+				data.parent !== (data.child ? this.sessionManager.getHeader()?.parentSession : file)
+			)
+				throw new Error("wrong session or model; nothing sent");
+			this.sessionManager.appendModelChange(model.provider, model.id);
+			this.sessionManager.appendThinkingLevelChange(this.session.thinkingLevel);
+			if (data.draft) {
+				const current = this.editor.getExpandedText?.() ?? this.editor.getText();
+				this.editor.setText([data.draft, current].filter(Boolean).join("\n\n"));
+			}
+			fs.unlinkSync(handoff);
+			if (data.queued) this.showStatus("Queued messages restored to the editor, unsent");
+			// Never run text from the draft or the handoff as a command. No double send on reattach.
+			if (data.child && !data.draft) {
+				void this.session
+					.prompt(
+						"Continue from the cross-family recovery context above. Inspect current effects before any write, then advance the first unfinished postcondition.",
+					)
+					.catch((error) => this.showError(String(error)));
+			} else if (!data.child && data.resume) {
+				void this.session
+					.sendCustomMessage(
+						{
+							customType: "lane-resume",
+							content: "Continue the interrupted turn on the selected model.",
+							display: true,
+						},
+						{ triggerTurn: true },
+					)
+					.catch((error) => this.showError(String(error)));
+			}
+		} catch (error) {
+			this.showError(`Could not restore the model change: ${String(error)}. Recover the draft from ${handoff}.`);
 		}
 	}
 
@@ -5058,9 +5132,18 @@ export class InteractiveMode {
 		}
 	}
 
+	/** Only a hosted interface has a pane launcher. Extension model APIs still go through assertSelectable. */
+	protected requestModelChange?: (model: string) => Promise<void>;
+
 	private async cycleModel(direction: "forward" | "backward"): Promise<void> {
 		try {
-			const result = await this.session.cycleModel(direction);
+			const result = this.requestModelChange
+				? this.session.nextCycleModel(direction)
+				: await this.session.cycleModel(direction);
+			if (result && this.requestModelChange) {
+				await this.requestModelChange(`${result.model.provider}/${result.model.id}:${result.thinkingLevel}`);
+				return;
+			}
 			if (result === undefined) {
 				const msg = this.session.scopedModels.length > 0 ? "Only one model in scope" : "Only one model available";
 				this.showStatus(msg);
@@ -5268,7 +5351,7 @@ export class InteractiveMode {
 		}
 	}
 
-	private restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
+	protected restoreQueuedMessagesToEditor(options?: { abort?: boolean; currentText?: string }): number {
 		const { steering, followUp } = this.clearAllQueues();
 		const allQueued = [...steering, ...followUp];
 		if (allQueued.length === 0) {
@@ -5735,9 +5818,15 @@ export class InteractiveMode {
 			return;
 		}
 
+		// A launcher may know a model the host does not. Pass an explicit reference through without fuzzy matching.
+		if (this.requestModelChange && searchTerm.includes("/")) {
+			await this.requestModelChange(searchTerm);
+			return;
+		}
 		const model = await this.findExactModelMatch(searchTerm);
 		if (model) {
 			try {
+				if (this.requestModelChange) return this.requestModelChange(`${model.provider}/${model.id}`);
 				await this.session.setModel(model, { persist: false });
 				this.footer.invalidate();
 				this.updateEditorBorderColor();
@@ -5881,6 +5970,11 @@ export class InteractiveMode {
 		this.showSelector((done) => {
 			const selectModel = async (model: Model<any>, persist: boolean) => {
 				try {
+					if (this.requestModelChange) {
+						done();
+						await this.requestModelChange(`${model.provider}/${model.id}`);
+						return;
+					}
 					await this.session.setModel(model, { persist });
 					this.updateAvailableProviderCount();
 					this.footer.invalidate();

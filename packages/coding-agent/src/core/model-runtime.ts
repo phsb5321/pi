@@ -780,16 +780,9 @@ export class ModelRuntime implements Models {
 		return check ? { configured: true, source: "environment", label: check.source } : { configured: false };
 	}
 
-	/** Bind exactly once before handing this runtime to a resident shared session. */
-	bindSharedInvocationFence(
-		expected: Pick<AnyModel, "provider" | "id" | "api">,
-		authorize: SharedProviderAuthority,
-	): void {
-		if (this.sharedInvocationFence) throw new Error("Shared provider invocation fence already bound");
-		if (typeof authorize !== "function" || !expected.provider || !expected.id || !expected.api)
-			throw new Error("Shared provider invocation requires exact owner authority");
-		// Only the trusted seat factory has registered providers at this point. Restoring these
-		// maps drops removed extension providers (including native and virtual models) on reload.
+	/** Snapshot the trusted factory's registrations before extensions can add or replace providers. */
+	preserveHostRegistrations(): void {
+		if (this.restoreHostRegistrations) return;
 		const native = new Map(this.nativeExtensionProviders);
 		const configured = new Map(this.extensionProviders);
 		const virtual = [...this.virtualModels].map(([id, models]) => [id, new Map(models)] as const);
@@ -798,6 +791,17 @@ export class ModelRuntime implements Models {
 			this.extensionProviders = new Map(configured);
 			this.virtualModels = new Map(virtual.map(([id, models]) => [id, new Map(models)]));
 		};
+	}
+
+	/** Bind exactly once before handing this runtime to a resident shared session. */
+	bindSharedInvocationFence(
+		expected: Pick<AnyModel, "provider" | "id" | "api">,
+		authorize: SharedProviderAuthority,
+	): void {
+		if (this.sharedInvocationFence) throw new Error("Shared provider invocation fence already bound");
+		if (typeof authorize !== "function" || !expected.provider || !expected.id || !expected.api)
+			throw new Error("Shared provider invocation requires exact owner authority");
+		this.preserveHostRegistrations();
 		this.sharedInvocationFence = {
 			expected: Object.freeze({ provider: expected.provider, id: expected.id, api: expected.api }),
 			authorize,

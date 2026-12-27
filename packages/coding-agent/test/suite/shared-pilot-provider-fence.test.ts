@@ -15,7 +15,7 @@
  * - one seat cannot overwrite another seat's binding;
  * - and both proper controls reach their own provider exactly once.
  */
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import {
@@ -295,6 +295,39 @@ describe("shared pilot provider fence: a seat reaches a provider only under its 
 		await expect(planFor(s, "faux/echo").create(s.context)).rejects.toThrow("carries no authority");
 		expect(s.runtimes).toHaveLength(0);
 		expect(calls).toEqual([]);
+	});
+
+	it("resolves an extension-only assignment after loading providers, without retaining it on reset", async () => {
+		const authorize = vi.fn(admit);
+		const s = tracked("a", () => ({ provider: "seat-only", model: "custom", api: "anthropic-messages", authorize }));
+		const extension = join(s.root, "provider.ts");
+		writeFileSync(
+			extension,
+			`export default function(pi) {
+				pi.registerProvider("seat-only", {
+					api: "anthropic-messages", baseUrl: "https://seat.invalid", apiKey: "offline",
+					models: [{ id: "custom", name: "custom", reasoning: false, input: ["text"],
+						contextWindow: 8192, maxTokens: 1024, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+				});
+			}`,
+		);
+		const session = await planFor(
+			{ ...s, deps: { ...s.deps, extensions: "launcher", extensionPaths: [extension] } },
+			"seat-only/custom",
+		).create(s.context);
+		try {
+			expect(session.model).toMatchObject({ provider: "seat-only", id: "custom", api: "anthropic-messages" });
+			expect(authorize).toHaveBeenCalledWith(
+				expect.objectContaining({ baseUrl: "https://seat.invalid", stage: "prepare" }),
+			);
+			const runtime = s.runtimes[0];
+			await runtime.resetHostedProviders();
+			expect(runtime.getModel("seat-only", "custom")).toBeUndefined();
+			expect(runtime.getModel("faux", "echo")).toBeDefined();
+			expect(calls).toEqual([]);
+		} finally {
+			await session.dispose();
+		}
 	});
 
 	it("refuses an assigned api the catalog model does not have", async () => {

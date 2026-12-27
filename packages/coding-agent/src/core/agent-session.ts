@@ -2863,8 +2863,16 @@ export class AgentSession {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
 		}
 
+		await this._applyModel(model, this._getThinkingLevelForModelSwitch(model), options, "set");
+	}
+
+	private async _applyModel(
+		model: ModelCycleResult["model"],
+		thinkingLevel: ThinkingLevel,
+		options: ModelMutationOptions,
+		source: "set" | "cycle",
+	): Promise<void> {
 		const previousModel = this.model;
-		const thinkingLevel = this._getThinkingLevelForModelSwitch(model);
 		this.agent.state.model = model;
 		this.sessionManager.appendModelChange(model.provider, model.id);
 		if (options.persist) {
@@ -2877,7 +2885,7 @@ export class AgentSession {
 		// Model persistence does not implicitly rewrite the global thinking default.
 		this.setThinkingLevel(thinkingLevel);
 
-		await this._emitModelSelect(model, previousModel, "set");
+		await this._emitModelSelect(model, previousModel, source);
 	}
 
 	private _addPersistedDefaultToNonEmptyScope(model: Model<any>): void {
@@ -2904,77 +2912,27 @@ export class AgentSession {
 		direction: "forward" | "backward" = "forward",
 		options: ModelMutationOptions = {},
 	): Promise<ModelCycleResult | undefined> {
-		if (this._scopedModels.length > 0) {
-			return this._cycleScopedModel(direction, options);
-		}
-		return this._cycleAvailableModel(direction, options);
+		const next = this.nextCycleModel(direction);
+		if (!next) return undefined;
+		const { model, thinkingLevel, isScoped } = next;
+		this._modelRuntime.assertSelectable(model);
+		await this._applyModel(model, thinkingLevel, options, "cycle");
+		return { model, thinkingLevel: this.thinkingLevel, isScoped };
 	}
 
-	private async _cycleScopedModel(
-		direction: "forward" | "backward",
-		options: ModelMutationOptions,
-	): Promise<ModelCycleResult | undefined> {
-		const availableIds = new Set(
-			this._modelRuntime.getAvailableSnapshot().map((model) => `${model.provider}\0${model.id}`),
-		);
-		const scopedModels = this._scopedModels.filter((scoped) =>
-			availableIds.has(`${scoped.model.provider}\0${scoped.model.id}`),
-		);
-		const currentModel = this.model;
-		const currentIndex = scopedModels.findIndex((sm) => modelsAreEqual(sm.model, currentModel));
-		const nextIndex = getNextCycleIndex(currentIndex, scopedModels.length, direction);
-		if (nextIndex === undefined) return undefined;
-		const next = scopedModels[nextIndex];
-		this._modelRuntime.assertSelectable(next.model);
-		const thinkingLevel = this._getThinkingLevelForModelSwitch(next.model, next.thinkingLevel);
-
-		// Apply model
-		this.agent.state.model = next.model;
-		this.sessionManager.appendModelChange(next.model.provider, next.model.id);
-		if (options.persist) {
-			this.settingsManager.setDefaultModelAndProvider(next.model.provider, next.model.id);
-			this._addPersistedDefaultToNonEmptyScope(next.model);
-		}
-
-		// Apply thinking level for the new model.
-		// - Explicit scoped model thinking level overrides defaults
-		// - Per-model thinking level overrides take priority over the global default
-		// setThinkingLevel clamps to model capabilities.
-		// Model persistence does not implicitly rewrite the global thinking default.
-		this.setThinkingLevel(thinkingLevel);
-
-		await this._emitModelSelect(next.model, currentModel, "cycle");
-
-		return { model: next.model, thinkingLevel: this.thinkingLevel, isScoped: true };
-	}
-
-	private async _cycleAvailableModel(
-		direction: "forward" | "backward",
-		options: ModelMutationOptions,
-	): Promise<ModelCycleResult | undefined> {
-		const availableModels = this._modelRuntime.getAvailableSnapshot();
-		const currentModel = this.model;
-		const currentIndex = availableModels.findIndex((m) => modelsAreEqual(m, currentModel));
-		const nextIndex = getNextCycleIndex(currentIndex, availableModels.length, direction);
-		if (nextIndex === undefined) return undefined;
-		const nextModel = availableModels[nextIndex];
-		this._modelRuntime.assertSelectable(nextModel);
-
-		const thinkingLevel = this._getThinkingLevelForModelSwitch(nextModel);
-		this.agent.state.model = nextModel;
-		this.sessionManager.appendModelChange(nextModel.provider, nextModel.id);
-		if (options.persist) {
-			this.settingsManager.setDefaultModelAndProvider(nextModel.provider, nextModel.id);
-			this._addPersistedDefaultToNonEmptyScope(nextModel);
-		}
-
-		// Apply thinking level for the new model.
-		// Model persistence does not implicitly rewrite the global thinking default.
-		this.setThinkingLevel(thinkingLevel);
-
-		await this._emitModelSelect(nextModel, currentModel, "cycle");
-
-		return { model: nextModel, thinkingLevel: this.thinkingLevel, isScoped: false };
+	/** Compute a candidate without changing the session. A hosted pane needs a new assignment first. */
+	nextCycleModel(direction: "forward" | "backward"): ModelCycleResult | undefined {
+		const available = this._modelRuntime.getAvailableSnapshot();
+		const isScoped = this._scopedModels.length > 0;
+		const ids = new Set(available.map((model) => `${model.provider}\0${model.id}`));
+		const choices = isScoped
+			? this._scopedModels.filter(({ model }) => ids.has(`${model.provider}\0${model.id}`))
+			: available.map((model) => ({ model, thinkingLevel: undefined }));
+		const current = choices.findIndex(({ model }) => modelsAreEqual(model, this.model));
+		const index = getNextCycleIndex(current, choices.length, direction);
+		if (index === undefined) return undefined;
+		const { model, thinkingLevel } = choices[index];
+		return { model, thinkingLevel: this._getThinkingLevelForModelSwitch(model, thinkingLevel), isScoped };
 	}
 
 	// =========================================================================
@@ -4193,6 +4151,7 @@ export class AgentSession {
 				this._retryAbortController = undefined;
 				this._emit({ type: "lane_wait_end", errorMessage });
 			}
+			if (controller.signal.reason === "host_handoff") this._omitRecoveryAttempt(message);
 			if (errorMessage || (controller.signal.aborted && controller.signal.reason !== "model_select")) return false;
 			this._omitRecoveryAttempt(message);
 			return true;
@@ -4280,6 +4239,19 @@ export class AgentSession {
 	 */
 	abortRetry(): void {
 		this._retryAbortController?.abort();
+	}
+
+	get isWaitingForLane(): boolean {
+		return this._lanePlan?.kind === "wait" && this._retryAbortController !== undefined;
+	}
+
+	/** A human-approved relaunch can release a parked turn, never an active tool or provider call. */
+	async interruptLaneWait(): Promise<boolean> {
+		if (!this.isWaitingForLane) return false;
+		this._retryAbortController?.abort("host_handoff");
+		await this.abort();
+		await this.waitForIdle();
+		return true;
 	}
 
 	/** Whether auto-retry is currently in progress */

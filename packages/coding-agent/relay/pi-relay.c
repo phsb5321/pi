@@ -1,7 +1,7 @@
 /* pi-relay: the pane side of a shared Pi host.
  *
  * Attach:  pi-relay <socket> <grant-file>
- * Open:    pi-relay open <socket> <session-file> [--model <provider/model[:thinking]>] [--wait <ms>]
+ * Open:    pi-relay open <socket> <session-file> [--model <provider/model[:thinking]>] [--launcher <path>] [--wait <ms>]
  *
  * "open" sends one line, "open " + JSON {sessionFile, cwd, env, model?}, built from this process's
  * own environment: the environment standalone Pi would have had. The host answers "ok <grant-file>"
@@ -38,7 +38,7 @@
 extern char **environ;
 
 static const char USAGE[] =
-	"usage: pi-relay <socket> <grant-file> | pi-relay open <socket> <session-file> [--model <provider/model[:thinking]>] [--wait <ms>]\n";
+	"usage: pi-relay <socket> <grant-file> | pi-relay open <socket> <session-file> [--model <provider/model[:thinking]>] [--launcher <path>] [--wait <ms>]\n";
 static const long MAX_REQUEST = 4L * 1024 * 1024;
 /* The host's last bytes on a seat it ends on purpose. Terminals ignore this sequence. Same text as RELAY_GOODBYE in protocol.ts. */
 static const char GOODBYE[] = "\x1b_pi-relay:bye\x1b\\";
@@ -354,11 +354,82 @@ static int send_input(int s, const char *data, size_t n) {
 	return 0;
 }
 
+/* A launcher opts in with its own executable, never supplied by the host. The 'm' frame
+ * advertises support after attach. The server strips NUL from display output, reserving
+ * NUL + line for ? (proposal), - (cancel) and ! (writer released). Older hosts ignore m.
+ * No key returned by the host can approve a proposal. Read a fresh challenge from this
+ * pane, not from the TUI: extensions can submit commands and draw arbitrary text. */
+static const char *launcher, *session;
+static char approved[512];
+static int child;
+
+static int confirm(int s, const char *line) {
+	unsigned int random;
+	char prompt[640], code[8], answer[8];
+	size_t len = 0;
+	int fd, ok = 0;
+	approved[0] = 0;
+	if ((line[0] != 's' && line[0] != 'c') || line[1] != ' ' || !line[2] || strlen(line + 2) >= sizeof approved ||
+		strspn(line + 2, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_./-:@~") != strlen(line + 2))
+		return frame(s, 'n', "", 0);
+	fd = open("/dev/urandom", O_RDONLY);
+	if (fd < 0) return frame(s, 'n', "", 0);
+	ok = read(fd, &random, sizeof random) == sizeof random;
+	close(fd);
+	if (!ok) return frame(s, 'n', "", 0);
+	child = line[0] == 'c';
+	snprintf(code, sizeof code, "%04u", random % 10000);
+	snprintf(prompt, sizeof prompt, "\x1b[0m\x1b[?25h\x1b[999;1H\r\nConfirm %s %s: type %s then Enter (Esc cancels)\r\n",
+		child ? "child" : "same", line + 2, code);
+	if (put(prompt)) return -1;
+	for (;;) {
+		char c;
+		struct pollfd fds[] = { { .fd = 0, .events = POLLIN }, { .fd = s, .events = 0 } };
+		int ready = poll(fds, 2, 60000);
+		if (ready < 0 && errno == EINTR) continue;
+		if (ready <= 0 || fds[1].revents || read(0, &c, 1) != 1) break;
+		if (c == '\r' || c == '\n') {
+			if (len == strlen(code) && !memcmp(code, answer, len)) {
+				strcpy(approved, line + 2);
+				return frame(s, 'y', "", 0);
+			}
+			break;
+		}
+		if (c == 3 || c == 27 || len == sizeof answer) break;
+		answer[len++] = c;
+	}
+	return frame(s, 'n', "", 0);
+}
+
+static void relaunch(char *id) {
+	char file[4096], *name = strchr(id, ' ');
+	const char *slash = strrchr(session, '/');
+	if (!approved[0] || !slash || child != (name != NULL)) goto failed;
+	if (name) {
+		*name++ = 0;
+		/* A child must be a new, visible sibling. No path or argument from a screen. */
+		if (*name < '0' || *name > '9' || strchr(name, '/') || strlen(name) < 7 ||
+			strcmp(name + strlen(name) - 6, ".jsonl") || strpbrk(name, "\r\n\t ") ||
+			snprintf(file, sizeof file, "%.*s%s", (int)(slash - session + 1), session, name) >= (int)sizeof file) goto failed;
+		session = file;
+	}
+	if (strlen(id) != 36 || strspn(id, "0123456789abcdef-") != 36 || setenv("PI_RELAY_HANDOFF", id, 1)) goto failed;
+	unsetenv("PI_SEAT_ARGS");
+	restore();
+	execl(launcher, launcher, "--session", session, "--model", approved, (char *)NULL);
+failed:
+	fprintf(stderr, "pi-relay: could not reopen. Resume with PI_RELAY_HANDOFF=%s pi --session '%s' --model '%s'\r\n", id, session, approved);
+	exit(74);
+}
+
 /* Relays until one side ends. Returns 1 when the host went away without a goodbye, 0 otherwise. */
 static int relay(int s) {
 	struct pollfd fds[2] = { { .fd = 0, .events = POLLIN }, { .fd = s, .events = POLLIN } };
-	char buf[8192];
+	char buf[8192], control[1024];
+	size_t used = 0;
 	unsigned cols, rows;
+	approved[0] = 0;
+	if (launcher && frame(s, 'm', "", 0)) return 1;
 	for (;;) {
 		if (resized) {
 			unsigned char size[4];
@@ -368,14 +439,32 @@ static int relay(int s) {
 			size[2] = (unsigned char)(rows >> 8); size[3] = (unsigned char)rows;
 			if (frame(s, 'r', size, 4)) return 1;
 		}
+		fds[0].fd = approved[0] ? -1 : 0;
 		if (poll(fds, 2, -1) < 0) { if (errno == EINTR) continue; return 0; }
 		if (fds[1].revents) {
 			ssize_t k = read(s, buf, sizeof buf);
 			if (k <= 0) return !(tail_len == GOODBYE_LEN && memcmp(tail, GOODBYE, GOODBYE_LEN) == 0);
-			if (write_all(1, buf, (size_t)k)) return 0;
 			remember(buf, (size_t)k);
+			for (ssize_t i = 0; i < k;) {
+				if (used || (launcher && !buf[i])) {
+					if (used == sizeof control - 1) return 1;
+					control[used++] = buf[i++];
+					if (control[used - 1] != '\n') continue;
+					control[used - 1] = 0;
+					used = 0;
+					if (control[1] == '?' && confirm(s, control + 2)) return 1;
+					if (control[1] == '-') approved[0] = 0;
+					if (control[1] == '!' && approved[0]) { close(s); relaunch(control + 2); }
+					fds[0].revents = 0;
+				} else {
+					char *end = launcher ? memchr(buf + i, 0, (size_t)(k - i)) : NULL;
+					size_t n = end ? (size_t)(end - buf - i) : (size_t)(k - i);
+					if (write_all(1, buf + i, n)) return 0;
+					i += (ssize_t)n;
+				}
+			}
 		}
-		if (fds[0].revents) {
+		if (fds[0].revents && !approved[0]) {
 			ssize_t k = read(0, buf, sizeof buf);
 			if (k <= 0) return 0;
 			if (send_input(s, buf, (size_t)k)) {
@@ -401,11 +490,16 @@ int main(int argc, char **argv) {
 		long wait_ms = 0;
 		for (int i = 4; i < argc; i++) {
 			if (i + 1 < argc && strcmp(argv[i], "--model") == 0) model = argv[++i];
+			else if (i + 1 < argc && strcmp(argv[i], "--launcher") == 0) {
+				const char *path = argv[++i];
+				if (path[0] == '/' && access(path, X_OK) == 0 && isatty(0)) launcher = path;
+			}
 			else if (i + 1 < argc && strcmp(argv[i], "--wait") == 0) wait_ms = strtol(argv[++i], NULL, 10);
 			else { fputs(USAGE, stderr); return 64; }
 		}
 		socket_path = argv[2];
-		if (build_request(&request, argv[3], model)) return 74;
+		session = argv[3];
+		if (build_request(&request, session, model)) return 74;
 		grant_file = ask_grant(socket_path, &request, wait_ms, why, sizeof why, &code);
 		if (!grant_file) { fprintf(stderr, "pi-relay: %s\n", why); return code; }
 		can_reopen = 1;
@@ -428,6 +522,7 @@ int main(int argc, char **argv) {
 	sa.sa_handler = on_winch; /* no SA_RESTART: poll returns EINTR on resize */
 	sigaction(SIGWINCH, &sa, NULL);
 	for (;;) {
+		if (!raw) launcher = NULL;
 		if (!relay(s)) return 0;
 		close(s);
 		if (can_reopen == 1) {

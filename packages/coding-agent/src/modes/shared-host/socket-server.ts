@@ -32,7 +32,12 @@ import { connect, createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { ensurePrivateDirectory } from "../../core/seat-scratch.ts";
-import type { SharedAttachment, SharedClientCredentials, SharedSessionHost } from "../../core/shared-session-host.ts";
+import type {
+	SharedAttachment,
+	SharedClientCredentials,
+	SharedInterfacePane,
+	SharedSessionHost,
+} from "../../core/shared-session-host.ts";
 import { assertSocketPathSafe } from "../../core/trusted-directory.ts";
 import { presentSharedSession, RemoteTerminal, type SharedPresentation } from "./presentation.ts";
 import { RELAY_GOODBYE, SHARED_HOST_PROTOCOL } from "./protocol.ts";
@@ -342,6 +347,10 @@ export class SharedSocketServer {
 		let output: BoundedOutput | undefined;
 		let detach: (() => void) | undefined;
 		const decoder = new StringDecoder("utf8");
+		// An opt-in relay owns the confirmation. No byte painted by the TUI can be a control line.
+		let canReopen = false;
+		let confirming: ((accepted: boolean) => void) | undefined;
+		let moving = false;
 
 		const admit = async (line: string): Promise<void> => {
 			const match = HELLO.exec(line);
@@ -377,19 +386,58 @@ export class SharedSocketServer {
 			this.outputs.set(clientId, output);
 			remote = new RemoteTerminal(
 				(data) => {
-					if (!socket.destroyed) output?.write(data);
+					if (!socket.destroyed && !confirming) output?.write(data.replaceAll("\0", ""));
 				},
 				clampSize(Number(match[2]), 80, MAX_COLUMNS),
 				clampSize(Number(match[3]), 24, MAX_ROWS),
 			);
 			terminal = remote;
 			this.terminals.set(clientId, remote);
+			const reopen: SharedInterfacePane["reopen"] = async (model, child, prepare) => {
+				if (!canReopen || socket.destroyed || this.terminals.get(clientId) !== remote)
+					throw new Error("This relay cannot switch models. Quit and restart the pane with the current launcher.");
+				if (moving) throw new Error("A model change is already in progress");
+				if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\/[A-Za-z0-9@~][A-Za-z0-9._~:@/-]*$/.test(model) || model.length > 500)
+					throw new Error("Use an exact provider/model[:thinking] name");
+				moving = true;
+				try {
+					const answer = Promise.withResolvers<boolean>();
+					confirming = answer.resolve;
+					socket.write(`\0?${child ? "c" : "s"} ${model}\n`);
+					if (!(await answer.promise) || socket.destroyed) return false;
+					const { id, name } = await prepare();
+					if (socket.destroyed || this.terminals.get(clientId) !== remote) return false;
+					// unregister marks the seat releasing synchronously. No new grant may win this gap.
+					detach?.();
+					detach = undefined;
+					try {
+						await this.options.host.unregister(clientId);
+						socket.end(`\0!${id}${name ? ` ${name}` : ""}\n`);
+					} catch {
+						socket.end(
+							`\r\nPi could not release this writer. Restart the host before resuming. Handoff: ${id}\r\n${RELAY_GOODBYE}`,
+						);
+					}
+					return true;
+				} finally {
+					confirming = undefined;
+					moving = false;
+					if (detach && !socket.destroyed) {
+						socket.write("\0-\n");
+						presentation?.redraw();
+					}
+				}
+			};
 			presentation = attachment.present
 				? // A user who quits gets the shell back: restore the terminal, then end the relay on purpose.
-					attachment.present(remote, () => {
-						presentation?.stop();
-						socket.end(RELAY_GOODBYE);
-					})
+					attachment.present(
+						remote,
+						() => {
+							presentation?.stop();
+							socket.end(RELAY_GOODBYE);
+						},
+						reopen,
+					)
 				: presentSharedSession(attachment, remote);
 			detach = () => {
 				this.detaches.delete(socket);
@@ -409,7 +457,13 @@ export class SharedSocketServer {
 				const type = pending[0];
 				const payload = pending.subarray(3, 3 + length);
 				pending = pending.subarray(3 + length);
-				if (type === 0x64) terminal.input(decoder.write(payload));
+				if (type === 0x6d && !length)
+					canReopen = true; // m
+				else if ((type === 0x79 || type === 0x6e) && !length) {
+					// y / n
+					confirming?.(type === 0x79);
+					confirming = undefined;
+				} else if (type === 0x64) terminal.input(decoder.write(payload));
 				else if (type === 0x72 && length === 4) {
 					const columns = payload.readUInt16BE(0);
 					const rows = payload.readUInt16BE(2);
@@ -461,6 +515,7 @@ export class SharedSocketServer {
 		socket.on("close", () => {
 			clearTimeout(helloTimer);
 			this.sockets.delete(socket);
+			confirming?.(false);
 			detach?.();
 			detach = undefined;
 		});

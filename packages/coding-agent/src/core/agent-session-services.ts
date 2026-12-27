@@ -153,6 +153,30 @@ export async function createAgentSessionServices(
 	});
 	await resourceLoader.reload(options.resourceLoaderReloadOptions);
 
+	const diagnostics = await registerExtensionProviders(resourceLoader, modelRuntime);
+	// A warning, like invalid settings: the runtime keeps working without the file's models, and an error would
+	// make the CLI exit.
+	const modelsJsonError = modelRuntime.getError();
+	if (modelsJsonError) {
+		diagnostics.push({ type: "warning", message: `models.json error: ${modelsJsonError}` });
+	}
+	diagnostics.push(...applyExtensionFlagValues(resourceLoader, options.extensionFlagValues));
+
+	return {
+		cwd,
+		agentDir,
+		modelRuntime,
+		settingsManager,
+		resourceLoader,
+		diagnostics,
+	};
+}
+
+/** Populate the catalog before resolving a model. The runner must not register these providers twice. */
+export async function registerExtensionProviders(
+	resourceLoader: ResourceLoader,
+	modelRuntime: ModelRuntime,
+): Promise<AgentSessionRuntimeDiagnostic[]> {
 	const diagnostics: AgentSessionRuntimeDiagnostic[] = [];
 	const extensionsResult = resourceLoader.getExtensions();
 	for (const { name, config, extensionPath } of extensionsResult.runtime.pendingProviderRegistrations) {
@@ -192,22 +216,7 @@ export async function createAgentSessionServices(
 	}
 	extensionsResult.runtime.pendingVirtualModelRegistrations = [];
 	await modelRuntime.refresh({ allowNetwork: false });
-	// A warning, like invalid settings: the runtime keeps working without the file's models, and an error would
-	// make the CLI exit.
-	const modelsJsonError = modelRuntime.getError();
-	if (modelsJsonError) {
-		diagnostics.push({ type: "warning", message: `models.json error: ${modelsJsonError}` });
-	}
-	diagnostics.push(...applyExtensionFlagValues(resourceLoader, options.extensionFlagValues));
-
-	return {
-		cwd,
-		agentDir,
-		modelRuntime,
-		settingsManager,
-		resourceLoader,
-		diagnostics,
-	};
+	return diagnostics;
 }
 
 /**
