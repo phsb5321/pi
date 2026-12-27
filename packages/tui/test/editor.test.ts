@@ -4801,12 +4801,13 @@ describe("Editor component", () => {
 			editor.setText(Array.from({ length: 5000 }, (_, i) => `${i} ${line}${line}`).join("\n"));
 			editor.render(80);
 
-			const start = performance.now();
+			// CPU time: other processes on a busy machine must not count.
+			const start = process.cpuUsage();
 			for (let i = 0; i < 200; i++) {
 				editor.handleInput("\x1b[A");
 				editor.render(80);
 			}
-			const elapsed = performance.now() - start;
+			const elapsed = process.cpuUsage(start).user / 1000;
 
 			// Each line wraps to 3 rows at width 79, so 200 rows up from the end is line 4933.
 			assert.strictEqual(editor.getCursor().line, 4933);
