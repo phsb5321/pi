@@ -847,6 +847,20 @@ function parseRenderIntervalMs(value: string | undefined): number {
 	return Number.isFinite(ms) && ms > 0 ? Math.floor(ms) : 0;
 }
 
+// The TUIs drawing on each terminal, so that a terminal can wait for the frames they requested.
+const tuisByTerminal = new WeakMap<Terminal, Set<TuiBase>>();
+
+/**
+ * Resolves after every TUI drawing on `terminal` has rendered the frames requested before this call.
+ * A frame waits for an interval that grows with the cost of the previous frames (up to 100 ms, longer on a loaded
+ * machine), so a caller that reads the terminal after a fixed delay can still see the previous frame.
+ */
+export async function waitForTerminalFrames(terminal: Terminal): Promise<void> {
+	const tuis = tuisByTerminal.get(terminal);
+	if (!tuis) return;
+	await Promise.all([...tuis].map((tui) => tui.waitForPendingFrames()));
+}
+
 export abstract class TuiBase extends Container implements TUI {
 	abstract readonly mode: TuiMode;
 	public terminal: Terminal;
@@ -861,6 +875,7 @@ export abstract class TuiBase extends Container implements TUI {
 	private ownsTerminal = false;
 	private suspendSignalListening = false;
 	private renderRequested = false;
+	private frameWaiters: Array<() => void> = [];
 	/**
 	 * Whether a render request since the last frame may have changed component output. Only
 	 * `requestViewRender()` leaves it false, so a renderer may reuse the previous frame's output.
@@ -914,6 +929,12 @@ export abstract class TuiBase extends Container implements TUI {
 		super();
 		this.terminal = terminal;
 		this.logDirectory = logDirectory;
+		let tuis = tuisByTerminal.get(terminal);
+		if (!tuis) {
+			tuis = new Set();
+			tuisByTerminal.set(terminal, tuis);
+		}
+		tuis.add(this);
 		if (showHardwareCursor !== undefined) {
 			this.showHardwareCursor = showHardwareCursor;
 		}
@@ -1401,6 +1422,7 @@ export abstract class TuiBase extends Container implements TUI {
 		process.off("exit", this.exitRestoreHandler);
 		this.started = false;
 		this.cancelRenderTimer();
+		this.resolveFrameWaiters();
 		if (this.terminalColorSchemeNotificationsEnabled) {
 			this.terminal.write("\x1b[?2031l");
 		}
@@ -1514,9 +1536,24 @@ export abstract class TuiBase extends Container implements TUI {
 		this.viewChangeRequested = false;
 		this.lastRenderAt = performance.now();
 		this.doRender();
-		if (!measured) return;
-		this.frameCosts[this.frameCostIndex] = performance.now() - this.lastRenderAt;
-		this.frameCostIndex = (this.frameCostIndex + 1) % TuiBase.FRAME_COST_SAMPLES;
+		if (measured) {
+			this.frameCosts[this.frameCostIndex] = performance.now() - this.lastRenderAt;
+			this.frameCostIndex = (this.frameCostIndex + 1) % TuiBase.FRAME_COST_SAMPLES;
+		}
+		this.resolveFrameWaiters();
+	}
+
+	/** Resolves after every frame requested before this call has been rendered; at once when none is pending. */
+	async waitForPendingFrames(): Promise<void> {
+		while (this.renderRequested && !this.stopped) {
+			await new Promise<void>((resolve) => this.frameWaiters.push(resolve));
+		}
+	}
+
+	private resolveFrameWaiters(): void {
+		const waiters = this.frameWaiters;
+		this.frameWaiters = [];
+		for (const resolve of waiters) resolve();
 	}
 
 	private getRenderInterval(): number {

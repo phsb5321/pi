@@ -189,6 +189,19 @@ describe("TUI render scheduling", () => {
 		assert.ok(frameAt - lastFrameStart < 75, `frame after ${frameAt - lastFrameStart} ms`);
 		tui.stop();
 	});
+
+	it("lets a test read the terminal only after a frame that waited for its longer interval", async () => {
+		// Five frames of 40 ms put the next content frame 80 ms out. A fixed wait of 20 ms read the previous frame here.
+		const { tui, component, terminal } = startSlowTui();
+		assert.strictEqual((await terminal.flushAndGetViewport())[0]?.trimEnd(), "initial");
+
+		component.lines = ["next"];
+		tui.requestRender();
+		await terminal.waitForRender();
+		assert.strictEqual(terminal.getViewport()[0]?.trimEnd(), "next");
+
+		tui.stop();
+	});
 });
 
 /** A component whose render takes `costMs` of wall time and records when each render started. */
@@ -214,9 +227,11 @@ class ViewChangeTui extends TuiMainScreen {
 function startSlowTui(costs = [40, 40, 40, 40, 40]): {
 	tui: ViewChangeTui;
 	component: SlowComponent;
+	terminal: VirtualTerminal;
 	lastFrameStart: number;
 } {
-	const tui = new ViewChangeTui(new VirtualTerminal(40, 10));
+	const terminal = new VirtualTerminal(40, 10);
+	const tui = new ViewChangeTui(terminal);
 	const component = new SlowComponent();
 	component.lines = ["initial"];
 	tui.addChild(component);
@@ -226,7 +241,7 @@ function startSlowTui(costs = [40, 40, 40, 40, 40]): {
 		tui.renderNow();
 	}
 	component.costMs = 0;
-	return { tui, component, lastFrameStart: component.renderStarts.at(-1)! };
+	return { tui, component, terminal, lastFrameStart: component.renderStarts.at(-1)! };
 }
 
 async function waitForRenderOf(component: SlowComponent): Promise<number> {
