@@ -148,6 +148,10 @@ export interface SharedInterfacePane {
 
 /** A seat's own interface. It belongs to the seat: it outlives every pane, and an unload of the session. */
 export interface SharedInterface {
+	/** An unanswered dialog belongs to this process, even with no pane attached. */
+	readonly pendingDialog?: boolean;
+	/** Preserve only the ordinary editor, never a reply to a question. */
+	saveDraft?(): void;
 	connect(pane: SharedInterfacePane): SharedInterfaceConnection;
 	/**
 	 * The session is about to go. "quit": for good. "reload": unloaded while idle, so drop everything but leave the
@@ -578,6 +582,17 @@ export class SharedSessionHost {
 		if (hosted.pendingUI.size > 0) return "a question waits for the pane";
 		if (hosted.reloadState !== "ready") return "a reload is running or has failed";
 		return hosted.ui?.heldBy();
+	}
+
+	/** Live, not the reason for the last idle-unload refusal. Never expose the question or its draft. */
+	hasPendingDialog(clientId: string): boolean {
+		const client = this.clients.get(clientId);
+		return client !== undefined && (client.pendingUI.size > 0 || client.ui?.pendingDialog === true);
+	}
+
+	saveDraft(clientId: string): void {
+		const client = this.clients.get(clientId);
+		if (client && !this.hasPendingDialog(clientId)) client.run(() => client.ui?.saveDraft?.());
 	}
 
 	/** Whether a client currently has an attachment. */

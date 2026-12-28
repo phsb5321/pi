@@ -20,9 +20,15 @@
  */
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { closeSync, fstatSync, lstatSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { type ProgramStatus, sliceByColumn, type Terminal, TuiMainScreen } from "@earendil-works/pi-tui";
+import {
+	getKeybindings,
+	type ProgramStatus,
+	sliceByColumn,
+	type Terminal,
+	TuiMainScreen,
+} from "@earendil-works/pi-tui";
 import type { AgentSession } from "../../core/agent-session.ts";
 import { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
 import type { AgentSessionServices } from "../../core/agent-session-services.ts";
@@ -33,8 +39,11 @@ import type {
 	SharedInterfacePane,
 } from "../../core/shared-session-host.ts";
 import { type BashOperations, type BashSpawnHook, createLocalBashOperations } from "../../core/tools/bash.ts";
+import { openOwnedRegular } from "../../core/trusted-directory.ts";
 import { seedTerminalFocusFromHerdr } from "../../utils/herdr-focus.ts";
 import { AssistantMessageComponent } from "../interactive/components/assistant-message.ts";
+import { CustomEditor } from "../interactive/components/custom-editor.ts";
+import { keyDisplayText } from "../interactive/components/keybinding-hints.ts";
 import { UserMessageComponent } from "../interactive/components/user-message.ts";
 import { InteractiveMode } from "../interactive/interactive-mode.ts";
 import { onThemeChange } from "../interactive/theme/theme.ts";
@@ -442,16 +451,27 @@ class HostedInteractiveMode extends InteractiveMode {
 		this.editor.setText(text);
 	}
 
+	get ordinaryEditor(): boolean {
+		return this.editor instanceof CustomEditor && !this.heldBy();
+	}
+
+	get pendingDialog(): boolean {
+		return this.extensionDialogs.length > 0;
+	}
+
 	/** What an unload would lose here, or undefined. The session answers for itself; the seat keeps draft and screen. */
 	heldBy(): string | undefined {
 		if (this.changing) return "a model change is pending";
-		if (this.extensionDialogs.length > 0 || this.activeSelectorToken !== undefined) return "a dialog is open";
+		if (this.pendingDialog || this.activeSelectorToken !== undefined) return "a dialog is open";
 		if (this.compactionQueuedMessages.length > 0) return "messages wait for a compaction";
 		return undefined;
 	}
 }
 
 export interface HostedInterfaceOptions {
+	/** Empty, private flag. A dialog title and the text typed into it may both be secrets. */
+	readonly dialogMarker?: string;
+	readonly draftFile?: () => string | undefined;
 	/** Gives `!` commands the seat's environment, like the hosted bash tool. */
 	readonly spawnHook: BashSpawnHook;
 	/** Enters the seat's current provider scope. */
@@ -503,7 +523,79 @@ export class HostedInterface implements SharedInterface {
 		else await started;
 	}
 
+	get pendingDialog(): boolean {
+		return this.mode?.pendingDialog ?? false;
+	}
+
+	/** Block the terminal before the editor, startup extensions or the cold-seat wake queue see any keys. */
+	private interrupted(pane: SharedInterfacePane, marker: string): SharedInterfaceConnection {
+		const { terminal } = pane;
+		let connection: SharedInterfaceConnection | undefined;
+		let stopped = false;
+		const warn = () => {
+			terminal.clearScreen();
+			terminal.write("The host restart interrupted a question. The answer was not saved.\r\n");
+			terminal.write(`Input blocked. Press ${keyDisplayText("tui.select.cancel")} to dismiss this warning.`);
+		};
+		const leave = () => {
+			terminal.stop();
+			terminal.write(RESTORE_TERMINAL);
+		};
+		terminal.write(SHOW_LAST_SCREEN);
+		terminal.start((data) => {
+			if (!getKeybindings().matches(data, "tui.select.cancel")) return;
+			// Drop the rest of this input batch too. Detaching before acknowledgement keeps the warning.
+			setImmediate(() => {
+				if (stopped || connection) return;
+				try {
+					const file = lstatSync(marker);
+					if (!file.isFile() || file.uid !== process.getuid?.() || file.nlink !== 1 || file.size !== 0) {
+						throw new Error("Invalid dialog marker");
+					}
+					unlinkSync(marker);
+				} catch {
+					terminal.write("\r\nCould not clear the warning. Input remains blocked.");
+					return;
+				}
+				leave();
+				connection = this.connectEditor(pane);
+			});
+		}, warn);
+		warn();
+		return {
+			redraw: () => (connection ? connection.redraw() : warn()),
+			stop: () => {
+				stopped = true;
+				if (connection) connection.stop();
+				else leave();
+			},
+		};
+	}
+
 	connect(pane: SharedInterfacePane): SharedInterfaceConnection {
+		const marker = this.options.dialogMarker;
+		if (marker && lstatSync(marker, { throwIfNoEntry: false })) return this.interrupted(pane, marker);
+		return this.connectEditor(pane);
+	}
+
+	saveDraft(): void {
+		if (this.mode && !this.mode.ordinaryEditor) return;
+		const text = this.mode?.draft ?? this.draft;
+		if (!text) return;
+		const file = this.options.draftFile?.();
+		if (!file) {
+			this.options.log?.("No private tmpfs for the unsent draft");
+			return;
+		}
+		const fd = openOwnedRegular(file, "create", "editor draft");
+		try {
+			writeFileSync(fd, JSON.stringify(text));
+		} finally {
+			closeSync(fd);
+		}
+	}
+
+	private connectEditor(pane: SharedInterfacePane): SharedInterfaceConnection {
 		this.pane = pane;
 		if (this.mode) this.attach(pane);
 		else if (this.seat)
@@ -578,6 +670,25 @@ export class HostedInterface implements SharedInterface {
 
 	private attach(pane: SharedInterfacePane): void {
 		if (this.pane !== pane) return;
+		// A grant has been spent by the writer. Restore text, not key events or a command, once.
+		const file = this.options.draftFile?.();
+		if (file && this.mode?.ordinaryEditor && lstatSync(file, { throwIfNoEntry: false })) {
+			const fd = openOwnedRegular(file, "read", "editor draft");
+			try {
+				if ((fstatSync(fd).mode & 0o777) !== 0o600) throw new Error("Editor draft is not private");
+				let text: unknown;
+				try {
+					text = JSON.parse(readFileSync(fd, "utf8"));
+				} catch {
+					throw new Error("Invalid editor draft");
+				}
+				if (typeof text !== "string") throw new Error("Invalid editor draft");
+				this.mode.draft = [text, this.mode.draft].filter(Boolean).join("\n\n");
+				unlinkSync(file);
+			} finally {
+				closeSync(fd);
+			}
+		}
 		this.terminal.connect(pane.terminal);
 		this.run(() => this.mode?.attachTerminal());
 	}

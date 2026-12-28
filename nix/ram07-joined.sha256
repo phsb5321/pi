@@ -1,9 +1,13 @@
-92997434f60cd2a79cb5f50da408d9f2fa3198cc68c2403d22fb6528b15f52c2  packages/coding-agent/src/core/shared-session-host.ts
+e0b0b69d9ccec90fc353f6148755a54dbd80878ac24850488bc66f5c621105f8  packages/coding-agent/src/core/shared-session-host.ts
+a31e133dd42cec586650595f5cb1779399449092da8246d523b9d65988d6d34d  packages/coding-agent/src/core/turn-keeper.ts
+b6603dfe5043b9e9fe3dec445ba8bc3e05ee3b91961a8051d8a5d9c6f5b33d6c  packages/coding-agent/test/suite/turn-keeper.test.ts
+77f2d35cd8063af595ef4dd4ba510872e5fdc78c7389f963a2750eb36a20cf0f  packages/coding-agent/src/modes/shared-host/hosted-interface.ts
 58efc23bfe6eadde9c7ec47b015e128920cda44a7695fc912b0ea111bd6dbdb6  packages/coding-agent/src/modes/shared-host/presentation.ts
-9da6031d5f63f7f7434abb0d6736ccbaec5da7376052195c7a9b798d4385be79  packages/coding-agent/src/modes/shared-host/pilot-host.ts
+0618029f4cf1871b2a5a57a7efe9f5c329525b112ce703e112d77b6963745d8b  packages/coding-agent/src/modes/shared-host/pilot-host.ts
 8ccd74b30d43aa91d9ed0011f6c86c7c6fd5c677c0005fe744022de94b492be5  packages/coding-agent/src/modes/shared-host/pilot-opener.ts
+5a7738fe4e016e5c78a129b5fb6840545f8a96056100df2225130a6b7c34155d  packages/coding-agent/test/suite/shared-pilot-pending-drain.test.ts
 50a9ffebd4904e27bf7a6558daabeb4ea0f5a0336ed3a0eb1805563d8e3f1c00  packages/coding-agent/test/suite/shared-pilot-provider-fence.test.ts
 085a52f1d2be0933dff84775b3f5736c4dd7a0a2ed10469cb48bb30e39152aa1  packages/coding-agent/test/suite/shared-pilot-grant-lifecycle.test.ts
 2e73e1ceaa41b7dc873096d222283280b609388ac720f705d609d64a661b4a5a  packages/coding-agent/src/core/session-manager.ts
 90c82bde2d2fde03478a4d99b09ecad3ea32bdb7a82e9273c9534964bb18dd0a  packages/coding-agent/src/shared-pilot-host.ts
-7b9d21e0d77bfa7997b510694a0bc90dd1afa105bafa31997950b263461ebd25  ops/seat-authority/desktop-seat-authority.mjs
+86f29ee3db27aed9e0e1d80fbafd2f6703f00b92b224358afb927d6c3d369d3f  ops/seat-authority/desktop-seat-authority.mjs

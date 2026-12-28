@@ -56,6 +56,14 @@ function assignmentDirectory(env) {
 	return dir;
 }
 
+function assignmentPrivacy(dir) {
+	// Standalone admission uses an unscoped, public-only store. The unit supplies its own instance name.
+	if (basename(dirname(dir)) !== "pi-shared-host-assignments") return "public";
+	const instance = basename(dir);
+	if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(instance)) return undefined;
+	return /-(public|private)-[0-9]+$/.exec(instance)?.[1];
+}
+
 function checkSessionFile(file) {
 	if (realpathSync(dirname(file)) !== dirname(file)) throw new Error("Session parent must be canonical");
 	const stat = lstatSync(file, { throwIfNoEntry: false });
@@ -173,13 +181,18 @@ async function loadCatalogCheck(entry) {
 export async function loadSeatAuthority(hostEntry) {
 	const entry = packagedHostEntry(hostEntry);
 	const dir = assignmentDirectory(process.env);
+	const hostPrivacy = assignmentPrivacy(dir);
 	const catalogAllows = await loadCatalogCheck(entry);
 	const revokedPath = (id) => join(dir, `${id}.revoked`);
 
 	function active(record) {
 		const now = Date.now();
 		return (
-			record.issuedAt <= now && now < record.expiresAt && catalogAllows(record) && !exists(revokedPath(record.id))
+			record.privacy === hostPrivacy &&
+			record.issuedAt <= now &&
+			now < record.expiresAt &&
+			catalogAllows(record) &&
+			!exists(revokedPath(record.id))
 		);
 	}
 
@@ -216,7 +229,9 @@ export async function loadSeatAuthority(hostEntry) {
 			const record = parseRecord(input);
 			checkSessionFile(record.sessionFile);
 			if (!active(record))
-				throw new Error("Assignment is not current, is revoked, or disagrees with the package catalog");
+				throw new Error(
+					"Assignment is not current, is revoked, has the wrong host class, or disagrees with the package catalog",
+				);
 			const bytes = `${JSON.stringify(record)}\n`;
 			if (Buffer.byteLength(bytes) > maxRecordBytes) throw new Error("Assignment record is too large");
 			checkDirectory(dir);

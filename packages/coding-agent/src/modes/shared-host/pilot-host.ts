@@ -42,7 +42,8 @@
  *
  * ponytail: there is no transcript lock against a standalone Pi on the same file.
  */
-import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, existsSync, statfsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { fauxAssistantMessage, fauxToolCall, getSupportedThinkingLevels } from "@earendil-works/pi-ai";
@@ -67,7 +68,12 @@ import { mountSharedInterface, type SharedClientContext, SharedSessionHost } fro
 import { readSessionHeader, SessionLru } from "../../core/shared-session-lru.ts";
 import { BUILTIN_PATH_PREFIX } from "../../core/source-info.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
-import { prepareHostDirectory, prepareScratchParent } from "../../core/trusted-directory.ts";
+import {
+	assertTrustedDirectory,
+	openOwnedRegular,
+	prepareHostDirectory,
+	prepareScratchParent,
+} from "../../core/trusted-directory.ts";
 import { TurnJournal, TurnKeeper } from "../../core/turn-keeper.ts";
 import { builtInExtensions } from "../../extensions/index.ts";
 import { initTheme } from "../interactive/theme/theme.ts";
@@ -135,6 +141,8 @@ export interface PilotPlanDependencies {
 	readonly extensionPaths: readonly string[];
 	/** Continues the turns that an earlier host did not finish. */
 	readonly turns?: TurnKeeper;
+	readonly dialogMarker?: (clientId: string) => string;
+	readonly draftPrefix?: string;
 	readonly log?: (line: string) => void;
 }
 
@@ -166,7 +174,7 @@ export interface PilotHostOptions {
 	/** Most sessions loaded at once: past it, the least recently used one that can go is unloaded early. Default 64. */
 	readonly maxLoaded?: number;
 	/**
-	 * How long `close` lets running turns reach the end of their current step. Default 60 s. The service manager must wait
+	 * How long `close` lets users answer dialogs and turns finish their current step. Default 60 s. The service manager must wait
 	 * longer than this before it kills the host.
 	 */
 	readonly drainMs?: number;
@@ -278,7 +286,9 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 	let sessionManager: SessionManager | undefined = unloaded
 		? undefined
 		: SessionManager.open(request.sessionFile, undefined, exists ? undefined : request.cwd);
-	const cwd = sessionManager?.getCwd() ?? readSessionHeader(request.sessionFile).cwd;
+	const { cwd, id } = sessionManager
+		? { cwd: sessionManager.getCwd(), id: sessionManager.getSessionId() }
+		: readSessionHeader(request.sessionFile);
 	// The resident plan needs the selector, not the original request and its second environment.
 	const requestedModel = request.model;
 	const identity = { sessionFile: request.sessionFile, clientId: request.clientId ?? "" };
@@ -324,6 +334,20 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 	/** The seat's one interface. A seat that comes back unloaded gets it before it has a session. */
 	function mount(context: SharedClientContext): HostedInterface {
 		ui ??= new HostedInterface({
+			dialogMarker: deps.dialogMarker?.(context.clientId),
+			draftFile: () => {
+				if (!deps.draftPrefix) return undefined;
+				// A brand new editor has no persisted session ID until its first message.
+				const { HERDR_SESSION, HERDR_PANE_ID } = context.env;
+				const key = [
+					identity.sessionFile,
+					cwd,
+					existsSync(identity.sessionFile) ? id : null,
+					HERDR_SESSION,
+					HERDR_PANE_ID,
+				];
+				return deps.draftPrefix + createHash("sha256").update(JSON.stringify(key)).digest("hex");
+			},
 			spawnHook: context.spawnHook,
 			run: context.run,
 			env: context.env,
@@ -511,6 +535,7 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 	const agentDir = resolve(options.agentDir ?? getAgentDir());
 	if (typeof options.resolveSeatBinding !== "function")
 		throw new Error("Shared pilot host requires an owner seat binding resolver; it mints none of its own");
+	let draining = false;
 	let closing = false;
 	const assertSeatAvailable = () => {
 		if (closing) throw new Error("Shared pilot host is closing");
@@ -527,11 +552,28 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 			return runtime;
 		});
 	// Beside the scratch roots: on disk, so a running turn is still known after a reboot.
-	const turns = new TurnKeeper(new TurnJournal(join(dirname(scratchParent), "turns")), (clientId, error) =>
+	const turnDir = join(dirname(scratchParent), "turns");
+	const turns = new TurnKeeper(new TurnJournal(turnDir), (clientId, error) =>
 		log(`${clientId}: turn record: ${error instanceof Error ? error.message : String(error)}`),
 	);
+	// The opener derives the id from the canonical session path, never from the pane's request fields.
+	const dialogMarker = (clientId: string) => join(turnDir, `${clientId}.dialog`);
+	// The service manager removes its socket directory on stop. Use only private, volatile host storage
+	// outside that directory. Never use the pane's environment, state home or transcript for unsent text.
+	const runtime = process.env.XDG_RUNTIME_DIR || socketDir;
+	let draftPrefix: string | undefined;
+	try {
+		assertTrustedDirectory(runtime, "draft directory");
+		if (statfsSync(runtime).type === 0x01021994) {
+			draftPrefix = join(runtime, `.pi-draft-${createHash("sha256").update(socketPath).digest("hex")}-`);
+		}
+	} catch {
+		log("No trusted runtime directory for editor drafts");
+	}
 	const deps: PilotPlanDependencies = {
 		agentDir,
+		draftPrefix,
+		dialogMarker,
 		turns,
 		createModelRuntime,
 		resolveSeatBinding: options.resolveSeatBinding,
@@ -595,12 +637,18 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 	);
 	const status = () => ({
 		pid: process.pid,
+		draining,
 		extensions: deps.extensions,
 		extensionPaths: deps.extensionPaths.length,
 		seats: opener.list().map((seat) => {
 			const record = sessions?.record(seat.sessionId);
 			// `heldBy`: why an idle session could not be unloaded the last time.
-			return { ...seat, loaded: record?.live ?? true, ...(record?.heldBy ? { heldBy: record.heldBy } : {}) };
+			return {
+				...seat,
+				pendingDialog: host.hasPendingDialog(seat.clientId),
+				loaded: record?.live ?? true,
+				...(record?.heldBy ? { heldBy: record.heldBy } : {}),
+			};
 		}),
 	});
 	let sweeping = false;
@@ -652,7 +700,14 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 		onAttach: (clientId) => opener.release(clientId),
 		onGrantExpired: (clientId) => opener.release(clientId),
 		open: async (request) => {
-			const credentials = await opener.open(parseOpenRequest(request));
+			const parsed = parseOpenRequest(request);
+			if (draining) {
+				// Keep only the route back to a live question. The opener still checks ownership and the writer claim.
+				const { file } = opener.resolve(parsed.sessionFile);
+				const seat = opener.list().find((entry) => entry.sessionFile === file);
+				if (!seat || !host.hasPendingDialog(seat.clientId)) throw new Error("Shared host is draining");
+			}
+			const credentials = await opener.open(parsed);
 			const issued = server?.issueGrant(credentials);
 			if (!issued) throw new Error("Shared host is closing");
 			return { grantFile: issued };
@@ -679,12 +734,35 @@ export async function startPilotHost(options: PilotHostOptions): Promise<PilotHo
 		close: async () => {
 			clearInterval(sweep);
 			clearInterval(letGo);
+			draining = true;
+			// A command can be waiting for input on an idle session. Snapshot just the IDs before disposal can
+			// cancel a tool's question. Both waits share the same deadline, shorter than the service stop timeout.
+			let unanswered: string[] = [];
+			await turns.drain(options.drainMs ?? DEFAULT_DRAIN_MS, () => {
+				unanswered = opener
+					.list()
+					.map((seat) => seat.clientId)
+					.filter((id) => host.hasPendingDialog(id));
+				return unanswered.length > 0;
+			});
 			opener.close();
-			// Before `closing`: from then on a request is refused, and the refusal would be saved as the end of the turn.
-			await turns.drain(options.drainMs ?? DEFAULT_DRAIN_MS);
 			closing = true;
+			// Before releasing the socket lock. A new host cannot resume a promise or safely replay a command.
+			const failed: string[] = [];
+			for (const { clientId } of opener.list()) {
+				try {
+					if (unanswered.includes(clientId) || host.hasPendingDialog(clientId)) {
+						closeSync(openOwnedRegular(dialogMarker(clientId), "append", "interrupted dialog"));
+					} else {
+						host.saveDraft(clientId);
+					}
+				} catch (error) {
+					failed.push(`${clientId}: ${error}`);
+				}
+			}
 			await server?.close();
 			await host.close();
+			if (failed.length) throw new Error(`Could not preserve editor state: ${failed.join("; ")}`);
 		},
 	};
 }

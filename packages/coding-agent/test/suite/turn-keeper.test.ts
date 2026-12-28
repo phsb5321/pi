@@ -95,6 +95,19 @@ const hang = () => new Promise<never>(() => {});
 const wait = { name: "wait", label: "Wait", description: "Waits", parameters: Type.Object({}) };
 const toolUse = () => fauxAssistantMessage(fauxToolCall("wait", {}), { stopReason: "toolUse" });
 
+/** The `wait` tool with `text` as its result, returned only once `finish()` is called. */
+function blockingTool(text: string) {
+	let finish!: () => void;
+	const running = new Promise<void>((resolve) => {
+		finish = resolve;
+	});
+	const execute = async () => {
+		await running;
+		return { content: [{ type: "text" as const, text }], details: undefined };
+	};
+	return { tools: [{ ...wait, execute }], finish };
+}
+
 describe("turns across hosts", () => {
 	it("keeps no record of a turn that ended", async () => {
 		const root = makeRoot();
@@ -161,15 +174,7 @@ describe("turns across hosts", () => {
 
 	it("stops a turn after its running step, with the result saved, and continues it without a warning", async () => {
 		const root = makeRoot();
-		let finish!: () => void;
-		const running = new Promise<void>((resolve) => {
-			finish = resolve;
-		});
-		const execute = async () => {
-			await running;
-			return { content: [{ type: "text" as const, text: "tool result" }], details: undefined };
-		};
-		const tools = [{ ...wait, execute }];
+		const { tools, finish } = blockingTool("tool result");
 		const first = await loadSeat(root, (seat) => seat.setResponses([toolUse(), fauxAssistantMessage("too early")]), {
 			tools,
 		});
@@ -187,6 +192,24 @@ describe("turns across hosts", () => {
 		expect(notes(second.harness)).toHaveLength(1);
 		expect(notes(second.harness)[0]).not.toContain("no saved result");
 		expect(getMessageText(second.harness.session.messages.at(-1))).toBe("answer");
+	});
+
+	it("releases a tool that returns after the drain deadline instead of parking it forever", async () => {
+		const root = makeRoot();
+		const { tools, finish } = blockingTool("late result");
+		const first = await loadSeat(root, (seat) => seat.setResponses([toolUse(), fauxAssistantMessage("too late")]), {
+			tools,
+		});
+		const { session } = first.harness;
+		const prompt = session.prompt("hello");
+		await until(() => session.state.pendingToolCalls.size === 1, "the running tool");
+		await first.keeper.drain(0);
+		finish();
+		await session.waitForIdle();
+		await prompt;
+		expect(first.harness.faux.state.callCount).toBe(1);
+		expect(record(root)).toMatchObject({ planned: true, inputs: ["hello"] });
+		expect(readFileSync(join(root, "session.jsonl"), "utf8")).not.toContain("late result");
 	});
 
 	it("cuts a step that is longer than the drain, and leaves no aborted reply behind", async () => {

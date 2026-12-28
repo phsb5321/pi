@@ -213,6 +213,8 @@ export class TurnKeeper {
 		session.agent.subscribe(async (event) => {
 			if (!this.draining || event.type !== "turn_end") return;
 			if (event.message.role !== "assistant" || event.message.stopReason !== "toolUse") return;
+			// A tool can finish in response to disposal, after drain already released every waiting step.
+			if (seat.stopped) throw new Error("Pi is stopping");
 			await new Promise<never>((_resolve, reject) => {
 				seat.release = reject;
 			});
@@ -314,14 +316,16 @@ export class TurnKeeper {
 	 * results saved. A step that needs longer than `ms` is cut. The next host continues both, and sends the messages that
 	 * arrive meanwhile. Sessions that were stopped are disposed when this resolves.
 	 */
-	async drain(ms: number): Promise<void> {
+	async drain(ms: number, waitingForReply?: () => boolean): Promise<void> {
 		this.draining = true;
 		const seats = [...this.seats.values()].flatMap((seat) => seat.deref() ?? []);
 		for (const seat of seats) if (seat.turn) this.save(seat, { ...seat.turn, planned: true });
 		// A lane can stay closed for an hour, and the next host waits for it just as well.
 		const busy = () => seats.filter((seat) => !seat.release && !seat.turn?.waiting && !seat.session.isIdle);
 		const deadline = Date.now() + ms;
-		while (busy().length > 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
+		while ((waitingForReply?.() || busy().length > 0) && Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, 50));
+		}
 		for (const seat of seats) {
 			if (!seat.release && seat.session.isIdle) continue;
 			seat.stopped = true;

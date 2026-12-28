@@ -24,13 +24,13 @@ const hostEntry = join(pkg, "dist/shared-pilot-host.js");
 const source = fileURLToPath(new URL("./desktop-seat-authority.mjs", import.meta.url));
 const importPackage = (path) => import(pathToFileURL(join(pkg, path)).href);
 
-function setup(t) {
+function setup(t, instance) {
 	const root = makeTrustedRoot("seat-authority-");
-	const assignments = join(root, "assignments");
+	const assignments = instance ? join(root, "pi-shared-host-assignments", instance) : join(root, "assignments");
 	const sessions = join(root, "sessions");
 	const agentDir = join(root, "agent");
 	const cwd = join(root, "workspace");
-	mkdirSync(assignments, { mode: 0o700 });
+	mkdirSync(assignments, { recursive: true, mode: 0o700 });
 	for (const path of [sessions, agentDir, cwd]) mkdirSync(path);
 	const previous = process.env.PI_SEAT_ASSIGNMENT_DIR;
 	process.env.PI_SEAT_ASSIGNMENT_DIR = assignments;
@@ -48,7 +48,7 @@ function record(f, id = "alpha") {
 		id,
 		sessionFile: join(f.sessions, `${id}.jsonl`),
 		provider: id === "beta" ? "anthropic" : "openai",
-		model: id === "beta" ? "claude-haiku-4-5" : "gpt-5-mini",
+		model: id === "beta" ? "claude-haiku-4-5" : "gpt-5.4-mini",
 		thinking: "low",
 		api: id === "beta" ? "anthropic-messages" : "openai-responses",
 		privacy: "public",
@@ -241,6 +241,7 @@ test("missing, stale, premature, ambiguous, malformed and unsafe assignments fai
 		{ ...a, expiresAt: Date.now() - 1 },
 		{ ...a, issuedAt: Date.now() + 50_000 },
 		{ ...a, api: "invalid" },
+		{ ...a, privacy: "private" },
 	]) {
 		persistedRecord(f, inactive);
 		assert.equal(resolveSeatBinding(a), undefined);
@@ -262,6 +263,41 @@ test("missing, stale, premature, ambiguous, malformed and unsafe assignments fai
 	writeFileSync(path, "not JSON");
 	assert.equal(resolveSeatBinding(a), undefined);
 });
+
+for (const [privacy, other] of [
+	["public", "private"],
+	["private", "public"],
+]) {
+	test(`${privacy} host refuses ${other} assignments on open, invocation and restart`, async (t) => {
+		const f = setup(t, `side-projects-${other}-${privacy}-12`);
+		const a = { ...record(f), privacy };
+		const wrong = { ...a, privacy: other };
+		const authority = await loadSeatAuthority(hostEntry);
+		assert.throws(() => authority.writeAssignment(wrong), /wrong host class/);
+		authority.writeAssignment(a);
+		const binding = authority.resolveSeatBinding(a);
+		const request = { provider: a.provider, model: a.model, api: a.api };
+		assert.equal(binding.authorize({ ...request, stage: "prepare" }), true);
+		assert.equal(binding.authorize({ ...request, stage: "invoke" }), true);
+		persistedRecord(f, wrong);
+		assert.equal(binding.authorize({ ...request, stage: "prepare" }), false);
+		assert.equal(binding.authorize({ ...request, stage: "invoke" }), false);
+		assert.equal(authority.resolveSeatBinding(a), undefined);
+		assert.equal((await loadSeatAuthority(hostEntry)).resolveSeatBinding(wrong), undefined);
+	});
+}
+
+for (const instance of ["side-projects-unknown-1", "side-projects", ".room-public-1", "room-public-one"]) {
+	test(`unclassified host ${instance} cannot claim either class`, async (t) => {
+		const f = setup(t, instance);
+		const authority = await loadSeatAuthority(hostEntry);
+		for (const privacy of ["public", "private"]) {
+			const a = { ...record(f), privacy };
+			persistedRecord(f, a);
+			assert.equal(authority.resolveSeatBinding(a), undefined);
+		}
+	});
+}
 
 test("existing binding does not adopt changes to privacy, thinking, issuance, or provider identity", async (t) => {
 	const f = setup(t);
@@ -351,10 +387,10 @@ test(
 );
 
 test(
-	"two seats: revoke after prepare refuses A at invoke while B still reaches its assigned provider",
+	"two seats: class change or revocation after prepare refuses A at invoke while B still reaches its provider",
 	{ timeout: 18_000 },
 	async (t) => {
-		const f = setup(t);
+		const f = setup(t, "room-public-1");
 		const a = record(f);
 		const b = record(f, "beta");
 		write(a);
@@ -418,6 +454,15 @@ test(
 		assert.equal((await invoke(runtimeA, a)).stopReason, "stop");
 		assert.equal((await invoke(runtimeB, b)).stopReason, "stop");
 		assert.deepEqual(reached.splice(0), [[a.provider, a.model], expectB]);
+
+		const reclassified = await invoke(runtimeA, a, (headers) => {
+			persistedRecord(f, { ...a, privacy: "private" });
+			return headers;
+		});
+		assert.equal(reclassified.stopReason, "error");
+		assert.match(reclassified.errorMessage, /refused by current owner/);
+		assert.deepEqual(reached, []);
+		persistedRecord(f, a);
 
 		const preparing = Promise.withResolvers();
 		const resume = Promise.withResolvers();
