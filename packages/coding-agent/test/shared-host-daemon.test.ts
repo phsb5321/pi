@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
@@ -18,6 +18,9 @@ import { createSharedPromptEffects } from "../src/modes/rpc/shared-prompt-effect
 import { type SharedHostSeat, startSharedHost } from "../src/shared-host.ts";
 import { testFlockPath } from "./flock-fixture.ts";
 import { createTestResourceLoader } from "./utilities.ts";
+
+// The root test runner starts vitest from the repository root, so source paths resolve from this file, never the cwd.
+const sources = join(import.meta.dirname, "..", "src");
 
 it.skipIf(process.platform !== "linux")(
 	"runs resident RPC with owner-only grants and reopens journal/transcript without replay",
@@ -231,19 +234,19 @@ it.skipIf(process.platform !== "linux")(
 	async () => {
 		const directory = mkdtempSync(join(tmpdir(), "pi-host-cli-"));
 		const socketPath = join(directory, "host.sock");
-		const entry = resolve("src/shared-host-daemon.ts");
+		const entry = join(sources, "shared-host-daemon.ts");
 		const preload = join(directory, "owner.mjs");
 		writeFileSync(
 			preload,
 			[
-				`import { configureSharedHost } from ${JSON.stringify(pathToFileURL(resolve("src/shared-host.ts")).href)};`,
+				`import { configureSharedHost } from ${JSON.stringify(pathToFileURL(join(sources, "shared-host.ts")).href)};`,
 				`configureSharedHost({ directory: ${JSON.stringify(directory)}, bindAuthority() {} });`,
 			].join("\n"),
 			{ mode: 0o600 },
 		);
 		const child = spawn(
 			process.execPath,
-			["--import", resolve("src/experimental/source-resolver.ts"), "--import", preload, entry],
+			["--import", join(sources, "experimental/source-resolver.ts"), "--import", preload, entry],
 			{
 				stdio: ["ignore", "ignore", "pipe"],
 			},
@@ -285,7 +288,7 @@ it.skipIf(process.platform !== "linux")(
 it("the executable refuses to run without the trusted owner preload", () => {
 	const launch = spawnSync(
 		process.execPath,
-		["--import", resolve("src/experimental/source-resolver.ts"), resolve("src/shared-host-daemon.ts")],
+		["--import", join(sources, "experimental/source-resolver.ts"), join(sources, "shared-host-daemon.ts")],
 		{
 			encoding: "utf8",
 			timeout: 60_000,
