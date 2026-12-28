@@ -847,7 +847,7 @@ function parseRenderIntervalMs(value: string | undefined): number {
 	return Number.isFinite(ms) && ms > 0 ? Math.floor(ms) : 0;
 }
 
-// The TUIs drawing on each terminal, so that a terminal can wait for the frames they requested.
+// Every TUI built on each terminal, until it stops, so that a test can wait for the frames they requested.
 const tuisByTerminal = new WeakMap<Terminal, Set<TuiBase>>();
 
 /**
@@ -1423,6 +1423,12 @@ export abstract class TuiBase extends Container implements TUI {
 		this.started = false;
 		this.cancelRenderTimer();
 		this.resolveFrameWaiters();
+		// It must go now: a TUI that stayed would keep its interface and its session alive for as long as the terminal.
+		const tuis = tuisByTerminal.get(this.terminal);
+		if (tuis) {
+			tuis.delete(this);
+			if (tuis.size === 0) tuisByTerminal.delete(this.terminal);
+		}
 		if (this.terminalColorSchemeNotificationsEnabled) {
 			this.terminal.write("\x1b[?2031l");
 		}

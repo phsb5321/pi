@@ -1,5 +1,7 @@
 import assert from "node:assert";
 import { describe, it } from "node:test";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import {
 	AltScreenSearchComponent,
 	AltScreenSearchIndex,
@@ -29,6 +31,9 @@ import { defaultEditorTheme } from "./test-themes.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
 const OSC133_ZONE_START = "\x1b]133;A\x07";
+
+setFlagsFromString("--expose-gc");
+const gc = runInNewContext("gc") as () => void;
 
 class InputOverlay {
 	focused = false;
@@ -91,6 +96,21 @@ describe("TuiAltScreen", () => {
 		assert.ok(!output.includes(CURSOR_MARKER), "internal cursor markers must not reach the terminal");
 		terminal.sendInput("\x1b[<0;7;1m");
 		tui.stop();
+	});
+
+	it("lets a stopped TUI go instead of keeping it through its terminal", async () => {
+		const terminal = new VirtualTerminal(20, 4);
+		const ref = new WeakRef(new TuiAltScreen(terminal));
+		ref.deref()!.start();
+		await terminal.waitForRender();
+		ref.deref()!.stop();
+		// The turn that deref'd it keeps it until it ends; a loaded machine needs some more.
+		const deadline = Date.now() + 5_000;
+		while (ref.deref() !== undefined && Date.now() < deadline) {
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			gc();
+		}
+		assert.strictEqual(ref.deref() === undefined, true, "a stopped TUI is still reachable");
 	});
 
 	it("renders a terminal-height viewport and preserves manual scroll position", async () => {
