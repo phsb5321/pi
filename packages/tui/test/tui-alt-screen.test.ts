@@ -80,13 +80,16 @@ describe("TuiAltScreen", () => {
 
 		terminal.sendInput("\x1b[<0;5;1M");
 		terminal.sendInput("\x1b[<32;7;1M");
-		await terminal.waitForRender();
-
-		const output = terminal.events
-			.slice(eventCount)
-			.filter((event) => event.type === "write")
-			.map((event) => event.data)
-			.join("");
+		// The highlight frame is scheduled by the throttled renderer; under load it can land after one render wait.
+		let output = "";
+		for (let attempt = 0; attempt < 100 && !output.includes("\x1b[7m"); attempt++) {
+			await terminal.waitForRender();
+			output = terminal.events
+				.slice(eventCount)
+				.filter((event) => event.type === "write")
+				.map((event) => event.data)
+				.join("");
+		}
 		assert.ok(output.includes("\x1b[7m"), "dragged text should be highlighted");
 		assert.ok(!output.includes(CURSOR_MARKER), "internal cursor markers must not reach the terminal");
 		terminal.sendInput("\x1b[<0;7;1m");
