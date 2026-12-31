@@ -751,6 +751,7 @@ function readSessionEntries(
 		while (newlineIndex !== -1) {
 			const newlineByte = trackBytes ? newlineBytes[newlineCursor++]! : 0;
 			accept(pending + text.slice(lineStart, newlineIndex), newlineByte);
+			pending = "";
 			lineStart = newlineIndex + 1;
 			newlineIndex = text.indexOf("\n", lineStart);
 		}

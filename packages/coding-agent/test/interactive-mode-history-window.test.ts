@@ -110,6 +110,7 @@ function createTranscript(chatContainer: Container, document: Container) {
 			getShowImages: () => false,
 			getImageWidthCells: () => 60,
 			getCodeBlockIndent: () => "  ",
+			getShowLinkUrls: () => false,
 			getNotices: () => ({ cacheMisses: false, cacheWarming: false, compactionCosts: false, reasoningDrops: false }),
 		},
 		sessionManager: { getCwd: () => process.cwd(), getEntries: () => [] },
@@ -126,6 +127,7 @@ function createTranscript(chatContainer: Container, document: Container) {
 		"renderSessionEntries",
 		"renderSessionItems",
 		"addMessageToChat",
+		"createToolCallComponent",
 		"getMarkdownThemeWithSettings",
 		"getUserMessageText",
 	]) {
