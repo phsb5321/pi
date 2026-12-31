@@ -82,8 +82,10 @@ export interface McpExtensionOptions {
 	retainIdleConnections?: boolean;
 	/** Directory of `mcp-tools-cache.json`, the tool lists of `lazy` servers. Defaults to the agent directory. */
 	toolCacheDir?: string;
-	/** Defaults to reading `mcp.json` from the agent directory and the trusted project. */
+	/** Defaults to reading `mcp.json` from `agentDir` (or the process agent directory) and the trusted project. */
 	loadConfig?: (ctx: ExtensionContext) => LoadedMcpConfig;
+	/** Seat's agent directory for `mcp.json`, tool cache and server log. Defaults to the process agent directory. */
+	agentDir?: string;
 	/** Defaults to stdio and streamable HTTP transports built from the server config. */
 	createTransport?: McpTransportFactory;
 	/** Defaults to `mcp-auth.json` in the agent directory. */
@@ -423,9 +425,15 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			return { servers: registered, overridden: overriddenNames };
 		};
 
+		const agentDir = (): string => options.agentDir ?? getAgentDir();
+		const loadConfig = (c: ExtensionContext): LoadedMcpConfig =>
+			options.loadConfig
+				? options.loadConfig(c)
+				: loadMcpConfig({ agentDir: agentDir(), cwd: c.cwd, projectTrusted: c.isProjectTrusted() });
+
 		let toolCache: McpToolCache | undefined;
 		const getToolCache = (): McpToolCache => {
-			toolCache ??= new McpToolCache(options.toolCacheDir ?? getAgentDir());
+			toolCache ??= new McpToolCache(options.toolCacheDir ?? agentDir());
 			return toolCache;
 		};
 
@@ -435,7 +443,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		};
 
 		const getServerLog = (runtime: typeof McpRuntime): McpServerLog => {
-			serverLog ??= new runtime.McpServerLog(options.logPath ?? join(getAgentDir(), "mcp.log"));
+			serverLog ??= new runtime.McpServerLog(options.logPath ?? join(agentDir(), "mcp.log"));
 			return serverLog;
 		};
 
@@ -961,7 +969,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 					label: server.entry.name,
 					description: `${describeState(server)} · ${exposureOf(server.entry)} · ${server.entry.override ? "global, project override" : (server.entry.scope ?? server.entry.source)}`,
 				})),
-			empty: `No MCP servers configured. Add them to ${resolve(getAgentDir(), "mcp.json")} or .pi/mcp.json.`,
+			empty: `No MCP servers configured. Add them to ${resolve(agentDir(), "mcp.json")} or .pi/mcp.json.`,
 			confirmLabel: "manage",
 			cancelLabel: "close",
 		});
@@ -1181,7 +1189,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 
 		const formatStatus = (): string => {
 			if (servers.length === 0 && configErrors.length === 0 && overridden.length === 0) {
-				return `No MCP servers configured. Add them to ${resolve(getAgentDir(), "mcp.json")} or .pi/mcp.json.`;
+				return `No MCP servers configured. Add them to ${resolve(agentDir(), "mcp.json")} or .pi/mcp.json.`;
 			}
 			const lines = servers.map((server) => {
 				const { name } = server.entry;
@@ -1282,7 +1290,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		pi.on("session_start", (_event, ctx) => {
 			// Duplicate delivery must not abandon live transports.
 			if (!session.signal.aborted) return;
-			resolveMcpConfig = () => (options.loadConfig ?? defaultLoadConfig)(ctx);
+			resolveMcpConfig = () => loadConfig(ctx);
 			const loaded = resolveMcpConfig();
 			configErrors = loaded.errors;
 			projectConfig = loaded.projectConfig;
@@ -1320,16 +1328,20 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			// The MCP client loads only now, so sessions without servers never pay for it. Waiting one
 			// event loop turn lets the first render happen before loading and connecting.
 			const runtime = new Promise((resolve) => setImmediate(resolve)).then(() => loadMcpRuntime());
-			pending = Promise.all(enabled.map((server) => startConnection(server, runtime)))
-				.then(() => {
-					if (!signal.aborted) reportProblems(ctx);
-				})
-				.catch((error: unknown) => {
-					// The session may have been disposed meanwhile, which makes ctx stale.
-					try {
-						ctx.ui.notify(`MCP failed to load: ${errorMessage(error)}`, "error");
-					} catch {}
-				});
+			// Track startup connections too: while they run, session_before_unload must hold the session and
+			// session_shutdown must wait for them, or a disposed session stays referenced by their closures.
+			pending = track(
+				Promise.all(enabled.map((server) => startConnection(server, runtime)))
+					.then(() => {
+						if (!signal.aborted) reportProblems(ctx);
+					})
+					.catch((error: unknown) => {
+						// The session may have been disposed meanwhile, which makes ctx stale.
+						try {
+							ctx.ui.notify(`MCP failed to load: ${errorMessage(error)}`, "error");
+						} catch {}
+					}),
+			);
 		});
 
 		// The first prompt waits for servers whose tools are declared to the model, so they are declared
@@ -1545,10 +1557,6 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			},
 		});
 	};
-}
-
-function defaultLoadConfig(ctx: ExtensionContext): LoadedMcpConfig {
-	return loadMcpConfig({ agentDir: getAgentDir(), cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted() });
 }
 
 // The built-in fleet extension retains live helpers; explicit SDK factories keep upstream defaults.
