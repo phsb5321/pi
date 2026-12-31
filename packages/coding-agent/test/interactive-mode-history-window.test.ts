@@ -19,12 +19,12 @@ import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 const WIDTH = 120;
 const HEIGHT = 40;
 const USAGE: Usage = {
-	...Object.fromEntries(
-		(["input", "output", "cacheRead", "cacheWrite", "totalTokens"] as const).map((key) => [key, 0]),
-	),
-	cost: Object.fromEntries(
-		(["input", "output", "cacheRead", "cacheWrite", "total"] as const).map((key) => [key, 0]),
-	) as Usage["cost"],
+	totalTokens: 0,
+	input: 0,
+	output: 0,
+	cacheRead: 0,
+	cacheWrite: 0,
+	cost: { total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 };
 const WORDS =
 	"alpha beta gamma delta epsilon zeta theta kappa lambda sigma build check deploy module option path value seat pane memory".split(
