@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { streamSimple as streamAnthropic } from "../src/api/anthropic-messages.ts";
 import { streamSimple as streamAzureOpenAIResponses } from "../src/api/azure-openai-responses.ts";
 import { streamSimple as streamGoogleInteractions } from "../src/api/google-interactions.ts";
@@ -8,6 +8,7 @@ import { streamSimple as streamOpenAICompletions } from "../src/api/openai-compl
 import { streamSimple as streamOpenAIResponses } from "../src/api/openai-responses.ts";
 import { streamSimple as streamPiMessages } from "../src/api/pi-messages.ts";
 import type { Api, AssistantMessage, Model, SimpleStreamOptions } from "../src/types.ts";
+import { isRetryableAssistantError, retryAssistantCall } from "../src/utils/retry.ts";
 import { normalizeContext } from "../src/utils/transcript.ts";
 
 const context = normalizeContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] });
@@ -63,6 +64,117 @@ const clients: Record<string, (options: SimpleStreamOptions) => Promise<Assistan
 	"openai-responses": (options) => streamOpenAIResponses(createModel("openai-responses"), context, options).result(),
 	"pi-messages": (options) => streamPiMessages(createModel("pi-messages"), context, options).result(),
 };
+
+describe("gateway errors", () => {
+	it.each(Object.keys(clients))("%s: keep the status and delay, not the HTML page", async (api) => {
+		const message = await clients[api]!({
+			apiKey: "test-key",
+			maxRetries: 0,
+			fetch: async () =>
+				new Response("<html>\n<head></head><body>private-marker: billing 403</body></html>", {
+					status: 520,
+					headers: { "content-type": "text/html", "retry-after": "3" },
+				}),
+		});
+
+		expect(message.errorMessage).toContain("520");
+		expect(JSON.stringify(message)).not.toMatch(/<html|private-marker/);
+		expect(message.retryAfterMs).toBe(3000);
+		expect(isRetryableAssistantError(message)).toBe(true);
+	});
+});
+
+describe("Codex HTTP failures", () => {
+	const codex = clients["openai-codex-responses"]!;
+
+	it("recovers from a gateway error and then a short throttle on the same model", async () => {
+		vi.useFakeTimers();
+		try {
+			const responses = [
+				new Response("<html>private-marker</html>", { status: 520 }),
+				new Response('{"error":{"code":"rate_limit_exceeded","message":"Busy"}}', {
+					status: 429,
+					headers: { "retry-after": "3" },
+				}),
+				new Response('data: {"type":"response.completed","response":{"status":"completed"}}\n\n', {
+					headers: { "content-type": "text/event-stream" },
+				}),
+			];
+			const waits: number[] = [];
+			const fetch = vi.fn(async () => responses.shift()!);
+			const result = retryAssistantCall(
+				() => codex({ fetch }),
+				{ enabled: true, maxRetries: 2, baseDelayMs: 100 },
+				undefined,
+				{
+					onRetryScheduled: (_attempt, _max, delay) => {
+						waits.push(delay);
+					},
+				},
+			);
+			await vi.advanceTimersByTimeAsync(3099);
+			expect(fetch).toHaveBeenCalledTimes(2);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(await result).toMatchObject({ stopReason: "stop", model: "test-model", provider: "test-provider" });
+			expect(waits).toEqual([100, 3000]);
+			expect(fetch).toHaveBeenCalledTimes(3);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it.each([
+		{ type: "rate_limit_error", code: "rate_limit_exceeded", message: "Slow down" },
+		{ message: "Busy" },
+		{ type: "temporarily_unavailable", code: 429 },
+	])("does not invent a ChatGPT quota for a throttle: %j", async (error) => {
+		const result = await codex({
+			fetch: async () => new Response(JSON.stringify({ error }), { status: 429, headers: { "retry-after": "3" } }),
+		});
+		expect(result.errorMessage).toContain("429");
+		expect(result.errorMessage).not.toContain("usage limit");
+		expect(result.retryAfterMs).toBe(3000);
+		expect(isRetryableAssistantError(result)).toBe(true);
+	});
+
+	it.each([
+		{ type: "usage_limit_reached", plan_type: "pro", resets_at: 2_000_000_000 },
+		{ type: "usage_not_included" },
+		{ code: "subscription_sharing_usage_limit_exceeded" },
+		{ type: "rate_limit_error", code: "insufficient_quota" },
+	])("stops at the first explicit quota response even with a wait header: %j", async (error) => {
+		let requests = 0;
+		const result = await codex({
+			maxRetries: 2,
+			fetch: async () => {
+				requests++;
+				return new Response(JSON.stringify({ error }), { status: 429, headers: { "retry-after": "0" } });
+			},
+		});
+		expect(requests).toBe(1);
+		expect(isRetryableAssistantError(result)).toBe(false);
+		if (error.plan_type)
+			expect(result.errorMessage).toMatch(/ChatGPT usage limit \(pro plan\)\. Try again in ~\d+ min/);
+	});
+
+	it("does not mistake a rejected request for a network failure or trust status codes in a page", async () => {
+		let requests = 0;
+		const result = await codex({
+			maxRetries: 1,
+			fetch: async () => {
+				requests++;
+				return new Response("  <!DOCTYPE HTML><html>private-marker 520 rate limit</html>", {
+					status: 403,
+					headers: { "retry-after": "0" },
+				});
+			},
+		});
+		expect(requests).toBe(1);
+		expect(result.errorMessage).toContain("403");
+		expect(result.errorMessage).not.toContain("private-marker");
+		expect(isRetryableAssistantError(result)).toBe(false);
+	});
+});
 
 describe("a wait that the server names reaches the message", () => {
 	it.each(Object.keys(clients))("%s: Retry-After", async (api) => {

@@ -1,4 +1,4 @@
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { type AssistantMessage, summarizeProviderError } from "@earendil-works/pi-ai";
 import {
 	type Component,
 	Container,
@@ -251,12 +251,12 @@ export class AssistantMessageComponent extends Container {
 			if (message.stopReason === "aborted") {
 				const abortMessage =
 					message.errorMessage && message.errorMessage !== "Request was aborted"
-						? message.errorMessage
+						? summarizeProviderError(message.errorMessage)
 						: "Operation aborted";
 				this.contentContainer.addChild(new Spacer(1));
 				this.contentContainer.addChild(new Text(theme.fg("error", abortMessage), this.outputPad, 0));
 			} else if (message.stopReason === "error") {
-				const errorMsg = message.errorMessage || "Unknown error";
+				const errorMsg = summarizeProviderError(message.errorMessage || "Unknown error");
 				this.contentContainer.addChild(new Spacer(1));
 				this.contentContainer.addChild(new Text(theme.fg("error", `Error: ${errorMsg}`), this.outputPad, 0));
 			}

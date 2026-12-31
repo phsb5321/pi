@@ -4165,9 +4165,7 @@ export class AgentSession {
 			return false;
 		}
 
-		// Honor a server-named Retry-After (never 0s when the server named a delay), capped like backoff.
-		const serverDelayMs = Math.min(message.retryAfterMs ?? 0, settings.maxAgentDelayMs);
-		const delayMs = Math.max(retryDelayMs(settings, this._retryAttempt), serverDelayMs);
+		const delayMs = retryDelayMs(settings, this._retryAttempt, message.retryAfterMs);
 
 		this._emit({
 			type: "auto_retry_start",

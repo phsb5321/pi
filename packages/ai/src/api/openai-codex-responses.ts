@@ -24,6 +24,7 @@ import {
 	appendAssistantMessageDiagnostic,
 	createAssistantMessageDiagnostic,
 	formatThrownValue,
+	summarizeProviderError,
 } from "../utils/diagnostics.ts";
 import { formatProviderError, normalizeProviderError } from "../utils/error-body.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
@@ -31,6 +32,7 @@ import { headersToRecord } from "../utils/headers.ts";
 import { getIdentityHeaders } from "../utils/identity.ts";
 import { resolveHttpProxyUrlForTarget } from "../utils/node-http-proxy.ts";
 import { recordServerWait } from "../utils/provider-retry.ts";
+import { isRetryableAssistantError } from "../utils/retry.ts";
 import { SseDecoder } from "../utils/sse.ts";
 import { getDeclaredTools, normalizeContext, resolveTranscript } from "../utils/transcript.ts";
 import { uuidv7 } from "../utils/uuid.ts";
@@ -115,22 +117,6 @@ function assertSuccessfulOutput(output: AssistantMessage): asserts output is Suc
 // ============================================================================
 // Retry Helpers
 // ============================================================================
-
-function isTerminalRateLimitError(errorText: string): boolean {
-	return /GoUsageLimitError|FreeUsageLimitError|Monthly usage limit reached|available balance|insufficient_quota|out of budget|quota exceeded|billing/i.test(
-		errorText,
-	);
-}
-
-function isRetryableError(status: number, errorText: string): boolean {
-	if (status === 429 && isTerminalRateLimitError(errorText)) {
-		return false;
-	}
-	if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
-		return true;
-	}
-	return /rate.?limit|overloaded|service.?unavailable|upstream.?connect|connection.?refused/i.test(errorText);
-}
 
 function getRetryAfterDelayMs(headers: Headers): number | undefined {
 	const retryAfterMs = headers.get("retry-after-ms");
@@ -440,8 +426,11 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 						break;
 					}
 
-					const errorText = await response.text();
-					if (attempt < maxRetries && isRetryableError(response.status, errorText)) {
+					const errorMessage = await parseErrorResponse(response);
+					if (
+						attempt < maxRetries &&
+						isRetryableAssistantError({ ...output, stopReason: "error", errorMessage })
+					) {
 						const retryAfterDelayMs = getRetryAfterDelayMs(response.headers);
 						const delayMs =
 							retryAfterDelayMs === undefined
@@ -452,14 +441,7 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 						continue;
 					}
 
-					// Parse error for friendly message on final attempt or non-retryable error
-					const fakeResponse = new Response(errorText, {
-						status: response.status,
-						statusText: response.statusText,
-					});
-					const info = await parseErrorResponse(fakeResponse);
-					// Headers only: a `status` would change the error text.
-					throw Object.assign(new Error(info.friendlyMessage || info.message), { headers: response.headers });
+					throw Object.assign(new CodexApiError(errorMessage), { headers: response.headers });
 				} catch (error) {
 					if (error instanceof Error) {
 						if (error.name === "AbortError" || error.message === "Request was aborted") {
@@ -467,11 +449,11 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 						}
 					}
 					lastError = error instanceof Error ? error : new Error(String(error));
-					// Network errors are retryable
+					// HTTP failures already went through the retry policy above.
 					if (
 						attempt < maxRetries &&
 						!(lastError instanceof RetryDelayExceededError) &&
-						!lastError.message.includes("usage limit")
+						!(lastError instanceof CodexApiError)
 					) {
 						const delayMs = BASE_DELAY_MS * 2 ** attempt;
 						await sleep(delayMs, options?.signal);
@@ -1619,31 +1601,31 @@ async function processWebSocketStream(
 // Error Handling
 // ============================================================================
 
-async function parseErrorResponse(response: Response): Promise<{ message: string; friendlyMessage?: string }> {
+async function parseErrorResponse(response: Response): Promise<string> {
 	const raw = await response.text();
 	let message = raw || response.statusText || "Request failed";
-	let friendlyMessage: string | undefined;
-
 	try {
 		const parsed = JSON.parse(raw) as {
-			error?: { code?: string; type?: string; message?: string; plan_type?: string; resets_at?: number };
+			error?: { code?: unknown; type?: unknown; message?: unknown; plan_type?: unknown; resets_at?: unknown };
 		};
 		const err = parsed?.error;
 		if (err) {
-			const code = err.code || err.type || "";
-			if (/usage_limit_reached|usage_not_included|rate_limit_exceeded/i.test(code) || response.status === 429) {
-				const plan = err.plan_type ? ` (${err.plan_type.toLowerCase()} plan)` : "";
-				const mins = err.resets_at
-					? Math.max(0, Math.round((err.resets_at * 1000 - Date.now()) / 60000))
-					: undefined;
-				const when = mins !== undefined ? ` Try again in ~${mins} min.` : "";
-				friendlyMessage = `You have hit your ChatGPT usage limit${plan}.${when}`.trim();
+			// A 429 can be a short throttle. Only an explicit subscription error justifies a plan notice.
+			const codes = [err.code, err.type].filter((value): value is string => typeof value === "string");
+			if (codes.some((code) => /^(usage_limit_reached|usage_not_included)$/i.test(code))) {
+				const plan =
+					typeof err.plan_type === "string" && err.plan_type ? ` (${err.plan_type.toLowerCase()} plan)` : "";
+				const mins =
+					typeof err.resets_at === "number" && Number.isFinite(err.resets_at)
+						? Math.max(0, Math.round((err.resets_at * 1000 - Date.now()) / 60000))
+						: undefined;
+				return `You have hit your ChatGPT usage limit${plan}.${mins === undefined ? "" : ` Try again in ~${mins} min.`}`;
 			}
-			message = err.message || friendlyMessage || message;
+			if (typeof err.message === "string" && err.message) message = err.message;
+			if (codes.length) message = `${codes.join(" ")}: ${message}`;
 		}
 	} catch {}
-
-	return { message, friendlyMessage };
+	return summarizeProviderError(`HTTP ${response.status}: ${message}`);
 }
 
 // ============================================================================

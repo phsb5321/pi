@@ -24,7 +24,11 @@ import type {
 	ToolCall,
 	TranscriptContext,
 } from "../types.ts";
-import { appendAssistantMessageDiagnostic, createAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
+import {
+	appendAssistantMessageDiagnostic,
+	createAssistantMessageDiagnostic,
+	summarizeProviderError,
+} from "../utils/diagnostics.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { headersToRecord, providerHeadersToRecord } from "../utils/headers.ts";
 import { getIdentityHeaders } from "../utils/identity.ts";
@@ -415,7 +419,8 @@ export const stream: StreamFunction<"pi-messages", PiMessagesOptions> = (
 			await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
 
 			if (!response.ok) {
-				const body = await response.text();
+				// This body is also saved in diagnostics, before the error reaches the event stream.
+				const body = summarizeProviderError(await response.text());
 				throw createPiMessagesResponseError(model, url, response, body);
 			}
 			if (!response.body) {

@@ -8,7 +8,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { AuthEvent, AuthPrompt } from "@earendil-works/pi-ai";
+import { type AuthEvent, type AuthPrompt, summarizeProviderError } from "@earendil-works/pi-ai";
 import {
 	type AssistantMessage,
 	type ImageContent,
@@ -682,6 +682,7 @@ export class InteractiveMode {
 
 	// Auto-retry state
 	private retryEscapeHandler?: () => void;
+	private renderedRetryError?: string;
 
 	// Messages queued while compaction is running
 	protected compactionQueuedMessages: CompactionQueuedMessage[] = [];
@@ -3802,6 +3803,7 @@ export class InteractiveMode {
 
 		switch (event.type) {
 			case "agent_start":
+				this.renderedRetryError = undefined;
 				this.pendingTools.clear();
 				// Restore main escape handler if retry handler is still active
 				// (retry success event fires later, but we need main handler now)
@@ -3967,7 +3969,15 @@ export class InteractiveMode {
 
 					if (this.streamingMessage.stopReason === "aborted" || this.streamingMessage.stopReason === "error") {
 						if (!errorMessage) {
-							errorMessage = this.streamingMessage.errorMessage || "Error";
+							errorMessage = summarizeProviderError(this.streamingMessage.errorMessage || "Error");
+							// Tool calls show failures only through their pending tool components.
+							if (
+								this.session.retryAttempt > 0 &&
+								(this.pendingTools.size > 0 ||
+									!this.streamingMessage.content.some((c) => c.type === "toolCall"))
+							) {
+								this.renderedRetryError = this.streamingMessage.errorMessage;
+							}
 						}
 						for (const [, component] of this.pendingTools.entries()) {
 							component.updateResult({
@@ -4210,10 +4220,14 @@ export class InteractiveMode {
 					this.retryEscapeHandler = undefined;
 				}
 				this.clearStatusIndicator("retry");
-				// Show error only on final failure (success shows normal response)
-				if (!event.success) {
-					this.showError(`Retry failed after ${event.attempt} attempts: ${event.finalError || "Unknown error"}`);
+				// message_end normally displayed the failure. Cancellation or a missed reply still needs a notice.
+				if (!event.success && (!event.finalError || event.finalError !== this.renderedRetryError)) {
+					const reason = summarizeProviderError(event.finalError || "Unknown error");
+					this.showError(
+						`Retry failed after ${event.attempt} attempt${event.attempt === 1 ? "" : "s"}: ${reason}`,
+					);
 				}
+				this.renderedRetryError = undefined;
 				this.ui.requestRender();
 				break;
 			}
@@ -4540,7 +4554,7 @@ export class InteractiveMode {
 										? `Aborted after ${retryAttempt} retry attempt${retryAttempt > 1 ? "s" : ""}`
 										: "Operation aborted";
 							} else {
-								errorMessage = message.errorMessage || "Error";
+								errorMessage = summarizeProviderError(message.errorMessage || "Error");
 							}
 							component.updateResult({ content: [{ type: "text", text: errorMessage }], isError: true });
 						} else {

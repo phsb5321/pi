@@ -1,4 +1,5 @@
 import type { AssistantMessage, AssistantMessageEvent } from "../types.ts";
+import { summarizeProviderError } from "./diagnostics.ts";
 
 class FifoQueue<T> {
 	private incoming: T[] = [];
@@ -113,8 +114,8 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEve
 	}
 
 	override push(event: AssistantMessageEvent): void {
-		if (event.type === "done") this.#time(event.message);
-		else if (event.type === "error") this.#time(event.error);
+		if (event.type === "done") this.#finalize(event.message);
+		else if (event.type === "error") this.#finalize(event.error);
 		super.push(event);
 	}
 
@@ -126,12 +127,14 @@ export class AssistantMessageEventStream extends EventStream<AssistantMessageEve
 	}
 
 	override end(result?: AssistantMessage): void {
-		if (result !== undefined) this.#time(result);
+		if (result !== undefined) this.#finalize(result);
 		super.end(result);
 	}
 
-	#time(message: AssistantMessage): void {
-		if (this.done || message.durationMs !== undefined || message.timestamp < this.#startedAt) return;
+	#finalize(message: AssistantMessage): void {
+		if (this.done) return;
+		if (message.errorMessage) message.errorMessage = summarizeProviderError(message.errorMessage);
+		if (message.durationMs !== undefined || message.timestamp < this.#startedAt) return;
 		message.durationMs = Math.max(0, Math.round(performance.now() - this.#startedAtMonotonic));
 	}
 }

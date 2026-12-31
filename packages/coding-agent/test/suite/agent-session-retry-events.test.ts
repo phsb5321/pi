@@ -52,6 +52,35 @@ describe("AgentSession retry and event characterization", () => {
 		expect(harness.session.isRetrying).toBe(false);
 	});
 
+	it("retries a gateway failure and a throttle, but stops at a subscription limit", async () => {
+		const harness = await createHarness({
+			settings: { retry: { enabled: true, maxRetries: 3, baseDelayMs: 1, maxAgentDelayMs: 10 } },
+		});
+		harnesses.push(harness);
+		const quota = "You have hit your ChatGPT usage limit (pro plan). Try again in ~9739 min.";
+		harness.setResponses([
+			fauxAssistantMessage("", {
+				stopReason: "error",
+				errorMessage: "HTTP 520: Provider returned an HTML error page.",
+			}),
+			{
+				...fauxAssistantMessage("", { stopReason: "error", errorMessage: "HTTP 429: rate_limit_exceeded" }),
+				retryAfterMs: 3000,
+			},
+			{ ...fauxAssistantMessage("", { stopReason: "error", errorMessage: quota }), retryAfterMs: 3000 },
+		]);
+
+		await harness.session.prompt("test");
+
+		expect(harness.eventsOfType("agent_end").map((event) => event.willRetry)).toEqual([true, true, false]);
+		expect(harness.eventsOfType("auto_retry_start").map((event) => event.delayMs)).toEqual([1, 10]);
+		expect(harness.eventsOfType("auto_retry_end")).toEqual([
+			{ type: "auto_retry_end", success: false, attempt: 2, finalError: quota },
+		]);
+		expect(harness.faux.state.callCount).toBe(3);
+		expect(harness.session.retryAttempt).toBe(0);
+	});
+
 	it("retries multiple transient failures and succeeds on the final attempt", async () => {
 		const harness = await createHarness({ settings: { retry: { enabled: true, maxRetries: 3, baseDelayMs: 1 } } });
 		harnesses.push(harness);
