@@ -39,7 +39,7 @@ import { closeSync, existsSync, fstatSync, openSync, readSync, statSync } from "
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { AgentSession, AgentSessionEvent, AgentSessionEventListener } from "./agent-session.ts";
 import { SessionIndex } from "./session-index.ts";
-import type { SessionEntry, SessionHeader } from "./session-manager.ts";
+import { type SessionEntry, type SessionHeader, separateReusedIds } from "./session-manager.ts";
 import {
 	adoptOwnerCheck,
 	disposeSharedSession,
@@ -138,20 +138,20 @@ function lastFileEntryId(file: string): string | undefined {
 
 /** The messages at the end of the transcript, along the branch of its last entry. */
 function recentMessages(file: string): AgentMessage[] {
-	const entries = new Map<string, SessionEntry>();
-	let entry: SessionEntry | undefined;
+	const entries: SessionEntry[] = [];
 	for (const line of tailLines(file, SCREEN_BYTES)) {
 		try {
 			const parsed = JSON.parse(line) as SessionEntry | SessionHeader;
-			if (parsed.type === "session") continue;
-			entry = parsed;
-			entries.set(entry.id, entry);
+			if (parsed.type !== "session") entries.push(parsed);
 		} catch {
 			// A damaged line: the session loader skips it too.
 		}
 	}
+	// As the session loader does: else an id that stands twice can lead in a circle, and this runs in the host of all panes.
+	separateReusedIds(entries);
+	const byId = new Map(entries.map((entry) => [entry.id, entry]));
 	const messages: AgentMessage[] = [];
-	for (; entry; entry = entry.parentId ? entries.get(entry.parentId) : undefined)
+	for (let entry = entries.at(-1); entry; entry = entry.parentId ? byId.get(entry.parentId) : undefined)
 		if (entry.type === "message") messages.push(entry.message);
 	return messages.reverse();
 }

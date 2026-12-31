@@ -8,6 +8,6 @@ b6603dfe5043b9e9fe3dec445ba8bc3e05ee3b91961a8051d8a5d9c6f5b33d6c  packages/codin
 5a7738fe4e016e5c78a129b5fb6840545f8a96056100df2225130a6b7c34155d  packages/coding-agent/test/suite/shared-pilot-pending-drain.test.ts
 50a9ffebd4904e27bf7a6558daabeb4ea0f5a0336ed3a0eb1805563d8e3f1c00  packages/coding-agent/test/suite/shared-pilot-provider-fence.test.ts
 085a52f1d2be0933dff84775b3f5736c4dd7a0a2ed10469cb48bb30e39152aa1  packages/coding-agent/test/suite/shared-pilot-grant-lifecycle.test.ts
-2e73e1ceaa41b7dc873096d222283280b609388ac720f705d609d64a661b4a5a  packages/coding-agent/src/core/session-manager.ts
+32c70bdc5cb19207ae1a4b66f3ca492e5c4259e8e041ae0ec6a7440e03d5a140  packages/coding-agent/src/core/session-manager.ts
 90c82bde2d2fde03478a4d99b09ecad3ea32bdb7a82e9273c9534964bb18dd0a  packages/coding-agent/src/shared-pilot-host.ts
 86f29ee3db27aed9e0e1d80fbafd2f6703f00b92b224358afb927d6c3d369d3f  ops/seat-authority/desktop-seat-authority.mjs

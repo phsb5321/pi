@@ -17,7 +17,7 @@ def digest(data):
 
 def check(root, pins):
     raw = pins.read_bytes()
-    require(digest(raw) == '96e012e337db785c980d07af9c39a6d4eed7185453bb1076f24b418e69b3cc0d', 'source pins changed')
+    require(digest(raw) == '670b86b26d336e5f491c3f00479e8228325ea77b2536924f66fe414ed9cffd90', 'source pins changed')
     expected = {path: h for h, path in (line.split() for line in raw.decode().splitlines())}
     top = root / 'dist'
     nested = root / 'node_modules/@earendil-works/pi-coding-agent/dist'

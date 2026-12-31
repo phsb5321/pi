@@ -305,6 +305,7 @@ function migrateV1ToV2(entries: FileEntry[]): void {
 		}
 
 		entry.id = generateId(ids);
+		ids.add(entry.id);
 		entry.parentId = prevId;
 		prevId = entry.id;
 
@@ -397,6 +398,86 @@ function buildEntryIndex(entries: FileEntry[], byId?: Map<string, SessionEntry>)
 	return index;
 }
 
+/** The fields in which an entry names another entry. */
+const ENTRY_LINKS = ["parentId", "targetId", "firstKeptEntryId", "fromId"] as const;
+type EntryLinks = { [field in (typeof ENTRY_LINKS)[number]]?: string | null };
+
+/**
+ * Give every entry an id of its own and every chain of parents an end. Changes the entries in memory, never the file.
+ *
+ * Problem: an id can stand twice in a session file, for example when another program wrote to it. A lookup by id finds the
+ * last entry with it, so a parent could lead down instead of up.
+ *
+ * Example: `a`, `b` (parent `a`), `a` (parent `b`). The walk from the last line went to `b`, back to the last line, to `b`
+ * again, until the memory was full. It never reached the first line.
+ *
+ * Solution: a session file only grows, so an id in it means the last entry with that id above. An entry whose id comes
+ * again further down is called `<id>-1` (the next one `<id>-2`, the same at every load), and what was written for it
+ * follows. The last entry keeps the id: it is the leaf, and the next line names it so. This runs once for each load; a
+ * check in the walks would run several times for each new entry.
+ *
+ * @internal
+ */
+export function separateReusedIds(entries: FileEntry[]): void {
+	const ids = new Set<string>();
+	let clean = true;
+	for (const entry of entries) {
+		if (entry.type === "session" || !entry.id) continue;
+		if (ids.has(entry.id) || (entry.parentId && !ids.has(entry.parentId))) clean = false;
+		ids.add(entry.id);
+	}
+	if (clean) return;
+
+	// Find what each link means while going down, before any entry gets another name.
+	const above = new Map<string, SessionEntry>();
+	const links: { entry: EntryLinks; field: keyof EntryLinks; target: SessionEntry }[] = [];
+	const parentNotAbove = new Set<SessionEntry>();
+	for (const entry of entries) {
+		if (entry.type === "session" || !entry.id) continue;
+		const named: EntryLinks = entry;
+		for (const field of ENTRY_LINKS) {
+			const id = named[field];
+			if (!id) continue;
+			// A compaction that keeps nothing before it names itself.
+			const target = field === "firstKeptEntryId" && id === entry.id ? entry : above.get(id);
+			if (target) links.push({ entry: named, field, target });
+			else if (field === "parentId") parentNotAbove.add(entry);
+		}
+		above.set(entry.id, entry);
+	}
+
+	// `above` now holds the last entry with each id of the file.
+	const byName = new Map<string, SessionEntry>();
+	const used = new Map<string, number>();
+	for (const entry of entries) {
+		if (entry.type === "session" || !entry.id) continue;
+		const id = entry.id;
+		if (above.get(id) !== entry) {
+			let n = used.get(id) ?? 0;
+			do entry.id = `${id}-${++n}`;
+			while (ids.has(entry.id));
+			used.set(id, n);
+		}
+		byName.set(entry.id, entry);
+	}
+	for (const { entry, field, target } of links) entry[field] = target.id;
+
+	// The links above all lead up, so a circle needs a parent that does not stand above. The first way that enters a circle
+	// comes back to its own track; there the entry with such a parent becomes a root.
+	const parentOf = (entry: SessionEntry) => (entry.parentId ? byName.get(entry.parentId) : undefined);
+	const passed = new Map<SessionEntry, SessionEntry>(); // entry -> where the way began that passed it first
+	for (const start of parentNotAbove) {
+		let entry: SessionEntry | undefined = start;
+		while (entry && !passed.has(entry)) {
+			passed.set(entry, start);
+			entry = parentOf(entry);
+		}
+		if (!entry || passed.get(entry) !== start) continue;
+		while (entry && !parentNotAbove.has(entry)) entry = parentOf(entry);
+		if (entry) entry.parentId = null;
+	}
+}
+
 function buildSessionPath(
 	entries: SessionEntry[],
 	leafId?: string | null,
@@ -416,8 +497,11 @@ function buildSessionPath(
 	}
 
 	const path: SessionEntry[] = [];
+	// A SessionManager's index leads to a root (separateReusedIds). A caller's own list may lead in a circle: end there.
+	const passed = byId ? undefined : new Set<SessionEntry>();
 	let current: SessionEntry | undefined = leaf;
-	while (current) {
+	while (current && !passed?.has(current)) {
+		passed?.add(current);
 		path.push(current);
 		current = current.parentId ? index.get(current.parentId) : undefined;
 	}
@@ -1153,6 +1237,7 @@ export class SessionManager {
 			this.fileEntries = this.fileEntries.concat(entries);
 		}
 
+		separateReusedIds(this.fileEntries);
 		this._buildIndex();
 	}
 
