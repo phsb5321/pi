@@ -76,7 +76,6 @@ import {
 } from "../../core/trusted-directory.ts";
 import { TurnJournal, TurnKeeper } from "../../core/turn-keeper.ts";
 import { builtInExtensions } from "../../extensions/index.ts";
-import { createMcpExtension } from "../../extensions/mcp/index.ts";
 import { initTheme } from "../interactive/theme/theme.ts";
 import { HostedInterface } from "./hosted-interface.ts";
 import { PilotOpener, type PilotOpenRequest, type PilotSessionPlan } from "./pilot-opener.ts";
@@ -396,17 +395,7 @@ export function planPilotSession(request: PilotOpenRequest, deps: PilotPlanDepen
 				cwd,
 				agentDir: deps.agentDir,
 				settingsManager,
-				// Bind the built-in MCP extension to this host's agent directory, not the host process's own.
-				extensionFactories: builtInExtensions.map((entry) =>
-					entry.name === "mcp"
-						? {
-								name: "mcp",
-								factory: createMcpExtension({ retainIdleConnections: true, agentDir: deps.agentDir }),
-								replaceable: true,
-								builtin: true,
-							}
-						: entry,
-				),
+				extensionFactories: builtInExtensions,
 				extensionSeat: { cwd, env: context.env },
 				...(deps.extensions === "builtin"
 					? {
