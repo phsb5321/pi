@@ -72,6 +72,13 @@ function intersect(a: LayoutRect, b: LayoutRect): LayoutRect {
 	return { x, y, width: Math.max(0, right - x), height: Math.max(0, bottom - y) };
 }
 
+/** Content that materializes only rows near its scroll viewport (stubs elsewhere). */
+type ViewportWindowed = { needsRender?: () => boolean };
+
+function needsWindowRender(component: Component): boolean {
+	return (component as ViewportWindowed).needsRender?.() === true;
+}
+
 function renderCached(context: LayoutContext, component: Component, width: number): readonly string[] {
 	const safeWidth = Math.max(1, Math.floor(width));
 	let widths = context.renderCache.get(component);
@@ -81,7 +88,11 @@ function renderCached(context: LayoutContext, component: Component, width: numbe
 	}
 	let lines = widths.get(safeWidth);
 	if (!lines) {
-		lines = context.reusableOutput?.get(component)?.get(safeWidth) ?? component.render(safeWidth);
+		// A windowed component whose viewport moved past its materialized rows cannot reuse old output.
+		const reusable = needsWindowRender(component)
+			? undefined
+			: context.reusableOutput?.get(component)?.get(safeWidth);
+		lines = reusable ?? component.render(safeWidth);
 		widths.set(safeWidth, lines);
 	}
 	return lines;
@@ -167,18 +178,17 @@ function layoutComponent(
 	if (node.type === "scroll") {
 		const previousScrollTop = node.state.scrollTop;
 		const contentWidth = node.state.getContentWidth(safeWidth);
-		const childBox = layoutComponent(
-			context,
-			node.component,
-			x,
-			y - previousScrollTop,
-			contentWidth,
-			undefined,
-			clip,
-		);
+		let childBox = layoutComponent(context, node.component, x, y - previousScrollTop, contentWidth, undefined, clip);
 		const contentHeight = childBox.rect.height;
 		const viewportHeight = height === undefined ? contentHeight : Math.max(0, Math.floor(height));
 		node.state.updateLayout(contentHeight, viewportHeight, context.requestRender);
+		if (needsWindowRender(node.component)) {
+			// The content rendered for the previous scroll position or viewport (first frame, follow-end
+			// growth). Render it again for the settled position within this frame, so no stub row is painted.
+			context.renderCache.get(node.component)?.set(contentWidth, node.component.render(contentWidth));
+			childBox = layoutComponent(context, node.component, x, y - previousScrollTop, contentWidth, undefined, clip);
+			node.state.updateLayout(childBox.rect.height, viewportHeight, context.requestRender);
+		}
 		translateBox(childBox, previousScrollTop - node.state.scrollTop);
 		const scrollView = node.state as ScrollView;
 		if (node.state.primary || !context.primaryScrollView) context.primaryScrollView = scrollView;

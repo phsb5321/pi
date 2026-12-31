@@ -157,6 +157,10 @@ export class ToolExecutionComponent extends Container {
 		if (this.imageComponents.length > 0) this.argsPending = true;
 		this.imageSources = [];
 		this.clearImageChildren();
+		// The next paint rebuilds the caches from the call and result. Without this a plain
+		// re-render (a scroll, a theme change, a windowed row coming back) paints the row
+		// without its images until some update arrives.
+		this.argsPending = true;
 	}
 
 	private clearImageChildren(): void {
