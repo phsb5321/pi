@@ -7,7 +7,6 @@ import { buildImages, createDockerContext, discoverCases, requireEvalAuthFile, r
 import { createTaskPlan, type DiscoveredEvalCase, DOCUMENTATION_VARIANTS, parseDiscoveredCases } from "./plan.ts";
 import {
 	type EvalObservation,
-	erroredObservation,
 	formatEvalComparisonReport,
 	readTaskObservation,
 	summarizeEvalObservations,
@@ -172,11 +171,8 @@ for (const [index, task] of tasks.entries()) {
 	console.log(
 		`\n[${index + 1}/${tasks.length}] ${task.evalSet} > ${task.caseId} | ${task.variant} | ${task.model} | run ${task.runNumber}`,
 	);
-	const reportPath = runTask(docker, task);
-	const observation: EvalObservation = reportPath
-		? await readTaskObservation(task, reportPath, artifactDirectory)
-		: erroredObservation(task);
-	observations.push(observation);
+	const { reportPath, status } = runTask(docker, task);
+	observations.push(await readTaskObservation(task, reportPath, artifactDirectory, status));
 	await writeFile(
 		resolve(artifactDirectory, "observations.jsonl"),
 		`${observations.map((item) => JSON.stringify(item)).join("\n")}\n`,
