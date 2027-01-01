@@ -106,3 +106,6 @@ These variables are read by Pi itself:
 | `HTTP_PROXY`, `HTTPS_PROXY` | Proxy outbound HTTP requests |
 
 Provider credentials such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, and provider-specific configuration are listed in [Providers](providers.md#use-an-api-key-from-the-environment).
+
+
+| `PI_BASH_SANDBOX` | `off` (default) or `bwrap` (Linux): when `bwrap`, runs each `bash` tool command inside a bubblewrap mount and network namespace with ambient environment stripped, `/home` and `/tmp` private tmpfs mounts, system directories read-only, and only the working directory writable. `bash` tool options can also set `bashSandbox: "bwrap"` explicitly. Fails closed with a clear error if `bwrap` is not installed. |

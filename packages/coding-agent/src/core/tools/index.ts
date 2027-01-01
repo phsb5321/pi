@@ -10,6 +10,11 @@ export {
 	createLocalBashOperations,
 } from "./bash.ts";
 export {
+	type BashSandboxMode,
+	resolveBashSandboxMode,
+	wrapBashOperationsInBwrap,
+} from "./bash-sandbox.ts";
+export {
 	createEditTool,
 	createEditToolDefinition,
 	type EditOperations,
