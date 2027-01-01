@@ -1,9 +1,14 @@
 import type { AssistantMessage, ProviderResponse } from "../types.ts";
+import { summarizeProviderError } from "./diagnostics.ts";
+import { normalizeProviderError } from "./error-body.ts";
 import { headersToRecord } from "./headers.ts";
+import { classifyProviderError } from "./retry.ts";
 
 const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
 
 interface ProviderRetryOptions {
+	/** Required for adapters that distinguish provider-specific plan limits from throttles. */
+	provider?: string;
 	maxRetries?: number;
 	maxRetryDelayMs?: number;
 	signal?: AbortSignal;
@@ -29,8 +34,34 @@ function isProviderError(error: unknown): error is ProviderError {
 	);
 }
 
-/** Mirrors the pinned OpenAI/Anthropic SDK retry policy; review when either SDK is upgraded. */
-function isRetryableProviderError(error: ProviderError): boolean {
+/** Both SDKs expose structured fields separately from the bounded diagnostic text. Keep only the reason. */
+function terminalError(error: unknown, provider?: string): AssistantMessage["terminalError"] {
+	if (!(error instanceof Error)) return;
+	if ("status" in error) {
+		if (error.status === 401) return "authentication";
+		if (error.status === 403) return "authorization";
+	}
+	const code = "code" in error ? error.code : undefined;
+	const type = "type" in error ? error.type : undefined;
+	if (code == null && type == null) return;
+	const disposition = classifyProviderError(
+		JSON.stringify({
+			code: typeof code === "string" || typeof code === "number" ? code : undefined,
+			type: typeof type === "string" ? type : undefined,
+		}),
+		provider,
+	);
+	if (disposition.kind === "terminal") return disposition.reason;
+}
+
+/** Apply terminal failures first, then the pinned OpenAI/Anthropic SDK retry policy. */
+function isRetryableProviderError(error: ProviderError, provider?: string): boolean {
+	if (terminalError(error, provider)) return false;
+	// SDKs may expose a generic throttle message but keep the actual error code only in the JSON body.
+	const { message, body, messageCarriesBody } = normalizeProviderError(error);
+	if (classifyProviderError(summarizeProviderError(message), provider).kind === "terminal") return false;
+	if (!messageCarriesBody && body && classifyProviderError(summarizeProviderError(body), provider).kind === "terminal")
+		return false;
 	const shouldRetry = error.headers?.get("x-should-retry");
 	if (shouldRetry === "true") return true;
 	if (shouldRetry === "false") return false;
@@ -95,6 +126,8 @@ export function readGatewayQueueBounce(error: unknown): { gatewayQueued: boolean
  * response `headers`: the OpenAI and Anthropic SDK errors do, and our own HTTP errors add them.
  */
 export function recordServerWait(output: AssistantMessage, error: unknown): void {
+	const reason = terminalError(error, output.provider);
+	if (reason) output.terminalError = reason;
 	const bounce = readGatewayQueueBounce(error);
 	if (bounce.gatewayQueued) output.gatewayQueued = true;
 	if (bounce.retryAfterMs !== undefined) output.retryAfterMs = bounce.retryAfterMs;
@@ -164,7 +197,8 @@ export async function retryProviderRequest<T>(
 				const headers = error.headers ? headersToRecord(error.headers) : {};
 				await options.onErrorResponse?.({ status: error.status, headers });
 			}
-			if (retriesRemaining <= 0 || !isProviderError(error) || !isRetryableProviderError(error)) throw error;
+			if (retriesRemaining <= 0 || !isProviderError(error) || !isRetryableProviderError(error, options.provider))
+				throw error;
 			if (error.status !== undefined && options.noRetryStatuses?.includes(error.status)) throw error;
 
 			const retryIndex = maxRetries - retriesRemaining;
