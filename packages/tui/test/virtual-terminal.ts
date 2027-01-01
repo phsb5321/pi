@@ -213,7 +213,9 @@ export class VirtualTerminal implements Terminal {
 	/** Wait for TUI's throttled render pipeline to settle. */
 	async waitForRender(): Promise<void> {
 		await new Promise<void>((resolve) => process.nextTick(resolve));
-		await new Promise<void>((resolve) => setTimeout(resolve, 20));
+		// Must exceed TuiBase.MAX_RENDER_INTERVAL_MS (100 ms): adaptive frame-cost throttling can schedule a
+		// content frame up to 100 ms out, and a 20 ms sleep races ahead of it on loaded CI runners.
+		await new Promise<void>((resolve) => setTimeout(resolve, 120));
 		await this.flush();
 	}
 }
