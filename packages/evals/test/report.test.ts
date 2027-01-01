@@ -175,7 +175,7 @@ describe("readTaskObservation", () => {
 		).resolves.toBe(SESSION);
 	});
 
-it("selects the requested case when a sibling case is skipped", async () => {
+	it("selects the requested case when a sibling case is skipped", async () => {
 		const { directory, reportPath } = await writeTaskReport([
 			{ caseId: "sibling case", status: "skipped" },
 			{ caseId: task.caseId, meta: scoredMeta() },
@@ -191,9 +191,9 @@ it("selects the requested case when a sibling case is skipped", async () => {
 	});
 
 	it("treats a zero score as scored data", async () => {
-	const { observation } = await readObservation({ meta: scoredMeta({ avgScore: 0 }) });
-	expect(observation).toMatchObject({ outcome: "scored", score: 0 });
-});
+		const { observation } = await readObservation({ meta: scoredMeta({ avgScore: 0 }) });
+		expect(observation).toMatchObject({ outcome: "scored", score: 0 });
+	});
 
 	it("records an unscored outcome when a completed eval has no score", async () => {
 		const { observation } = await readObservation({ meta: scoredMeta({ avgScore: null }) });
