@@ -361,6 +361,32 @@ export function classifyAssistantError(message: AssistantMessage): AssistantErro
 	return classifyProviderError(message.errorMessage, message.provider);
 }
 
+/** Strip an HTML error body to a status-only label so words inside HTML ("billing 403") never trigger terminal rules. */
+function stripHtmlBody(raw: string): string {
+	const htmlAt = raw.search(/<(?:!doctype\s+html\b|html(?=[\s>]))/i);
+	if (htmlAt < 0) return raw;
+	const before = raw.slice(0, htmlAt).trim();
+	// Keep before text only when it is a bare HTTP status label like "520" or "HTTP 520:"; otherwise drop it too.
+	const statusMatch = /^(?:HTTP\s+)?([45]\d\d):?$/i.exec(before);
+	return `${statusMatch ? `HTTP ${statusMatch[1]}: ` : ""}Provider returned an HTML error page.`;
+}
+
+/** Classify a raw SDK/HTTP error object before an AssistantMessage exists, checking JSON body codes as well as message text. */
+export function classifyRawProviderError(error: unknown, provider?: string): AssistantErrorDisposition {
+	if (!(error instanceof Error)) return { kind: "unknown" };
+	const rec = error as Error & { body?: unknown; code?: unknown; type?: unknown };
+	const texts: string[] = [error.message];
+	if (typeof rec.code === "string" || typeof rec.type === "string") {
+		texts.push(JSON.stringify({ code: rec.code, type: rec.type }));
+	}
+	if (typeof rec.body === "string" && rec.body && !error.message.includes(rec.body)) texts.push(rec.body);
+	for (const text of texts) {
+		const d = classifyProviderError(stripHtmlBody(text), provider);
+		if (d.kind === "terminal") return d;
+	}
+	return { kind: "unknown" };
+}
+
 /** Shared with the lower-level SDK retry loop, before an AssistantMessage exists. */
 export function classifyProviderError(text: string, provider?: string): AssistantErrorDisposition {
 	const status = AUTH_STATUS.exec(text)?.[1];

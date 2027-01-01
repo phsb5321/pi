@@ -1,8 +1,6 @@
 import type { AssistantMessage, ProviderResponse } from "../types.ts";
-import { summarizeProviderError } from "./diagnostics.ts";
-import { normalizeProviderError } from "./error-body.ts";
 import { headersToRecord } from "./headers.ts";
-import { classifyProviderError } from "./retry.ts";
+import { classifyProviderError, classifyRawProviderError } from "./retry.ts";
 
 const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
 
@@ -57,11 +55,7 @@ function terminalError(error: unknown, provider?: string): AssistantMessage["ter
 /** Apply terminal failures first, then the pinned OpenAI/Anthropic SDK retry policy. */
 function isRetryableProviderError(error: ProviderError, provider?: string): boolean {
 	if (terminalError(error, provider)) return false;
-	// SDKs may expose a generic throttle message but keep the actual error code only in the JSON body.
-	const { message, body, messageCarriesBody } = normalizeProviderError(error);
-	if (classifyProviderError(summarizeProviderError(message), provider).kind === "terminal") return false;
-	if (!messageCarriesBody && body && classifyProviderError(summarizeProviderError(body), provider).kind === "terminal")
-		return false;
+	if (classifyRawProviderError(error, provider).kind === "terminal") return false;
 	const shouldRetry = error.headers?.get("x-should-retry");
 	if (shouldRetry === "true") return true;
 	if (shouldRetry === "false") return false;
