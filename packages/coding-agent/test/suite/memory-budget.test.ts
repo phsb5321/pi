@@ -1,3 +1,4 @@
+// vitest: isolated (reads process-wide PSS/Anon from smaps_rollup — concurrent files in a shared worker distort deltas)
 /**
  * Memory regression budget for one agent session: idle at the prompt, and after a
  * fixed number of scripted turns.
@@ -18,6 +19,7 @@
  *   PI_MEMORY_CALIBRATE=1 ... --run test/suite/memory-budget.test.ts
  */
 import { appendFileSync, readFileSync } from "node:fs";
+import { setFlagsFromString } from "node:v8";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import { createHarness } from "./harness.ts";
@@ -88,7 +90,11 @@ async function sleep(ms: number): Promise<void> {
 }
 
 /** Five samples spaced 40 ms apart, so allocator noise does not pick the result. */
+setFlagsFromString("--expose-gc");
+const runGc = (globalThis as { gc?: () => void }).gc;
+
 async function sampleSettled(): Promise<MemorySample> {
+	if (runGc) runGc();
 	await sleep(200);
 	const samples: MemorySample[] = [];
 	for (let i = 0; i < 5; i++) {
