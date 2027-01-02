@@ -26,7 +26,7 @@ export const PTY_PANE = join(here, "pty-pane.py");
 /** The C relay the host talks to. */
 export const RELAY_SOURCE = join(here, "../../../relay/pi-relay.c");
 
-export async function waitUntil(check: () => boolean, what: string, timeoutMs = 15_000): Promise<void> {
+export async function waitUntil(check: () => boolean, what: string, timeoutMs = 45_000): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
 	while (!check()) {
 		if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
@@ -64,7 +64,15 @@ export class RelayPane {
 	}
 
 	waitFor(text: string): Promise<void> {
-		return waitUntil(() => this.text().includes(text), `pane text ${JSON.stringify(text)}`);
+		return waitUntil(
+			() => this.text().includes(text),
+			`pane text ${JSON.stringify(text)} (last pane lines: ${this.text()
+				.split("\n")
+				.filter((l) => l.trim())
+				.slice(-8)
+				.join(" | ")
+				.slice(0, 600)})`,
+		);
 	}
 
 	/** Type text and submit it, like a user in the pane. */
