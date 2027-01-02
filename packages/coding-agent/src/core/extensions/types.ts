@@ -2034,11 +2034,13 @@ export interface ExtensionAPI {
 	 * `mcp.json` takes precedence. Throws for invalid configs and for names another extension
 	 * registered. When no loaded extension handles MCP servers (for example because another MCP
 	 * extension replaced the built-in one), the registration is reported as an extension error.
+	 * `closeWhenIdle: true` (with optional `idleTimeout` seconds) closes an idle connection of a settled
+	 * session while keeping the session alive; the next call reconnects.
 	 *
 	 * @example
 	 * pi.registerMcpServer("jira", { url: "https://mcp.example.com/jira" });
 	 */
-	registerMcpServer(name: string, config: McpServerConfig): void;
+	registerMcpServer(name: string, config: McpServerConfig & { closeWhenIdle?: boolean }): void;
 
 	/** Remove an MCP server this extension registered and close its connection. */
 	unregisterMcpServer(name: string): void;

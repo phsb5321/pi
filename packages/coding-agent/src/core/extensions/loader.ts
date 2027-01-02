@@ -17,7 +17,7 @@ import { canonicalizePath, pathsEqual, resolvePath } from "../../utils/paths.ts"
 import { createEventBus, type EventBus } from "../event-bus.ts";
 import type { ExecOptions } from "../exec.ts";
 import { execCommand } from "../exec.ts";
-import { type McpServerConfig, McpServerRegistry, validateMcpServerConfig } from "../mcp-servers.ts";
+import { type McpServerConfig, McpServerRegistry, validateRegisteredMcpServerConfig } from "../mcp-servers.ts";
 import { readPiManifest } from "../pi-manifest.ts";
 import {
 	createSyntheticSourceInfo,
@@ -575,9 +575,9 @@ function createExtensionAPI(
 
 		registerMcpServer(name: string, config: McpServerConfig) {
 			assertActive();
-			const validated = validateMcpServerConfig(name, config);
-			if (typeof validated === "string") {
-				throw new Error(`Invalid MCP server registered by extension "${extension.path}": ${validated}`);
+			const parsed = validateRegisteredMcpServerConfig(name, config);
+			if (typeof parsed === "string") {
+				throw new Error(`Invalid MCP server registered by extension "${extension.path}": ${parsed}`);
 			}
 			const owner = runtime.mcpServers.get(name)?.extensionPath;
 			if (owner !== undefined && owner !== extension.path) {
@@ -588,7 +588,12 @@ function createExtensionAPI(
 				.list()
 				.find((server) => server.name !== name && mcpNamespace(server.name) === mcpNamespace(name));
 			if (clash) throw new Error(`MCP server "${name}" conflicts with registered server "${clash.name}"`);
-			const server = { name, config: structuredClone(validated), extensionPath: extension.path };
+			const server = {
+				name,
+				config: structuredClone(parsed.config),
+				...(parsed.closeWhenIdle !== undefined ? { closeWhenIdle: parsed.closeWhenIdle } : {}),
+				extensionPath: extension.path,
+			};
 			applyRuntimeChange(() => runtime.mcpServers.register(server));
 		},
 
