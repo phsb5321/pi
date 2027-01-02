@@ -15,6 +15,7 @@ import {
 	untrackDetachedChildPid,
 } from "../../utils/shell.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
+import { type BashSandboxMode, resolveBashSandboxMode, wrapBashOperationsInBwrap } from "./bash-sandbox.ts";
 import { OutputAccumulator, type OutputSnapshot } from "./output-accumulator.ts";
 import { BASH_UPDATE_THROTTLE_MS, createShellRenderers } from "./renderers/bash.ts";
 import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -272,6 +273,8 @@ export interface BashToolOptions {
 	commandPrefix?: string;
 	/** Optional explicit shell path from settings */
 	shellPath?: string;
+	/** Opt-in OS sandbox for bash execution (`bwrap` on Linux). Default: `off` (`PI_BASH_SANDBOX` env also honoured). */
+	bashSandbox?: BashSandboxMode;
 	/** Expose current Pi session metadata as PI_* environment variables. Default: true */
 	exposeSessionEnvironment?: boolean;
 	/** Hook to adjust command, cwd, or env before execution */
@@ -299,7 +302,20 @@ export function createShellToolDefinition(
 	config: ShellToolConfig,
 	options?: BashToolOptions,
 ): ToolDefinition<typeof bashSchema, BashToolDetails | undefined, BashRenderState> {
-	const ops = options?.operations ?? createLocalBashOperations({ shellPath: options?.shellPath });
+	const baseOps = options?.operations ?? createLocalBashOperations({ shellPath: options?.shellPath });
+	let cachedSandboxOps: BashOperations | undefined;
+	const ops: BashOperations = !options?.operations
+		? {
+				exec(command, execCwd, execOpts) {
+					const mode = resolveBashSandboxMode(options?.bashSandbox, execOpts.env);
+					if (mode === "bwrap") {
+						cachedSandboxOps ??= wrapBashOperationsInBwrap(baseOps);
+						return cachedSandboxOps.exec(command, execCwd, execOpts);
+					}
+					return baseOps.exec(command, execCwd, execOpts);
+				},
+			}
+		: baseOps;
 	const commandPrefix = options?.commandPrefix;
 	const exposeSessionEnvironment = options?.exposeSessionEnvironment ?? true;
 	const spawnHook = options?.spawnHook;
