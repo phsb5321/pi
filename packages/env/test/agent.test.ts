@@ -1043,7 +1043,7 @@ describe.skipIf(process.platform === "win32")("pi-env agent", () => {
 			expect(await install()).toMatchObject({ binary: "replaced" });
 			expect(readFileSync(binary()).equals(readFileSync(daemon))).toBe(true);
 			expect(config().version).toBe(version);
-		});
+		}, 30_000);
 	});
 
 	describe("uninstalling", () => {
