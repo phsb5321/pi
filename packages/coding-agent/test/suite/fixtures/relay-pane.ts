@@ -38,6 +38,8 @@ export class RelayPane {
 	readonly process: ChildProcessWithoutNullStreams;
 	readonly exited: Promise<number>;
 	private readonly screen: InstanceType<typeof xterm.Terminal>;
+	private stderrText = "";
+	private exitCode: number | null = null;
 
 	constructor(relay: string, socketPath: string, grantFile: string, columns = 80, rows = 24) {
 		this.screen = new xterm.Terminal({ cols: columns, rows, allowProposedApi: true, scrollback: 1000 });
@@ -45,6 +47,13 @@ export class RelayPane {
 			env: { ...process.env, PANE_COLS: String(columns), PANE_ROWS: String(rows) },
 		});
 		this.process.stdout.on("data", (data: Buffer) => this.screen.write(data));
+		// Drain stderr so a traceback never fills the OS pipe buffer, and keep it for failure diagnostics.
+		this.process.stderr.on("data", (data: Buffer) => {
+			this.stderrText = (this.stderrText + data.toString("utf8")).slice(-16_384);
+		});
+		this.process.on("close", (code) => {
+			this.exitCode = code;
+		});
 		// "close", not "exit": the last output has then arrived, and the empty write waits until it is on the screen.
 		this.exited = new Promise((resolve) =>
 			this.process.on("close", (code) => this.screen.write("", () => resolve(code ?? -1))),
@@ -63,8 +72,21 @@ export class RelayPane {
 		return this.screen.buffer.active.type === "alternate";
 	}
 
-	waitFor(text: string): Promise<void> {
-		return waitUntil(() => this.text().includes(text), `pane text ${JSON.stringify(text)}`);
+	async waitFor(text: string, timeoutMs = 15_000): Promise<void> {
+		const deadline = Date.now() + timeoutMs;
+		while (!this.text().includes(text)) {
+			if (this.exitCode !== null) {
+				throw new Error(
+					`Pane exited with code ${this.exitCode} before showing ${JSON.stringify(text)}; stderr: ${this.stderrText.slice(-500).trim()}`,
+				);
+			}
+			if (Date.now() > deadline) {
+				throw new Error(
+					`Timed out waiting for pane text ${JSON.stringify(text)} (stderr: ${this.stderrText.slice(-500).trim()})`,
+				);
+			}
+			await new Promise((resolve) => setTimeout(resolve, 25));
+		}
 	}
 
 	/** Type text and submit it, like a user in the pane. */

@@ -20,7 +20,14 @@ def set_size(fd, cols, rows):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
-master, slave = pty.openpty()
+try:
+    master, slave = pty.openpty()
+except Exception as exc:
+    sys.stdout.write(f"pty-pane setup failed in openpty: {exc!r}" + chr(10))
+    sys.stdout.flush()
+    sys.stderr.write(f"pty-pane setup failed in openpty: {exc!r}" + chr(10))
+    sys.stderr.flush()
+    sys.exit(70)
 set_size(master, int(os.environ.get("PANE_COLS", "80")), int(os.environ.get("PANE_ROWS", "24")))
 pid = os.fork()
 if pid == 0:
