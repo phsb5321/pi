@@ -13,6 +13,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import { cleanText, parseFrontmatter, serializeFrontmatter } from "./frontmatter.ts";
+import { assertContainedDir } from "./paths.ts";
 import { PI_SURFACE, type SurfaceSpec } from "./surface.ts";
 import { type HarnessTree, readTree, skillNames, subagentNames, validateTree, writeTree } from "./tree.ts";
 
@@ -222,6 +223,7 @@ export class ExperienceLibrary {
 	}
 
 	private async readMetas(): Promise<EntryMeta[]> {
+		await assertContainedDir(this.rootDir, this.entriesDir);
 		if (!(await exists(this.entriesDir))) return [];
 		const dirs = await fsp.readdir(this.entriesDir, { withFileTypes: true });
 		const metas: EntryMeta[] = [];
@@ -260,6 +262,7 @@ export class ExperienceLibrary {
 
 	async getTree(taskId: string): Promise<HarnessTree> {
 		const dir = this.entryDir(taskId);
+		await assertContainedDir(this.rootDir, dir);
 		if (!(await exists(path.join(dir, "meta.json")))) {
 			throw new Error(`experience library entry not found for taskId: ${taskId}`);
 		}
@@ -283,6 +286,7 @@ export class ExperienceLibrary {
 		const slug = safeSlug(taskId);
 		const dir = path.join(this.entriesDir, slug);
 		const treeDir = path.join(dir, "tree");
+		await assertContainedDir(this.rootDir, treeDir);
 		await fsp.rm(treeDir, { recursive: true, force: true });
 		await fsp.mkdir(treeDir, { recursive: true });
 		await writeTree(this.surface, tree, treeDir, { stubs: false });
@@ -313,7 +317,9 @@ export class ExperienceLibrary {
 	/** Drop entries for these task ids (unknown ids ignored) and rebuild `INDEX.md`. */
 	async forget(taskIds: readonly string[]): Promise<void> {
 		for (const taskId of taskIds) {
-			await fsp.rm(this.entryDir(taskId), { recursive: true, force: true });
+			const dir = this.entryDir(taskId);
+			await assertContainedDir(this.rootDir, dir);
+			await fsp.rm(dir, { recursive: true, force: true });
 		}
 		await this.rebuildIndex();
 	}
@@ -386,6 +392,7 @@ export class ExperienceLibrary {
 			{ cue, confidence, added_at: addedAt, evidence: singleLine(evidence, 1_000) },
 			cleanBody,
 		);
+		await assertContainedDir(this.rootDir, this.lessonsDir);
 		await atomicWrite(path.join(this.lessonsDir, filename), content);
 
 		const all = await this.listLessons();
@@ -407,7 +414,10 @@ export class ExperienceLibrary {
 									: 0),
 			);
 			for (const victim of candidates.slice(0, over)) {
-				await fsp.rm(path.join(this.lessonsDir, victim.file), { force: true });
+				const target = path.join(this.lessonsDir, victim.file);
+				await assertContainedDir(this.rootDir, this.lessonsDir);
+				if ((await fsp.lstat(target)).isSymbolicLink()) continue;
+				await fsp.rm(target, { force: true });
 				evicted.push(victim.file);
 			}
 		}
@@ -416,13 +426,16 @@ export class ExperienceLibrary {
 	}
 
 	async listLessons(): Promise<Array<StoredLesson>> {
+		await assertContainedDir(this.rootDir, this.lessonsDir);
 		if (!(await exists(this.lessonsDir))) return [];
 		const names = await this.lessonFileNamesAsync();
 		const out: StoredLesson[] = [];
 		for (const file of names) {
 			try {
-				const raw = await fsp.readFile(path.join(this.lessonsDir, file), "utf8");
-				const mtime = await lessonMtimeAsync(path.join(this.lessonsDir, file));
+				const full = path.join(this.lessonsDir, file);
+				if ((await fsp.lstat(full)).isSymbolicLink()) continue;
+				const raw = await fsp.readFile(full, "utf8");
+				const mtime = await lessonMtimeAsync(full);
 				const parsed = parseStoredLesson(file, raw, mtime);
 				if (parsed) out.push(parsed);
 			} catch {
