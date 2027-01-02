@@ -1,4 +1,4 @@
-import type { ProviderResponse } from "../types.ts";
+import type { AssistantMessage, ProviderResponse } from "../types.ts";
 import { headersToRecord } from "./headers.ts";
 
 const DEFAULT_MAX_RETRY_DELAY_MS = 60_000;
@@ -82,9 +82,22 @@ function getRetryDelayMs(error: ProviderError, retryIndex: number, maxRetryDelay
  * Such a response means "queued, not failed" and must not spend the retry budget.
  */
 export function readGatewayQueueBounce(error: unknown): { gatewayQueued: boolean; retryAfterMs?: number } {
-	if (!isProviderError(error) || !error.headers) return { gatewayQueued: false };
+	if (!(error instanceof Error) || !("headers" in error) || !(error.headers instanceof Headers)) {
+		return { gatewayQueued: false };
+	}
 	const gatewayQueued = error.headers.get("x-anthropic-throttle-queue-timeout") === "1";
 	return { gatewayQueued, retryAfterMs: getServerRetryAfterMs(error.headers) };
+}
+
+/**
+ * Copy what a failed response said about waiting onto the message. The session reads both fields before
+ * it retries, so every client that turns an error into a message calls this. The error must carry the
+ * response `headers`: the OpenAI and Anthropic SDK errors do, and our own HTTP errors add them.
+ */
+export function recordServerWait(output: AssistantMessage, error: unknown): void {
+	const bounce = readGatewayQueueBounce(error);
+	if (bounce.gatewayQueued) output.gatewayQueued = true;
+	if (bounce.retryAfterMs !== undefined) output.retryAfterMs = bounce.retryAfterMs;
 }
 
 /** Server-named delay from `retry-after-ms` or `retry-after`, or undefined when absent or unparseable. */

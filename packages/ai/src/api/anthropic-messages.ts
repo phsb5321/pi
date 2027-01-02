@@ -49,7 +49,7 @@ import {
 	type OpenRouterUsageAccounting,
 } from "../utils/openrouter-cost.ts";
 import { getProviderEnvValue } from "../utils/provider-env.ts";
-import { readGatewayQueueBounce, retryProviderRequest } from "../utils/provider-retry.ts";
+import { recordServerWait, retryProviderRequest } from "../utils/provider-retry.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 import { type ServerSentEvent, SseDecoder } from "../utils/sse.ts";
 import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
@@ -1055,9 +1055,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 		} catch (error) {
 			const reason = options?.signal?.aborted ? "aborted" : "error";
 			output.errorMessage = error instanceof Error ? withCauseDetail(error) : JSON.stringify(error);
-			const bounce = readGatewayQueueBounce(error);
-			if (bounce.gatewayQueued) output.gatewayQueued = true;
-			if (bounce.retryAfterMs !== undefined) output.retryAfterMs = bounce.retryAfterMs;
+			recordServerWait(output, error);
 			stream.fail(output, reason);
 		}
 	})();

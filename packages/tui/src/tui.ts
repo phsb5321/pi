@@ -1208,12 +1208,13 @@ export abstract class TuiBase extends Container implements TUI {
 		if (!this.focusEventSeen) this.terminalFocused = focused;
 	}
 
-	private setTerminalFocused(focused: boolean): void {
+	/** The terminal reported a focus change. Fullscreen mode reads these reports itself, with its mouse input. */
+	protected setTerminalFocused(focused: boolean): void {
 		this.focusEventSeen = true;
 		if (this.terminalFocused === focused) return;
 		this.terminalFocused = focused;
 		// Regaining focus repaints now instead of waiting out the slower interval.
-		if (focused) this.requestImmediateRender();
+		if (focused && this.unfocusedRenderIntervalMs > 0) this.requestImmediateRender();
 	}
 
 	renderNow(force = false): void {
