@@ -786,6 +786,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 			};
 			const send = (body: ThreadedParams) =>
 				retryProviderRequest(() => client.beta.messages.create(body, requestOptions).asResponse(), {
+					provider: model.provider,
 					maxRetries: options?.maxRetries,
 					maxRetryDelayMs: options?.maxRetryDelayMs,
 					signal: options?.signal,

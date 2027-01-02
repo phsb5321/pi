@@ -1,7 +1,31 @@
 import { getEventListeners } from "node:events";
 import { describe, expect, it, vi } from "vitest";
 import { fauxAssistantMessage } from "../src/providers/faux.ts";
-import { isRetryableAssistantError, type RetryPolicy, retryAssistantCall, retryDelayMs } from "../src/utils/retry.ts";
+import {
+	classifyAssistantError,
+	isRetryableAssistantError,
+	type RetryPolicy,
+	retryAssistantCall,
+	retryDelayMs,
+} from "../src/utils/retry.ts";
+
+describe("provider disposition before budgets", () => {
+	it.each([
+		["HTTP/2 401", "terminal", "authentication"],
+		['503 {"code":"invalid_api_key"}', "terminal", "authentication"],
+		['503 {"status":403}', "terminal", "authorization"],
+		["429 insufficient_quota", "terminal", "insufficient_quota"],
+		["429 Monthly Google AI Ultra allowance reached", "terminal", "allowance"],
+		["429 rate limit", "transient", "throttle"],
+		["503 request id: 401", "transient", "outage"],
+		["quota exceeded", "pool-limit", undefined],
+		["unknown 401-char input", "unknown", undefined],
+	] as const)("classifies %s", (errorMessage, kind, reason) => {
+		const message = fauxAssistantMessage("", { stopReason: "error", errorMessage });
+		expect(classifyAssistantError(message)).toEqual(reason ? { kind, reason } : { kind });
+		expect(isRetryableAssistantError(message)).toBe(kind === "transient");
+	});
+});
 
 const openAIExplicitRetryMessage =
 	"An error occurred while processing your request. You can retry your request, or contact us through our help center at help.openai.com if the error persists. Please include the request ID req_******** in your message.";
