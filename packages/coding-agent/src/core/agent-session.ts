@@ -48,6 +48,7 @@ import type {
 } from "@earendil-works/pi-ai/compat";
 import {
 	clampThinkingLevel,
+	classifyAssistantError,
 	cleanupSessionResources,
 	getSupportedThinkingLevels,
 	isContextOverflow,
@@ -479,6 +480,8 @@ export class AgentSession {
 	/** Gateway queue waits in the current prompt; not part of the retry budget. */
 	private _queueWaitTotalMs = 0;
 	private _queueWaitCount = 0;
+	/** One jitter draw per bounce, shared by agent_end.willRetry and the actual wait. */
+	private _queueWaitMs?: number;
 	/**
 	 * Failed response that the next request repeats, set by auto-retry and overflow recovery. The
 	 * retry is routed with it as `failed`, since the context no longer contains it.
@@ -1285,6 +1288,7 @@ export class AgentSession {
 		await this._emitExtensionEvent(event);
 		if (event.type === "message_end" && event.message.role === "assistant") {
 			const message = event.message;
+			this._queueWaitMs = undefined;
 			if (
 				message.stopReason === "error" &&
 				!message.gatewayQueued &&
@@ -1295,7 +1299,10 @@ export class AgentSession {
 				!isContextOverflow(message, (this._modelForMessage(message) ?? this.model)?.contextWindow ?? 0)
 			) {
 				const settings = this.settingsManager.getRetrySettings();
-				const canRetry = this._retryAttempt < settings.maxRetries && isRetryableAssistantError(message);
+				const budget =
+					this._retryAttempt < settings.maxRetries
+						? { kind: "available" as const, maxDelayMs: settings.maxAgentDelayMs }
+						: { kind: "exhausted" as const };
 				// A selection can change while the first extension check is still in flight.
 				const controller = new AbortController();
 				this._laneCheck = controller;
@@ -1305,7 +1312,7 @@ export class AgentSession {
 						this._modelForMessage(message)?.baseUrl ?? "",
 						this._extensionRunner,
 						controller.signal,
-						canRetry ? settings.maxAgentDelayMs : -1,
+						budget,
 						this._lanePlan,
 					);
 				} finally {
@@ -1385,6 +1392,7 @@ export class AgentSession {
 				const assistant = message as AssistantMessage;
 				if (this._lanePlan) return this._lanePlan.kind !== "stop";
 				if (assistant.gatewayQueued) {
+					if (!this._isRetryableError(assistant)) return false;
 					return this._queueWaitTotalMs + this._queueWaitDelayMs(assistant, settings) <= settings.maxQueueWaitMs;
 				}
 				return this._retryAttempt < settings.maxRetries && this._isRetryableError(assistant);
@@ -3284,6 +3292,10 @@ export class AgentSession {
 		const settings = this.settingsManager.getCompactionSettings(this.model);
 		if (!settings.enabled) return false;
 
+		// A terminal explanation can quote an overflow. It must not trigger a second provider call.
+		if (assistantMessage.stopReason === "error" && classifyAssistantError(assistantMessage).kind === "terminal")
+			return false;
+
 		// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
 		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return false;
 
@@ -4067,8 +4079,9 @@ export class AgentSession {
 	 * Context overflow errors are NOT retryable (handled by compaction instead).
 	 */
 	private _isRetryableError(message: AssistantMessage): boolean {
-		// A gateway queue bounce is a wait, not a failure; it is always retried (bounded by maxQueueWaitMs).
-		if (message.gatewayQueued) return true;
+		// A queue stamp does not override a terminal response.
+		if (message.gatewayQueued)
+			return message.stopReason === "error" && classifyAssistantError(message).kind !== "terminal";
 		// Context overflow is handled by compaction, not retry.
 		if (isContextOverflow(message, (this._modelForMessage(message) ?? this.model)?.contextWindow ?? 0)) return false;
 		return isRetryableAssistantError(message);
@@ -4229,7 +4242,11 @@ export class AgentSession {
 
 	/** Wait for a queue bounce: max(Retry-After, base delay) with up to 20% jitter. */
 	private _queueWaitDelayMs(message: AssistantMessage, settings: { baseDelayMs: number }): number {
-		return Math.round(Math.max(message.retryAfterMs ?? 0, settings.baseDelayMs) * (1 + Math.random() * 0.2));
+		const hint = message.retryAfterMs ?? 0;
+		this._queueWaitMs ??= Math.round(
+			Math.max(Number.isFinite(hint) ? hint : 0, settings.baseDelayMs) * (1 + Math.random() * 0.2),
+		);
+		return this._queueWaitMs;
 	}
 
 	/**
