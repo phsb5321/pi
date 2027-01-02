@@ -98,9 +98,9 @@ function scoredMeta(overrides?: {
 	};
 }
 
-async function readObservation(assertion: ReportAssertion = {}) {
+async function readObservation(assertion: ReportAssertion = {}, runnerStatus = 0) {
 	const { directory, reportPath } = await writeTaskReport([assertion]);
-	return { directory, observation: await readTaskObservation(task, reportPath, directory) };
+	return { directory, observation: await readTaskObservation(task, reportPath, directory, runnerStatus) };
 }
 
 describe("readTaskObservation", () => {
@@ -180,8 +180,14 @@ describe("readTaskObservation", () => {
 			{ caseId: "sibling case", status: "skipped" },
 			{ caseId: task.caseId, meta: scoredMeta() },
 		]);
-		const observation = await readTaskObservation(task, reportPath, directory);
+		const observation = await readTaskObservation(task, reportPath, directory, 0);
 		expect(observation).toMatchObject({ outcome: "scored", score: 0.5, totalTokens: 15 });
+	});
+
+	it.each([1, 124, 137])("rejects a passing report after runner status %i but retains usage", async (status) => {
+		const { observation } = await readObservation({ meta: scoredMeta({ avgScore: 1 }) }, status);
+		expect(observation).toMatchObject({ outcome: "errored", runnerStatus: status, totalTokens: 15 });
+		expect(observation).not.toHaveProperty("score");
 	});
 
 	it("treats a zero score as scored data", async () => {

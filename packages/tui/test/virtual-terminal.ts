@@ -1,6 +1,16 @@
 import type { Terminal as XtermTerminalType } from "@xterm/headless";
 import xterm from "@xterm/headless";
 import type { Terminal } from "../src/terminal.ts";
+import { TuiBase } from "../src/tui.ts";
+
+/** Sets the longest cost-based frame interval, `TuiBase.MAX_RENDER_INTERVAL_MS`. */
+export function setMaxFrameInterval(ms: number): void {
+	Reflect.set(TuiBase, "MAX_RENDER_INTERVAL_MS", ms);
+}
+
+// The TUI spaces frames by twice their cost, up to 100 ms. On a slow machine the next frame then comes after
+// `waitForRender()` has looked. Tests of the spacing itself set the real limit again.
+setMaxFrameInterval(16);
 
 // Extract Terminal class from the module
 const XtermTerminal = xterm.Terminal;

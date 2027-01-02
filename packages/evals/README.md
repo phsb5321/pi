@@ -109,9 +109,13 @@ Each invocation creates an ignored `.eval/<timestamp>_<id>/` directory containin
 - `<variant>/sessions/*/session.jsonl`: native Pi sessions.
 - `report.json` and `report.txt`: paired comparisons.
 
-A pair contributes to pass-rate lift only when both arms produce exactly one score. Missing, duplicate, skipped, pending, unscored, or errored arms block the pair. If any pair in an eval set is blocked, headline pass rates are withheld. Missing telemetry remains unavailable rather than being treated as zero.
+A pair contributes to pass-rate lift only when both arms produce exactly one score. A nonzero runner status blocks the arm even if it wrote a passing report. Valid usage and session data are retained for diagnosis. Missing, duplicate, skipped, pending, unscored, or errored arms block the pair. If any pair in an eval set is blocked, headline pass rates are withheld. Missing telemetry remains unavailable rather than being treated as zero.
 
 The report flags no lift, negative deltas, saturated controls or treatments, and observed flakiness. One repetition cannot establish stability.
+
+- `lostPasses` lists each eligible case, model, and repetition that passed without docs but not with docs. These are observations, not a new gate. A positive overall lift can hide a lost pass.
+- Compare `In + out` with total tokens and cache reads and writes. Each metric uses its own measured pairs. `In + out` requires both counts on both arms; it is not a price estimate.
+- The response comes only from the last assistant message of the current prompt. A tool-only reply can leave it empty. Grade file outputs from the files themselves, not from a previous answer.
 
 Artifacts may contain prompts, responses, generated code, and tool output.
 

@@ -31,7 +31,11 @@ type EvalMetrics = {
 
 export type EvalObservation = EvalRunIdentity &
 	EvalMetrics &
-	({ outcome: "scored"; score: number } | { outcome: "unscored" | "skipped" | "pending" | "errored" });
+	(
+		| { outcome: "scored"; score: number }
+		| { outcome: "unscored" | "skipped" | "pending" }
+		| { outcome: "errored"; runnerStatus?: number }
+	);
 
 export type PairedMetricSummary = {
 	eligiblePairs: number;
@@ -48,8 +52,14 @@ export type EvalSetComparison = {
 	controlPassRate: number | null;
 	treatmentPassRate: number | null;
 	lift: number | null;
+	lostPasses: Pick<EvalRunIdentity, "caseId" | "model" | "runNumber">[];
 	flags: Array<"no-lift" | "negative-delta" | "control-saturated" | "treatment-saturated" | "flaky">;
 	totalTokens: PairedMetricSummary;
+	inputTokens: PairedMetricSummary;
+	outputTokens: PairedMetricSummary;
+	inputOutputTokens: PairedMetricSummary;
+	cacheReadTokens: PairedMetricSummary;
+	cacheWriteTokens: PairedMetricSummary;
 	toolCalls: PairedMetricSummary;
 	totalMs: PairedMetricSummary;
 	estimatedCostUsd: PairedMetricSummary;
@@ -115,10 +125,6 @@ function taskIdentity(task: EvalTask): EvalRunIdentity {
 	};
 }
 
-export function erroredObservation(task: EvalTask): EvalObservation {
-	return { ...taskIdentity(task), outcome: "errored" };
-}
-
 async function persistSession(caseResult: ReportCase, task: EvalTask, artifactDirectory: string): Promise<void> {
 	const session = caseResult.harness?.run?.artifacts?.[PI_SESSION_SNAPSHOT_ARTIFACT];
 	if (typeof session !== "string") return;
@@ -137,30 +143,37 @@ export async function readTaskObservation(
 	task: EvalTask,
 	reportPath: string,
 	artifactDirectory: string,
+	runnerStatus: number,
 ): Promise<EvalObservation> {
 	const identity = taskIdentity(task);
+	const failure: EvalObservation = {
+		...identity,
+		outcome: "errored",
+		...(runnerStatus === 0 ? {} : { runnerStatus }),
+	};
 	const loaded = await Promise.all([readReportWorkspace([reportPath]), readVitestJsonReportFile(reportPath)]).catch(
 		() => undefined,
 	);
-	if (!loaded) return { ...identity, outcome: "errored" };
+	if (!loaded) return failure;
 	const [{ workspace }, rawReport] = loaded;
 	const reportedFullName = `${task.evalSet} ${task.caseId}`;
 	const assertions = rawReport.testResults
 		.flatMap(({ assertionResults }) => assertionResults)
 		.filter(({ fullName }) => fullName === reportedFullName);
-	if (assertions.length !== 1) return { ...identity, outcome: "errored" };
+	if (assertions.length !== 1) return failure;
 	const assertion = assertions[0];
-	const statusOutcome = classifyCaseStatus(assertion.status);
+	// The runner can fail after writing a passing report. Keep its telemetry, never its score.
+	const statusOutcome = runnerStatus === 0 ? classifyCaseStatus(assertion.status) : "errored";
 	if (statusOutcome === "skipped" || statusOutcome === "pending") return { ...identity, outcome: statusOutcome };
 	const caseResults = workspace.cases.filter(({ fullName }) => fullName === reportedFullName);
-	if (caseResults.length !== 1) return { ...identity, outcome: "errored" };
+	if (caseResults.length !== 1) return failure;
 	const caseResult = caseResults[0];
-	if (caseResult.status !== assertion.status) return { ...identity, outcome: "errored" };
+	if (caseResult.status !== assertion.status) return failure;
 	const run = caseResult.harness?.run;
-	if (!run) return { ...identity, outcome: "errored" };
+	if (!run) return failure;
 	await persistSession(caseResult, task, artifactDirectory);
 	const actualModel = run.usage.provider && run.usage.model ? `${run.usage.provider}/${run.usage.model}` : undefined;
-	if (actualModel !== task.model) return { ...identity, outcome: "errored" };
+	if (actualModel !== task.model) return failure;
 	let metrics: EvalMetrics = {};
 	try {
 		metrics = {
@@ -174,16 +187,16 @@ export async function readTaskObservation(
 			estimatedCostUsd: optionalMetric(run.usage.metadata?.estimatedCostUsd, "estimatedCostUsd"),
 		};
 	} catch {
-		return { ...identity, outcome: "errored" };
+		return failure;
 	}
 	if (statusOutcome === "errored" || run.errors.length > 0) {
-		return { ...identity, ...metrics, outcome: "errored" };
+		return { ...failure, ...metrics };
 	}
 	let score: number | undefined;
 	try {
 		score = validateScore(caseResult.eval?.avgScore);
 	} catch {
-		return { ...identity, ...metrics, outcome: "errored" };
+		return { ...failure, ...metrics };
 	}
 	if (score === undefined) return { ...identity, ...metrics, outcome: "unscored" };
 	return { ...identity, ...metrics, outcome: "scored", score };
@@ -259,7 +272,10 @@ function resolvePair(group: PairGroup): { pair?: Pair; blocked?: BlockedPair } {
 			);
 		}
 		if (expected === 1 && observed.length === 1 && observed[0].outcome !== "scored") {
-			reasons.push(`${variant}: ${observed[0].outcome}`);
+			const run = observed[0];
+			const detail =
+				run.outcome === "errored" && run.runnerStatus !== undefined ? ` (runner status ${run.runnerStatus})` : "";
+			reasons.push(`${variant}: ${run.outcome}${detail}`);
 		}
 	}
 	if (reasons.length > 0) {
@@ -395,8 +411,18 @@ export function summarizeEvalObservations(
 					controlPassRate === null || treatmentPassRate === null
 						? null
 						: difference(treatmentPassRate, controlPassRate),
+				lostPasses: pairs
+					.filter(({ control, treatment }) => control.score >= 1 && treatment.score < 1)
+					.map(({ control: { caseId, model, runNumber } }) => ({ caseId, model, runNumber })),
 				flags: comparisonFlags(pairs, controlPassRate, treatmentPassRate),
 				totalTokens: summarizeMetric(pairs, ({ totalTokens }) => totalTokens),
+				inputTokens: summarizeMetric(pairs, ({ inputTokens }) => inputTokens),
+				outputTokens: summarizeMetric(pairs, ({ outputTokens }) => outputTokens),
+				inputOutputTokens: summarizeMetric(pairs, ({ inputTokens, outputTokens }) =>
+					inputTokens === undefined || outputTokens === undefined ? undefined : inputTokens + outputTokens,
+				),
+				cacheReadTokens: summarizeMetric(pairs, ({ cacheReadTokens }) => cacheReadTokens),
+				cacheWriteTokens: summarizeMetric(pairs, ({ cacheWriteTokens }) => cacheWriteTokens),
 				toolCalls: summarizeMetric(pairs, ({ toolCalls }) => toolCalls),
 				totalMs: summarizeMetric(pairs, ({ totalMs }) => totalMs),
 				estimatedCostUsd: summarizeMetric(pairs, ({ estimatedCostUsd }) => estimatedCostUsd),
@@ -452,7 +478,15 @@ export function formatEvalComparisonReport(report: EvalComparisonReport): string
 			);
 		}
 		if (comparison.flags.length > 0) lines.push(`         Flags  ${comparison.flags.join(", ")}`);
+		for (const { caseId, model, runNumber } of comparison.lostPasses) {
+			lines.push(`     Lost pass  ${caseId}/${model}/run-${runNumber}`);
+		}
 		lines.push(pairedMetric("Tokens", comparison.totalTokens));
+		lines.push(pairedMetric("In + out", comparison.inputOutputTokens));
+		lines.push(pairedMetric("Input", comparison.inputTokens));
+		lines.push(pairedMetric("Output", comparison.outputTokens));
+		lines.push(pairedMetric("Cache read", comparison.cacheReadTokens));
+		lines.push(pairedMetric("Cache write", comparison.cacheWriteTokens));
 		lines.push(pairedMetric("Tools", comparison.toolCalls));
 		lines.push(pairedMetric("Latency", comparison.totalMs, "ms"));
 		const cost = comparison.estimatedCostUsd;

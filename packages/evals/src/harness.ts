@@ -237,7 +237,11 @@ async function seedWorkspace(workspace: string, files: Readonly<Record<string, s
 	}
 }
 
-async function promptAgent(session: AgentSession, input: string, signal: AbortSignal | undefined): Promise<string> {
+export async function promptAgent(
+	session: Pick<AgentSession, "messages" | "prompt">,
+	input: string,
+	signal?: AbortSignal,
+): Promise<string> {
 	signal?.throwIfAborted();
 	const previousMessageCount = session.messages.length;
 	await session.prompt(input);
@@ -251,9 +255,10 @@ async function promptAgent(session: AgentSession, input: string, signal: AbortSi
 			assistant.errorMessage ?? `Agent run ended with unexpected stop reason: ${assistant.stopReason}.`,
 		);
 	}
-	const output = session.getLastAssistantText();
+	// The session getter can skip a tool-only reply and return text from an earlier prompt.
+	const output = contentText(assistant.content, "").trim();
 	if (!output && assistant.stopReason === "stop") throw new Error("Agent run produced no assistant text.");
-	return output ?? "";
+	return output;
 }
 
 export function verifySystemPrompt(

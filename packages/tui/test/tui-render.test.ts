@@ -2,7 +2,7 @@ import assert from "node:assert";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 import type { Terminal as XtermTerminalType } from "@xterm/headless";
 import { Image } from "../src/components/image.ts";
 import { Input } from "../src/components/input.ts";
@@ -19,7 +19,7 @@ import {
 import { type Component, CURSOR_MARKER, renderFakeCursor, type TUI } from "../src/tui.ts";
 import { TuiMainScreen } from "../src/tui-main-screen.ts";
 import { sliceByColumn } from "../src/utils.ts";
-import { VirtualTerminal } from "./virtual-terminal.ts";
+import { setMaxFrameInterval, VirtualTerminal } from "./virtual-terminal.ts";
 
 class TestComponent implements Component {
 	lines: string[] = [];
@@ -119,6 +119,10 @@ function getCellItalic(terminal: VirtualTerminal, row: number, col: number): num
 }
 
 describe("TUI render scheduling", () => {
+	// Frames of 120 ms leave about 100 ms between the two outcomes, so a busy machine does not mix them up.
+	before(() => setMaxFrameInterval(400));
+	after(() => setMaxFrameInterval(16));
+
 	it("renders keyboard input without waiting for a throttled frame", async () => {
 		const terminal = new VirtualTerminal(40, 10);
 		const tui: TUI = new TuiMainScreen(terminal);
@@ -150,20 +154,20 @@ describe("TUI render scheduling", () => {
 		tui.requestRender();
 		const frameAt = await waitForRenderOf(component);
 
-		// Five 40 ms frames make the interval 80 ms, measured from the start of the last frame.
-		assert.ok(frameAt - lastFrameStart >= 75, `content frame after ${frameAt - lastFrameStart} ms`);
+		// Five 120 ms frames make the interval 240 ms, measured from the start of the last frame.
+		assert.ok(frameAt - lastFrameStart >= 235, `content frame after ${frameAt - lastFrameStart} ms`);
 		tui.stop();
 	});
 
 	it("does not space out frames after a single slow frame", async () => {
-		// The median of the last five costs is 2 ms; their average would make the interval about 70 ms.
-		const { tui, component, lastFrameStart } = startSlowTui([160, 2, 2, 2, 2]);
+		// The median of the last five costs is 2 ms; their average would make the interval about 240 ms.
+		const { tui, component, lastFrameStart } = startSlowTui([600, 2, 2, 2, 2]);
 
 		component.lines = ["next"];
 		tui.requestRender();
 		const frameAt = await waitForRenderOf(component);
 
-		assert.ok(frameAt - lastFrameStart < 50, `content frame after ${frameAt - lastFrameStart} ms`);
+		assert.ok(frameAt - lastFrameStart < 200, `content frame after ${frameAt - lastFrameStart} ms`);
 		tui.stop();
 	});
 
@@ -173,7 +177,7 @@ describe("TUI render scheduling", () => {
 		tui.requestViewChange();
 		const frameAt = await waitForRenderOf(component);
 
-		assert.ok(frameAt - lastFrameStart < 75, `view frame after ${frameAt - lastFrameStart} ms`);
+		assert.ok(frameAt - lastFrameStart < 230, `view frame after ${frameAt - lastFrameStart} ms`);
 		tui.stop();
 	});
 
@@ -186,7 +190,7 @@ describe("TUI render scheduling", () => {
 		tui.requestViewChange();
 		const frameAt = await waitForRenderOf(component);
 
-		assert.ok(frameAt - lastFrameStart < 75, `frame after ${frameAt - lastFrameStart} ms`);
+		assert.ok(frameAt - lastFrameStart < 230, `frame after ${frameAt - lastFrameStart} ms`);
 		tui.stop();
 	});
 });
@@ -210,8 +214,8 @@ class ViewChangeTui extends TuiMainScreen {
 	}
 }
 
-/** Start a TUI whose last frames took `costs` ms each, by default five frames of 40 ms. */
-function startSlowTui(costs = [40, 40, 40, 40, 40]): {
+/** Start a TUI whose last frames took `costs` ms each, by default five frames of 120 ms. */
+function startSlowTui(costs = [120, 120, 120, 120, 120]): {
 	tui: ViewChangeTui;
 	component: SlowComponent;
 	lastFrameStart: number;
