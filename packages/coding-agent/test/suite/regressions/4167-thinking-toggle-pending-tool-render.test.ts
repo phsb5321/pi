@@ -47,11 +47,13 @@ type RenderSessionContextThis = {
 	sessionManager: { getCwd(): string; getEntries(): SessionEntry[] };
 	session: { retryAttempt: number; modelRegistry: { find(provider: string, modelId: string): undefined } };
 	toolOutputExpanded: boolean;
+	outputPad: number;
 	isInitialized: boolean;
 	updateEditorBorderColor(): void;
 	getRegisteredToolDefinition(toolName: string): undefined;
 	maybeShowAssistantDiagnostics(message: AssistantMessage): void;
 	addMessageToChat(message: AgentMessage, options?: { populateHistory?: boolean }): void;
+	createToolCallComponent(content: { name: string; id: string; arguments: unknown }): ToolExecutionComponent;
 	renderSessionItems: RenderSessionItems;
 };
 
@@ -62,6 +64,13 @@ type RenderSessionEntries = (
 ) => void;
 
 type HandleEvent = (this: RenderSessionContextThis, event: AgentSessionEvent) => Promise<void>;
+
+const protoTools = InteractiveMode.prototype as unknown as {
+	createToolCallComponent(
+		this: unknown,
+		content: { name: string; id: string; arguments: unknown },
+	): ToolExecutionComponent;
+};
 
 function createFakeInteractiveModeThis(): RenderSessionContextThis {
 	const chatContainer = new Container();
@@ -79,7 +88,11 @@ function createFakeInteractiveModeThis(): RenderSessionContextThis {
 		sessionManager: { getCwd: () => process.cwd(), getEntries: () => [] },
 		session: { retryAttempt: 0, modelRegistry: { find: () => undefined } },
 		toolOutputExpanded: false,
+		outputPad: 0,
 		isInitialized: true,
+		createToolCallComponent(content: { name: string; id: string; arguments: unknown }): ToolExecutionComponent {
+			return protoTools.createToolCallComponent.call(this, content);
+		},
 		updateEditorBorderColor: vi.fn(),
 		getRegisteredToolDefinition: (_toolName: string) => undefined,
 		maybeShowAssistantDiagnostics: vi.fn(),

@@ -210,10 +210,25 @@ export class VirtualTerminal implements Terminal {
 		};
 	}
 
-	/** Wait for TUI's throttled render pipeline to settle. */
+	/** Wait for TUI's throttled render pipeline to settle, even on heavily loaded CI runners. */
 	async waitForRender(): Promise<void> {
-		await new Promise<void>((resolve) => process.nextTick(resolve));
-		await new Promise<void>((resolve) => setTimeout(resolve, 20));
+		const deadline = performance.now() + 2_500;
+		let previous = JSON.stringify(this.getViewport());
+		let stablePolls = 0;
+		while (performance.now() < deadline) {
+			// Allow at least one full adaptive render interval (MAX_RENDER_INTERVAL_MS) plus margin on first tick,
+			// then poll until two consecutive samples agree after a minimum 40 ms quiet window.
+			await new Promise<void>((resolve) => setTimeout(resolve, stablePolls === 0 ? 110 : 30));
+			await this.flush();
+			const current = JSON.stringify(this.getViewport());
+			if (current === previous) {
+				stablePolls += 1;
+				if (stablePolls >= 1) return;
+			} else {
+				stablePolls = 0;
+				previous = current;
+			}
+		}
 		await this.flush();
 	}
 }
