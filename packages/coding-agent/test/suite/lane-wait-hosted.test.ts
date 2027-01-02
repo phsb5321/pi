@@ -115,6 +115,21 @@ describe("lane wait in a hosted seat", () => {
 		expect(sessions[0].isStreaming).toBe(waits);
 	});
 
+	it("keeps a terminal turn in the hosted TUI transcript without a pending continuation", async () => {
+		const { open, events, sessions, calls, transcript, journal } = await start(root(), () => ({
+			...fauxAssistantMessage("", { stopReason: "error", errorMessage: "429 insufficient_quota" }),
+			retryAfterMs: MINUTE,
+		}));
+		const pane = await open({ PI_LANE_WAIT: "1" });
+		await pane.prompt("one request");
+		expect(sessions[0].extensionRunner.createContext().mode).toBe("tui");
+		expect(events.filter((event) => event.type === "agent_end").map((event) => event.willRetry)).toEqual([false]);
+		expect(seen(events, "lane_wait")).toBe(false);
+		expect(calls).toHaveLength(1);
+		expect(transcript()).toEqual(["user", "assistant:error"]);
+		expect(journal()).toEqual([]);
+	});
+
 	it("refuses another model while the seat waits, and keeps the assigned one", async () => {
 		const { open, events, sessions, calls } = await start(root(), closedLane);
 		const pane = await open({ PI_LANE_WAIT: "1" });

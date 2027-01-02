@@ -1612,7 +1612,12 @@ async function parseErrorResponse(response: Response): Promise<string> {
 		if (err) {
 			// A 429 can be a short throttle. Only an explicit subscription error justifies a plan notice.
 			const codes = [err.code, err.type].filter((value): value is string => typeof value === "string");
-			if (codes.some((code) => /^(usage_limit_reached|usage_not_included)$/i.test(code))) {
+			// Only a rolling 429 can name a recoverable reset. Never erase a denial or a conflicting code.
+			if (
+				response.status === 429 &&
+				codes.some((code) => /^usage_limit_reached$/i.test(code)) &&
+				codes.every((code) => /^(usage_limit_reached|rate_limit_error)$/i.test(code))
+			) {
 				const plan =
 					typeof err.plan_type === "string" && err.plan_type ? ` (${err.plan_type.toLowerCase()} plan)` : "";
 				const mins =

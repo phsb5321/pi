@@ -15,9 +15,7 @@ const NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN = buildProviderErrorPattern([
 	"Monthly usage limit reached",
 	"available balance",
 
-	// Generic quota/budget/billing exhaustion. `insufficient_quota` is OpenAI's
-	// quota/billing error code; the other strings cover common gateway wording.
-	"insufficient_quota",
+	// Generic quota/budget/billing exhaustion.
 	"out of budget",
 	"quota exceeded",
 	"billing",
@@ -338,6 +336,59 @@ export async function retryAssistantCall(
 	}
 }
 
+/** Provider semantics, independent of the caller's retry budget and of any Retry-After hint. */
+export type AssistantErrorDisposition =
+	| { kind: "terminal"; reason: NonNullable<AssistantMessage["terminalError"]> }
+	| { kind: "transient"; reason: "outage" | "throttle" }
+	| { kind: "pool-limit" }
+	| { kind: "unknown" };
+
+// Adapters surface HTTP prefixes, JSON bodies and SDK error names. A request id containing 401 is not a status.
+const AUTHENTICATION =
+	/\b(?:unauthorized|unauthenticated|authentication_error|authentication failed|invalid[ _-](?:x[ -])?api[ _-]key|invalid_token|token expired|invalid_grant)\b/i;
+const AUTHORIZATION =
+	/\b(?:forbidden|permission[ _-](?:denied|error)|access[ _-]?denied(?:exception)?|authorization_error|insufficient_scope)\b/i;
+const AUTH_STATUS =
+	/(?:^\s*(?:error\s*:\s*)?|\b(?:http(?:\/\d(?:\.\d)?)?|status(?:_?code)?|code|api error)["':=\s(]+)(401|403)\b/i;
+const THROTTLE = /\b429\b|rate.?limit|throttl|too many requests|slow_down/i;
+
+export function classifyAssistantError(message: AssistantMessage): AssistantErrorDisposition {
+	// Anthropic normalizes refusals to an error; the explanation may itself mention a transient status.
+	if (message.rawStopReason === "refusal") return { kind: "terminal", reason: "refusal" };
+	if (message.stopReason !== "error") return { kind: "unknown" };
+	if (message.terminalError) return { kind: "terminal", reason: message.terminalError };
+	if (!message.errorMessage) return { kind: "unknown" };
+	return classifyProviderError(message.errorMessage, message.provider);
+}
+
+/** Shared with the lower-level SDK retry loop, before an AssistantMessage exists. */
+export function classifyProviderError(text: string, provider?: string): AssistantErrorDisposition {
+	const status = AUTH_STATUS.exec(text)?.[1];
+	if (status === "401" || AUTHENTICATION.test(text)) return { kind: "terminal", reason: "authentication" };
+	if (status === "403" || AUTHORIZATION.test(text)) return { kind: "terminal", reason: "authorization" };
+	if (/insufficient[ _-]quota/i.test(text)) return { kind: "terminal", reason: "insufficient_quota" };
+	// A bare pool limit and a rolling Codex window are not proof of account exhaustion. Neither
+	// gets an ordinary retry. Only the opt-in lane policy can act on an explicit reset or block.
+	if (
+		/^(?:quota exceeded|usage limit reached|You have hit your ChatGPT usage limit\. Try again in ~?\d+ min\.?)$/i.test(
+			text,
+		)
+	) {
+		return { kind: "pool-limit" };
+	}
+	if (
+		NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(text) ||
+		/\b(?:monthly allowance|allowance (?:exhausted|exceeded|reached)|quota exhausted|payment required|credit balance)\b/i.test(
+			text,
+		) ||
+		((provider === "minimax" || provider === "minimax-cn") && MINIMAX_USAGE_LIMIT_ERROR_PATTERN.test(text))
+	) {
+		return { kind: "terminal", reason: "allowance" };
+	}
+	if (!RETRYABLE_PROVIDER_ERROR_PATTERN.test(text)) return { kind: "unknown" };
+	return { kind: "transient", reason: THROTTLE.test(text) ? "throttle" : "outage" };
+}
+
 /**
  * Classifies whether a failed assistant message looks like a transient provider
  * or transport error, so callers can decide if the last assistant turn should be
@@ -348,14 +399,5 @@ export async function retryAssistantCall(
  * before restarting the assistant turn.
  */
 export function isRetryableAssistantError(message: AssistantMessage): boolean {
-	if (message.stopReason !== "error" || !message.errorMessage) return false;
-	const errorMessage = message.errorMessage;
-	if (NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN.test(errorMessage)) return false;
-	if (
-		(message.provider === "minimax" || message.provider === "minimax-cn") &&
-		MINIMAX_USAGE_LIMIT_ERROR_PATTERN.test(errorMessage)
-	) {
-		return false;
-	}
-	return RETRYABLE_PROVIDER_ERROR_PATTERN.test(errorMessage);
+	return classifyAssistantError(message).kind === "transient";
 }

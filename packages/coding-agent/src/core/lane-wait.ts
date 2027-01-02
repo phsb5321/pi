@@ -1,5 +1,5 @@
 // One failed model call may need a long wait, not a fresh budget of retries.
-import type { AssistantMessage } from "@earendil-works/pi-ai/compat";
+import { type AssistantMessage, classifyAssistantError } from "@earendil-works/pi-ai/compat";
 import { sleep } from "../utils/sleep.ts";
 import type { ExtensionRunner, LaneStatusEvent, LaneStatusEventResult } from "./extensions/index.ts";
 
@@ -49,14 +49,19 @@ export async function planLaneWait(
 	baseUrl: string,
 	runner: ExtensionRunner,
 	signal: AbortSignal,
-	remainingRetryDelay: number,
+	budget: { kind: "available"; maxDelayMs: number } | { kind: "exhausted" },
 	previous?: LanePlan,
 ): Promise<LanePlan | undefined> {
+	const disposition = classifyAssistantError(message);
+	if (disposition.kind === "terminal" || message.stopReason !== "error") return;
 	const now = Date.now();
 	const errorMessage = message.errorMessage ?? "";
 	// Codex also reports a reset in its usage-limit message without a Retry-After header.
 	const minutes = /\btry again in ~?(\d+) min\b/i.exec(errorMessage);
-	const waitMs = message.retryAfterMs || (minutes ? Number(minutes[1]) * MINUTE : 0);
+	const outage = OUTAGE.test(errorMessage) || UNREACHABLE.test(errorMessage);
+	if (disposition.kind === "unknown" && !outage) return;
+	const hint = message.retryAfterMs ?? 0;
+	const waitMs = Number.isFinite(hint) && hint > 0 ? hint : minutes ? Number(minutes[1]) * MINUTE : 0;
 	const event: LaneStatusEvent = {
 		type: "lane_status",
 		provider: message.provider,
@@ -74,8 +79,9 @@ export async function planLaneWait(
 	if (reset > deadline) return { kind: "stop", error: tooLate(reset) };
 	if (now >= deadline) return { kind: "stop", error: EXPIRED };
 	if (!blocked) {
-		if (!event.retryAt && !OUTAGE.test(errorMessage) && !UNREACHABLE.test(errorMessage)) return;
-		if (!prior && waitMs <= remainingRetryDelay) return;
+		if (!event.retryAt && !outage) return;
+		if (!prior && disposition.kind === "transient" && budget.kind === "available" && waitMs <= budget.maxDelayMs)
+			return;
 	}
 
 	// One early probe can find another free account in a pool. A second failure must respect the first hint too.
