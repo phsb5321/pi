@@ -454,6 +454,7 @@ export class InteractiveMode {
 	private onInputCallback?: (text: string) => void;
 	private pendingUserInputs: string[] = [];
 	private activeStatusIndicator: StatusIndicator | undefined = undefined;
+	private _reloadInProgress = false;
 	private readonly idleStatus = new IdleStatus();
 	private workingMessage: string | undefined = undefined;
 	private workingVisible = true;
@@ -3403,9 +3404,13 @@ export class InteractiveMode {
 				this.ui.requestRender();
 				break;
 
-			case "agent_settled":
+			case "agent_settled": {
+				const session = this.session;
+				const indicator = this.activeStatusIndicator;
 				await this.checkShutdownRequested();
+				this.reconcileWorkingIndicator(session, indicator);
 				break;
+			}
 
 			case "compaction_start": {
 				if (this.settingsManager.getShowTerminalProgress()) {
@@ -5987,7 +5992,24 @@ export class InteractiveMode {
 	// Command handlers
 	// =========================================================================
 
+	private reconcileWorkingIndicator(session: AgentSession, indicator: StatusIndicator | undefined): void {
+		if (
+			indicator?.kind === "working" &&
+			this.activeStatusIndicator === indicator &&
+			this.session === session &&
+			this.session.isIdle &&
+			!session.isStreaming
+		) {
+			this.clearStatusIndicator("working");
+			this.ui.requestRender();
+		}
+	}
+
 	private async handleReloadCommand(): Promise<void> {
+		if (this._reloadInProgress) {
+			this.showWarning("Reload is already in progress.");
+			return;
+		}
 		if (this.session.isStreaming) {
 			this.showWarning("Wait for the current response to finish before reloading.");
 			return;
@@ -5997,83 +6019,88 @@ export class InteractiveMode {
 			return;
 		}
 
-		this.resetExtensionUI();
-
-		const reloadBox = new Container();
-		const borderColor = (s: string) => theme.fg("border", s);
-		reloadBox.addChild(new DynamicBorder(borderColor));
-		reloadBox.addChild(new Spacer(1));
-		reloadBox.addChild(
-			new Text(
-				theme.fg("muted", "Reloading keybindings, extensions, skills, prompts, themes, and context files..."),
-				1,
-				0,
-			),
-		);
-		reloadBox.addChild(new Spacer(1));
-		reloadBox.addChild(new DynamicBorder(borderColor));
-
-		const previousEditor = this.editor;
-		this.editorContainer.clear();
-		this.editorContainer.addChild(reloadBox);
-		this.ui.setFocus(reloadBox);
-		this.ui.requestRender(true);
-		await new Promise((resolve) => process.nextTick(resolve));
-
-		const dismissReloadBox = (editor: Component) => {
-			this.editorContainer.clear();
-			this.editorContainer.addChild(editor);
-			this.ui.setFocus(editor);
-			this.ui.requestRender();
-		};
-
-		let chatRestoredBeforeSessionStart = false;
-		let reloadBoxDismissed = false;
-		const restoreChatBeforeSessionStart = () => {
-			if (chatRestoredBeforeSessionStart) {
-				return;
-			}
-			this.hideThinkingBlock = this.settingsManager.getHideThinkingBlock();
-			this.outputPad = this.settingsManager.getOutputPad();
-			this.rebuildChatFromMessages();
-			chatRestoredBeforeSessionStart = true;
-		};
-
+		this._reloadInProgress = true;
 		try {
-			await this.session.reload({ beforeSessionStart: restoreChatBeforeSessionStart });
-			restoreChatBeforeSessionStart();
-			this.keybindings.reload();
-			const activeHeader = this.customHeader ?? this.builtInHeader;
-			if (isExpandable(activeHeader)) {
-				activeHeader.setExpanded(this.toolOutputExpanded);
-			}
-			setRegisteredThemes(this.session.resourceLoader.getThemes().themes);
-			this.applyRuntimeSettings();
-			await this.themeController.applyFromSettings();
-			this.setupAutocompleteProvider();
-			const runner = this.session.extensionRunner;
-			this.setupExtensionShortcuts(runner);
-			this.showLoadedResources({
-				force: false,
-				showDiagnosticsWhenQuiet: true,
-			});
-			const savedImplicitProjectTrust = this.maybeSaveImplicitProjectTrustAfterReload();
-			const modelsJsonError = this.session.modelRuntime.getError();
-			if (modelsJsonError) {
-				this.showError(`models.json error: ${modelsJsonError}`);
-			}
-			this.showStatus(
-				savedImplicitProjectTrust
-					? "Reloaded keybindings, extensions, skills, prompts, themes, and context files; saved project trust"
-					: "Reloaded keybindings, extensions, skills, prompts, themes, and context files",
+			this.reconcileWorkingIndicator?.(this.session, this.activeStatusIndicator);
+
+			const reloadBox = new Container();
+			const borderColor = (s: string) => theme.fg("border", s);
+			reloadBox.addChild(new DynamicBorder(borderColor));
+			reloadBox.addChild(new Spacer(1));
+			reloadBox.addChild(
+				new Text(
+					theme.fg("muted", "Reloading keybindings, extensions, skills, prompts, themes, and context files..."),
+					1,
+					0,
+				),
 			);
-			dismissReloadBox(this.editor as Component);
-			reloadBoxDismissed = true;
-		} catch (error) {
-			if (!reloadBoxDismissed) {
-				dismissReloadBox(previousEditor as Component);
+			reloadBox.addChild(new Spacer(1));
+			reloadBox.addChild(new DynamicBorder(borderColor));
+
+			const previousEditor = this.editor;
+			this.editorContainer.clear();
+			this.editorContainer.addChild(reloadBox);
+			this.ui.setFocus(reloadBox);
+			this.ui.requestRender(true);
+			await new Promise((resolve) => process.nextTick(resolve));
+
+			const dismissReloadBox = (editor: Component) => {
+				this.editorContainer.clear();
+				this.editorContainer.addChild(editor);
+				this.ui.setFocus(editor);
+				this.ui.requestRender();
+			};
+
+			let chatRestoredBeforeSessionStart = false;
+			let reloadBoxDismissed = false;
+			const restoreChatBeforeSessionStart = () => {
+				if (chatRestoredBeforeSessionStart) {
+					return;
+				}
+				this.hideThinkingBlock = this.settingsManager.getHideThinkingBlock();
+				this.outputPad = this.settingsManager.getOutputPad();
+				this.rebuildChatFromMessages();
+				chatRestoredBeforeSessionStart = true;
+			};
+
+			try {
+				await this.session.reload({ beforeSessionStart: restoreChatBeforeSessionStart });
+				restoreChatBeforeSessionStart();
+				this.keybindings.reload();
+				const activeHeader = this.customHeader ?? this.builtInHeader;
+				if (isExpandable(activeHeader)) {
+					activeHeader.setExpanded(this.toolOutputExpanded);
+				}
+				setRegisteredThemes(this.session.resourceLoader.getThemes().themes);
+				this.applyRuntimeSettings();
+				await this.themeController.applyFromSettings();
+				this.setupAutocompleteProvider();
+				const runner = this.session.extensionRunner;
+				this.setupExtensionShortcuts(runner);
+				this.showLoadedResources({
+					force: false,
+					showDiagnosticsWhenQuiet: true,
+				});
+				const savedImplicitProjectTrust = this.maybeSaveImplicitProjectTrustAfterReload();
+				const modelsJsonError = this.session.modelRuntime.getError();
+				if (modelsJsonError) {
+					this.showError(`models.json error: ${modelsJsonError}`);
+				}
+				this.showStatus(
+					savedImplicitProjectTrust
+						? "Reloaded keybindings, extensions, skills, prompts, themes, and context files; saved project trust"
+						: "Reloaded keybindings, extensions, skills, prompts, themes, and context files",
+				);
+				dismissReloadBox(this.editor as Component);
+				reloadBoxDismissed = true;
+			} catch (error) {
+				if (!reloadBoxDismissed) {
+					dismissReloadBox(previousEditor as Component);
+				}
+				this.showError(`Reload failed: ${error instanceof Error ? error.message : String(error)}`);
 			}
-			this.showError(`Reload failed: ${error instanceof Error ? error.message : String(error)}`);
+		} finally {
+			this._reloadInProgress = false;
 		}
 	}
 
