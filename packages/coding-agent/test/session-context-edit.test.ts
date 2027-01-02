@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import {
@@ -360,5 +363,27 @@ describe("session context edits", () => {
 		expect(preparation).toBeDefined();
 		expect(JSON.stringify(preparation?.messagesToSummarize)).not.toContain("OMIT-ME");
 		expect(JSON.stringify(preparation?.turnPrefixMessages)).not.toContain("OMIT-ME");
+	});
+});
+
+describe("appendCompaction firstKeptEntryId validation", () => {
+	it("rejects an off-branch firstKeptEntryId instead of writing a transcript SessionIndex.readProjection refuses", () => {
+		const dir = mkdtempSync(join(tmpdir(), "pi-compact-anchor-"));
+		try {
+			const file = join(dir, "anchor.jsonl");
+			const session = SessionManager.open(file, dir);
+			const rootId = session.appendMessage({ role: "user", content: "root", timestamp: 1 });
+			session.appendMessage({ role: "user", content: "branch A", timestamp: 2 });
+			session.branch(rootId);
+			session.appendMessage({ role: "user", content: "branch B", timestamp: 3 });
+			const entries = session.getEntries();
+			const offBranch = entries.find((e) => e.parentId === rootId && JSON.stringify(e).includes("branch A"))!.id;
+			expect(() => session.appendCompaction("summary", offBranch, 100)).toThrow(/not on the active branch/);
+			const keptOnBranch = session.getBranch().at(-1)!.id;
+			expect(typeof session.appendCompaction("ok", keptOnBranch, 100)).toBe("string");
+			expect(typeof session.appendCompaction("null anchor", null, 100)).toBe("string");
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });
