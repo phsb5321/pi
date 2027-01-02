@@ -18,6 +18,7 @@ import {
 	type ToolResultMessage,
 	type Usage,
 } from "@earendil-works/pi-ai/compat";
+import { compareProviders } from "@earendil-works/pi-ai/providers/preferred";
 import type {
 	AutocompleteItem,
 	AutocompleteProvider,
@@ -115,7 +116,6 @@ import { CredentialSynchronizationError } from "../../core/model-runtime.ts";
 import { DefaultPackageManager } from "../../core/package-manager.ts";
 import { isPaneBusy, PaneTtl, parsePaneTtl } from "../../core/pane-ttl.ts";
 import { writeExpiryReceipt } from "../../core/pane-ttl-receipt.ts";
-import { compareProviders } from "../../core/preferred-providers.ts";
 import { findMatchingProviders } from "../../core/provider-matching.ts";
 import { RADIUS_PROVIDER_ID } from "../../core/radius.ts";
 import { planRadiusMcpServer } from "../../core/radius-mcp.ts";
