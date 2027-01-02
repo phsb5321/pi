@@ -19,7 +19,7 @@ jobs:
   build-check-test:
     runs-on: ubuntu-latest
     # The serial suites take about 45 minutes on a loaded runner; the old 45-minute limit cut runs 638 and 641 off.
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       # Every step tees into this file so a failure can be read from GitHub
       # (failure-log step); Forgejo job logs need a browser login.
@@ -114,7 +114,7 @@ jobs:
           {
             echo "::: Test"
             channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' packages/env/daemon/rust-toolchain.toml)
-            sudo -H -u ci env "PATH=$PATH" CI=true PI_NO_LOCAL_LLM=1 VITEST_MAX_WORKERS=1 bash scripts/forgejo-ci-test-user.sh test "$channel"
+            sudo -H -u ci env "PATH=$PATH" CI=true PI_NO_LOCAL_LLM=1 VITEST_MAX_WORKERS=2 bash scripts/forgejo-ci-test-user.sh test "$channel"
           } 2>&1 | tee -a "$CI_LOG"
 
       - name: Failure log → GitHub commit comment
