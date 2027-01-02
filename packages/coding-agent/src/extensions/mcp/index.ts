@@ -409,7 +409,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		const registeredServers = (): { servers: McpServer[]; overridden: string[] } => {
 			const registered: McpServer[] = [];
 			const overriddenNames: string[] = [];
-			for (const { name, config, extensionPath } of pi.getMcpServers()) {
+			for (const { name, config, closeWhenIdle, extensionPath } of pi.getMcpServers()) {
 				const configured = configuredEntries.find((entry) => mcpNamespace(entry.name) === mcpNamespace(name));
 				if (configured) {
 					overriddenNames.push(
@@ -418,8 +418,14 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 					continue;
 				}
 				registered.push({
-					entry: { name, config, source: extensionPath, scope: "extension" },
-					registeredConfig: JSON.stringify(config),
+					entry: {
+						name,
+						config,
+						...(closeWhenIdle !== undefined ? { closeWhenIdle } : {}),
+						source: extensionPath,
+						scope: "extension",
+					},
+					registeredConfig: JSON.stringify({ config, closeWhenIdle }),
 				});
 			}
 			return { servers: registered, overridden: overriddenNames };

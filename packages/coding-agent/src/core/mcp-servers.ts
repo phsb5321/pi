@@ -66,8 +66,8 @@ export const MCP_EXPOSURE_ALIASES: Readonly<Record<string, McpExposure>> = { "co
 
 /**
  * A server entry as validated: the schema's types with exposure aliases resolved to their current
- * names, which the published schema still accepts. `closeWhenIdle` is a field of `mcp.json` entries
- * only, which their loader keeps beside the config (`McpServerEntry`).
+ * names, which the published schema still accepts. `closeWhenIdle` is kept beside the validated
+ * config (`McpServerEntry.closeWhenIdle`, `RegisteredMcpServer.closeWhenIdle`).
  */
 type Validated<Entry> = Omit<Entry, "exposure" | "toolExposure" | "closeWhenIdle"> & {
 	exposure?: McpExposure;
@@ -207,8 +207,26 @@ export function validateMcpServerConfig(name: string, raw: unknown): McpServerCo
 export interface RegisteredMcpServer {
 	name: string;
 	config: McpServerConfig;
+	/** Opt in to closing a settled connection without ending its owning session. */
+	closeWhenIdle?: boolean;
 	/** Path of the extension that registered the server. */
 	extensionPath: string;
+}
+
+/** Splits the `mcp.json`-style `closeWhenIdle` sibling out of an extension's registration config. */
+export function validateRegisteredMcpServerConfig(
+	name: string,
+	raw: unknown,
+): { config: McpServerConfig; closeWhenIdle?: boolean } | string {
+	const closeWhenIdle = isRecord(raw) ? raw.closeWhenIdle : undefined;
+	if (closeWhenIdle !== undefined && typeof closeWhenIdle !== "boolean") {
+		return `server "${name}": closeWhenIdle must be a boolean`;
+	}
+	const config = validateMcpServerConfig(name, raw);
+	if (typeof config === "string") return config;
+	if (closeWhenIdle === undefined) return { config };
+	const { closeWhenIdle: _omit, ...rest } = config as McpServerConfig & { closeWhenIdle?: boolean };
+	return { config: rest as McpServerConfig, closeWhenIdle };
 }
 
 /** Servers registered by the extensions of one runtime. */
