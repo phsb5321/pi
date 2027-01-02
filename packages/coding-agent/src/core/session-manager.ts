@@ -1453,6 +1453,9 @@ export class SessionManager {
 		fromHook?: boolean,
 		usage?: Usage,
 	): string {
+		if (firstKeptEntryId !== null && !this.getBranch().some((entry) => entry.id === firstKeptEntryId)) {
+			throw new Error(`Entry ${firstKeptEntryId} is not on the active branch`);
+		}
 		const timestamp = new Date().toISOString();
 		const systemMessage = getCurrentSystemMessage(this.buildSessionProjection().messages);
 		const id = generateId(this.byId);
