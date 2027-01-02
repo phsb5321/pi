@@ -1946,18 +1946,24 @@ describe("TuiAltScreen", () => {
 		tui.start();
 		await terminal.waitForRender();
 
-		tui.flash("First", 80);
-		tui.flash("Second", 500);
+		// Wide TTL separation so loaded CI scheduling jitter never expires Second before First is asserted,
+		// and never leaves First alive when expiry is checked.
+		tui.flash("First", 400);
+		tui.flash("Second", 5_000);
 		await terminal.waitForRender();
 		let viewport = terminal.getViewport();
 		assert.ok(viewport[0]?.endsWith(" First "));
 		assert.ok(viewport[1]?.endsWith(" Second "));
 
-		await new Promise((resolve) => setTimeout(resolve, 100));
-		await terminal.waitForRender();
-		viewport = terminal.getViewport();
-		assert.ok(viewport[0]?.endsWith(" Second "));
-		assert.ok(!viewport.some((line) => line.includes("First")));
+		const expiryDeadline = performance.now() + 4_000;
+		while (performance.now() < expiryDeadline) {
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			await terminal.waitForRender();
+			viewport = terminal.getViewport();
+			if (!viewport.some((line) => line.includes("First"))) break;
+		}
+		assert.ok(!viewport.some((line) => line.includes("First")), "First flash should expire");
+		assert.ok(viewport[0]?.endsWith(" Second "), "Second flash should still be visible after First expires");
 
 		tui.stop();
 	});
