@@ -24,7 +24,7 @@
  * record while the file is unchanged, and otherwise from the file's index (`session-index.ts`: a sidecar
  * beside the transcript, never a full parse per attach). Entries are parsed only when a replay asks for them.
  *
- * Reload custody (PORT-HARDEN F7): the file's size and mtime are recorded at eviction. A reload of a file
+ * Reload custody (PORT-HARDEN F7): the file's identity, size and nanosecond timestamps are recorded at eviction. A reload of a file
  * that changed since then is refused: another process may hold it, and loading it would be a second writer.
  *
  * ponytail: the stand-in implements the AgentSession members SharedSessionHost uses
@@ -35,10 +35,10 @@
  * `register.open` in shared-session-host.ts removes the cast; that change is requested from the
  * host owner. Entry reads of a cold session load the file transiently.
  */
-import { closeSync, existsSync, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readSync } from "node:fs";
 import type { AgentMessage, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { AgentSession, AgentSessionEvent, AgentSessionEventListener } from "./agent-session.ts";
-import { SessionIndex } from "./session-index.ts";
+import { SessionIndex, sessionRevision } from "./session-index.ts";
 import { type SessionEntry, type SessionHeader, separateReusedIds } from "./session-manager.ts";
 import {
 	adoptOwnerCheck,
@@ -137,7 +137,9 @@ function lastFileEntryId(file: string): string | undefined {
 }
 
 /** The messages at the end of the transcript, along the branch of its last entry. */
-function recentMessages(file: string): AgentMessage[] {
+function recentMessages(file: string, expectedSessionId?: string): AgentMessage[] {
+	if (expectedSessionId !== undefined && readSessionHeader(file).id !== expectedSessionId)
+		throw new Error("Session identity on disk does not match the opened session");
 	const entries: SessionEntry[] = [];
 	for (const line of tailLines(file, SCREEN_BYTES)) {
 		try {
@@ -154,21 +156,6 @@ function recentMessages(file: string): AgentMessage[] {
 	for (let entry = entries.at(-1); entry; entry = entry.parentId ? byId.get(entry.parentId) : undefined)
 		if (entry.type === "message") messages.push(entry.message);
 	return messages.reverse();
-}
-
-/** Size and modification time: what tells one version of a file from another between two looks. */
-interface FileState {
-	readonly size: number;
-	readonly mtimeMs: number;
-}
-
-function fileState(file: string): FileState {
-	const stat = statSync(file);
-	return { size: stat.size, mtimeMs: stat.mtimeMs };
-}
-
-function sameFile(a: FileState, b: FileState): boolean {
-	return a.size === b.size && a.mtimeMs === b.mtimeMs;
 }
 
 function lastAssistantText(session: AgentSession, chars: number): string {
@@ -207,8 +194,7 @@ class LruSession {
 	private busy = 0;
 	private closed = false;
 	private index: SessionIndex | undefined;
-	private indexKey = "";
-	private evictedFile: FileState | undefined;
+	private evictedFile: string | undefined;
 	leafId: string | undefined;
 	entryCount: number | undefined;
 	lastScreen = "";
@@ -308,18 +294,13 @@ class LruSession {
 	/** True when the file changed since the last eviction: another process may hold it (F7). */
 	private fileChangedSinceEviction(): boolean {
 		const evicted = this.evictedFile;
-		return evicted !== undefined && !sameFile(evicted, fileState(this.sessionFile));
+		return evicted !== undefined && evicted !== sessionRevision(this.sessionFile);
 	}
 
 	/** The file's index, opened again when the file changed since the last open. */
 	private coldIndex(): SessionIndex {
-		const state = fileState(this.sessionFile);
-		const key = `${state.size}:${state.mtimeMs}`;
-		if (!this.index || this.indexKey !== key) {
-			this.index?.close();
-			this.index = SessionIndex.open(this.sessionFile);
-			this.indexKey = key;
-		}
+		if (this.index) this.index.refresh();
+		else this.index = SessionIndex.open(this.sessionFile);
 		return this.index;
 	}
 
@@ -336,6 +317,8 @@ class LruSession {
 
 	private coldEntries(): SessionEntry[] {
 		const index = this.coldIndex();
+		if (index.header?.id !== this.sessionId)
+			throw new Error("Session identity on disk does not match the opened session");
 		return index.isSession ? index.readAll() : [];
 	}
 
@@ -360,7 +343,7 @@ class LruSession {
 	 */
 	get messages(): AgentMessage[] {
 		if (this.live) return this.live.session.messages;
-		return recentMessages(this.sessionFile);
+		return recentMessages(this.sessionFile, this.sessionId);
 	}
 
 	getCommands(): SlashCommandInfo[] {
@@ -545,7 +528,7 @@ class LruSession {
 		const entries = session.sessionManager.getEntries();
 		this.leafId = entries.at(-1)?.id;
 		this.entryCount = entries.length;
-		this.evictedFile = fileState(this.sessionFile);
+		this.evictedFile = sessionRevision(this.sessionFile);
 	}
 
 	/** Dispose the live session if it was not used for `idleMs` and nothing can be lost. Returns whether it was evicted. */
