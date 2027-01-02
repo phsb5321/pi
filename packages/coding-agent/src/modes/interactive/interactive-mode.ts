@@ -454,6 +454,7 @@ export class InteractiveMode {
 	private onInputCallback?: (text: string) => void;
 	private pendingUserInputs: string[] = [];
 	private activeStatusIndicator: StatusIndicator | undefined = undefined;
+	private _reloadInProgress = false;
 	private readonly idleStatus = new IdleStatus();
 	private workingMessage: string | undefined = undefined;
 	private workingVisible = true;
@@ -3403,9 +3404,15 @@ export class InteractiveMode {
 				this.ui.requestRender();
 				break;
 
-			case "agent_settled":
+			case "agent_settled": {
+				// Failure reporting can drop agent_end before the session settles. Reconcile only
+				// the indicator observed now, and only if this session is still idle afterwards.
+				const session = this.session;
+				const indicator = this.activeStatusIndicator;
 				await this.checkShutdownRequested();
+				this.reconcileWorkingIndicator(session, indicator);
 				break;
+			}
 
 			case "compaction_start": {
 				if (this.settingsManager.getShowTerminalProgress()) {
@@ -5987,7 +5994,24 @@ export class InteractiveMode {
 	// Command handlers
 	// =========================================================================
 
+	private reconcileWorkingIndicator(session: AgentSession, indicator: StatusIndicator | undefined): void {
+		if (
+			indicator?.kind === "working" &&
+			this.activeStatusIndicator === indicator &&
+			this.session === session &&
+			this.session.isIdle &&
+			!session.isStreaming
+		) {
+			this.clearStatusIndicator("working");
+			this.ui.requestRender();
+		}
+	}
+
 	private async handleReloadCommand(): Promise<void> {
+		if (this._reloadInProgress) {
+			this.showWarning("Reload is already in progress.");
+			return;
+		}
 		if (this.session.isStreaming) {
 			this.showWarning("Wait for the current response to finish before reloading.");
 			return;
@@ -5997,6 +6021,16 @@ export class InteractiveMode {
 			return;
 		}
 
+		this._reloadInProgress = true;
+		try {
+			this.reconcileWorkingIndicator(this.session, this.activeStatusIndicator);
+			await this.performReload();
+		} finally {
+			this._reloadInProgress = false;
+		}
+	}
+
+	private async performReload(): Promise<void> {
 		this.resetExtensionUI();
 
 		const reloadBox = new Container();
