@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
-import { getDocsPath, getExamplesPath, getReadmePath } from "@earendil-works/pi-coding-agent";
+import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai";
+import { AgentSession, getDocsPath, getExamplesPath, getReadmePath } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 import { buildSystemPrompt } from "../../coding-agent/src/core/system-prompt.ts";
 import {
@@ -7,10 +8,36 @@ import {
 	createPiDocumentationEvalHarness,
 	DOCUMENTATION_EVAL_TOOLS,
 	excludePiDocumentation,
+	promptAgent,
 	resolveDocumentationVariant,
 	resolveModelSelection,
 	verifySystemPrompt,
 } from "../src/harness.ts";
+
+describe("promptAgent", () => {
+	it("never grades a previous reply as the response to a tool-only prompt", async () => {
+		const session = {
+			messages: [fauxAssistantMessage("42")],
+			getLastAssistantText: AgentSession.prototype.getLastAssistantText,
+			async prompt() {
+				this.messages.push(fauxAssistantMessage(fauxToolCall("write", {}), { stopReason: "toolUse" }));
+			},
+		};
+		await expect(promptAgent(session, "Write the answer to a file.")).resolves.toBe("");
+	});
+
+	it("joins only current text blocks and still rejects blank final answers", async () => {
+		const session = {
+			messages: [fauxAssistantMessage("old")],
+			getLastAssistantText: AgentSession.prototype.getLastAssistantText,
+			async prompt(input: string) {
+				this.messages.push(fauxAssistantMessage([fauxText(input.slice(0, 1)), fauxText(input.slice(1))]));
+			},
+		};
+		await expect(promptAgent(session, "42")).resolves.toBe("42");
+		await expect(promptAgent(session, "  ")).rejects.toThrow("no assistant text");
+	});
+});
 
 describe("resolveModelSelection", () => {
 	it("prefers an explicit harness model", () => {

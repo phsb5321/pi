@@ -158,7 +158,7 @@ function taskDirectoryName(task: EvalTask): string {
 	return createHash("sha256").update(identity).digest("hex");
 }
 
-export function runTask(context: DockerContext, task: EvalTask): string | undefined {
+export function runTask(context: DockerContext, task: EvalTask): { reportPath: string; status: number } {
 	const outputDirectory = join(context.artifactDirectory, "tasks", taskDirectoryName(task));
 	const testName = `${task.evalSet} ${task.caseId}`;
 	const exactName = `^${testName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`;
@@ -169,7 +169,6 @@ export function runTask(context: DockerContext, task: EvalTask): string | undefi
 		"--testNamePattern",
 		exactName,
 	]);
-	execute("docker", args);
-	const reportPath = join(outputDirectory, "vitest.json");
-	return existsSync(reportPath) ? reportPath : undefined;
+	const { status } = execute("docker", args);
+	return { reportPath: join(outputDirectory, "vitest.json"), status };
 }
