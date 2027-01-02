@@ -127,7 +127,7 @@ interface ReflectController {
 
 function registerReflectCommand(pi: ExtensionAPI, ctrl: ReflectController): void {
 	const { options, pending } = ctrl;
-	pi.on("session_before_unload", () => undefined);
+	pi.on?.("session_before_unload", () => undefined);
 	pi.registerCommand("harness-reflect", {
 		description: "Harness² cross-session reflection: [status|review|apply <id>|rollback [id]|lessons|--llm]",
 		handler: async (args, ctx) => {

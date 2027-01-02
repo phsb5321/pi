@@ -49,6 +49,7 @@ export function createRetryPolicyExtension(options: RetryPolicyExtensionOptions 
 			return { accepting: false, retryAt: retryAfterUntilMs, reason: "Rate-limit cooldown active" };
 		});
 
+		pi.on?.("session_before_unload", () => undefined);
 		pi.registerCommand("retry-cooldown", {
 			description: "Show the current rate-limit cooldown status observed by the retry-policy extension",
 			handler: async (_args, ctx) => {

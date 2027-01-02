@@ -492,6 +492,13 @@ export function createSubagentTaskExtension(options: SubagentTaskOptions = {}): 
 			},
 		});
 
+		pi.on?.("session_before_unload", () => {
+			for (const entry of running.values()) {
+				if (!entry.settled) return { cancel: true, reason: "a subagent task is running" };
+			}
+			return undefined;
+		});
+
 		pi.on("session_shutdown", async () => {
 			for (const entry of running.values()) {
 				if (!entry.settled) {

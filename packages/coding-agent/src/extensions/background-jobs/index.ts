@@ -156,7 +156,7 @@ export function createBackgroundJobsExtension(options: BackgroundJobsExtensionOp
 		});
 
 		// Only running jobs hold process state that a reload would lose.
-		pi.on("session_before_unload", () => {
+		pi.on?.("session_before_unload", () => {
 			const running = manager.list().some((job) => job.status === "running");
 			return running ? { cancel: true, reason: "a background job is running" } : undefined;
 		});

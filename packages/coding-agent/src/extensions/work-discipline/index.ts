@@ -91,6 +91,8 @@ export function createWorkDisciplineExtension(options: WorkDisciplineOptions = {
 			},
 		});
 
+		pi.on?.("session_before_unload", () => undefined);
+
 		registerRules(shimmedPi);
 
 		registerDiagnose(shimmedPi, options.diagnoseMinStreak ?? 2);

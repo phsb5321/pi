@@ -299,6 +299,7 @@ async function executeWebFetch(ctx: RunContext): Promise<ToolResult> {
 export function createWebFetchExtension(options: WebFetchOptions = {}): ExtensionFactory {
 	const config = resolveConfig(options);
 	return (pi) => {
+		pi.on?.("session_before_unload", () => undefined);
 		pi.registerTool({
 			name: "webfetch",
 			label: "Web Fetch",

@@ -43,6 +43,7 @@ export function createPatchExtension(options: PatchExtensionOptions = {}): Exten
 	return (pi) => {
 		const { cwd: fixedCwd, ...toolOptions } = options;
 		pi.registerTool({ ...createPatchToolDefinition(fixedCwd ?? pi.getCwd(), toolOptions), defaultActive: false });
+		pi.on?.("session_before_unload", () => undefined);
 		pi.registerCommand("patch", {
 			description: "Apply a patch envelope given inline or as the path to a .patch file",
 			handler: async (args, ctx) => {

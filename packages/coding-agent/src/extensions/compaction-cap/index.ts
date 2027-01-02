@@ -57,6 +57,7 @@ export function createCompactionCapExtension(options: CompactionCapExtensionOpti
 			type: "boolean",
 		});
 
+		pi.on?.("session_before_unload", () => undefined);
 		pi.registerCommand("compaction-cap-status", {
 			description: "Show capped compaction extension status",
 			handler: async (_args, ctx) => {
