@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSessionEvent, LaneStatusEvent, LaneStatusEventResult } from "../../src/index.ts";
 import type { StatusIndicator } from "../../src/modes/interactive/components/status-indicator.ts";
 import { InteractiveMode } from "../../src/modes/interactive/interactive-mode.ts";
-import { initTheme } from "../../src/modes/interactive/theme/theme.ts";
+import { initTheme, theme } from "../../src/modes/interactive/theme/theme.ts";
+import { bindRpcSession } from "../../src/modes/rpc/rpc-mode.ts";
 import { createHarness, getAssistantTexts, getUserTexts, type Harness, type HarnessOptions } from "./harness.ts";
 
 const MINUTE = 60_000;
@@ -52,6 +53,229 @@ afterEach(async () => {
 	vi.useRealTimers();
 	vi.restoreAllMocks();
 	vi.unstubAllEnvs();
+});
+
+it("sends one terminal result over the bound RPC transport without lane or retry activity", async () => {
+	const check = vi.fn(() => ({ accepting: false }));
+	const h = await createHarness(withStatus(check));
+	seats.push(h);
+	h.setResponses([failed("429 insufficient_quota", MINUTE), fauxAssistantMessage("not reached")]);
+	const lines: { type: string; willRetry?: boolean }[] = [];
+	let receive!: (line: string) => void;
+	const unused = async () => {
+		throw new Error("Unexpected session change");
+	};
+	const binding = await bindRpcSession(
+		{
+			session: h.session,
+			setRebindSession: vi.fn(),
+			takeUnreportedDiagnostics: () => [],
+			newSession: unused,
+			switchSession: unused,
+			fork: unused,
+		},
+		{
+			writeLine: (line) => lines.push(JSON.parse(line)),
+			waitForOutput: async () => {},
+			reportDiagnostics: vi.fn(),
+			getTheme: () => theme,
+			attachInput(onLine) {
+				receive = onLine;
+				return () => {};
+			},
+			shutdown: async (_code, _signal, detach) => detach(),
+		},
+	);
+	receive(JSON.stringify({ id: "one", type: "prompt", message: "one request" }));
+	await vi.advanceTimersByTimeAsync(LIMIT + MINUTE);
+	expect(binding.isQuiescent()).toBe(true);
+	await binding.close();
+	expect(lines.filter((line) => line.type === "response")).toEqual([
+		expect.objectContaining({ id: "one", success: true }),
+	]);
+	expect(lines.filter((line) => line.type === "agent_end").map((line) => line.willRetry)).toEqual([false]);
+	expect(lines.some((line) => ["lane_wait", "queue_wait_start", "auto_retry_start"].includes(line.type))).toBe(false);
+	expect(check).not.toHaveBeenCalled();
+	expect(h.faux.state.callCount).toBe(1);
+});
+
+// PP-PROD / PP-HIL222: on 6c16cac8 a 1500 ms hint revived 401, allowance and insufficient_quota.
+// Check both the forecast and the actual request count, including a real blocked-to-open transition.
+describe.each(["rpc", "tui"] as const)("%s recovery contract", (mode) => {
+	const terminal = [
+		failed("401 Unauthorized"),
+		failed("403 Forbidden"),
+		failed("429 Monthly Google AI Ultra allowance reached"),
+		failed("429 insufficient_quota"),
+		{ ...failed("503 refused"), rawStopReason: "refusal" },
+	];
+	for (const status of ["absent", "reopen"]) {
+		for (const hint of [undefined, 1500]) {
+			it.each(terminal)(`${status} / ${hint}: stops $errorMessage`, async (failure) => {
+				const check = vi.fn().mockReturnValueOnce({ accepting: false }).mockReturnValue({ accepting: true });
+				const h = await seat(status === "absent" ? {} : withStatus(check), mode);
+				h.setResponses([{ ...failure, retryAfterMs: hint }, fauxAssistantMessage("resubmitted")]);
+				const turn = h.session.prompt("one request");
+				await vi.advanceTimersByTimeAsync(LIMIT + MINUTE);
+				await turn;
+				expect(h.faux.state.callCount).toBe(1);
+				expect(h.eventsOfType("agent_end").map((e) => e.willRetry)).toEqual([false]);
+				expect(h.eventsOfType("lane_wait")).toEqual([]);
+				expect(h.eventsOfType("auto_retry_start")).toEqual([]);
+				expect(h.eventsOfType("queue_wait_start")).toEqual([]);
+				expect(check).not.toHaveBeenCalled();
+				expect(h.session.isIdle).toBe(true);
+				expect(h.session.messages.at(-1)).toMatchObject({
+					stopReason: "error",
+					errorMessage: failure.errorMessage,
+				});
+			});
+		}
+	}
+
+	it.each([
+		["503", 2 * MINUTE, 2, true],
+		["503", LIMIT, 2, true],
+		["503", LIMIT + 1, 1, false],
+		["503", 1500, 2, false],
+		["429 Too Many Requests", 1500, 2, false],
+		["599", undefined, 2, true],
+		["quota exceeded", 2 * MINUTE, 2, true],
+	] as const)("respects a %s reset of %s ms", async (error, delay, calls, lane) => {
+		const h = await seat({}, mode);
+		h.setResponses([failed(error, delay), fauxAssistantMessage("served")]);
+		const turn = h.session.prompt("one request");
+		await vi.advanceTimersByTimeAsync(LIMIT + MINUTE);
+		await turn;
+		expect(h.faux.state.callCount).toBe(calls);
+		expect(h.eventsOfType("agent_end")[0].willRetry).toBe(calls === 2);
+		expect(h.eventsOfType("lane_wait").length > 0).toBe(lane);
+	});
+
+	it("does not renew the original deadline", async () => {
+		const h = await seat({}, mode);
+		h.setResponses([failed("503", LIMIT - MINUTE), failed("503", 2 * MINUTE), fauxAssistantMessage("late")]);
+		const turn = h.session.prompt("one request");
+		await vi.advanceTimersByTimeAsync(2 * LIMIT);
+		await turn;
+		expect(h.eventsOfType("agent_end").map((e) => e.willRetry)).toEqual([true, false]);
+		expect(h.faux.state.callCount).toBe(2);
+	});
+
+	it("expires a blocked outage without probing", async () => {
+		const h = await seat(
+			withStatus(() => ({ accepting: false })),
+			mode,
+		);
+		h.setResponses([failed("503", 2 * MINUTE)]);
+		const { turn } = await start(h);
+		await vi.advanceTimersByTimeAsync(LIMIT);
+		await turn;
+		expect(h.faux.state.callCount).toBe(1);
+		expect(h.eventsOfType("lane_wait_end")[0].errorMessage).toContain("1 hour");
+	});
+
+	it("recovers an outage after ordinary retries are exhausted", async () => {
+		const h = await seat({ settings: { retry: { maxRetries: 0 } } }, mode);
+		h.setResponses([failed("503"), fauxAssistantMessage("served")]);
+		const { turn } = await start(h);
+		await vi.advanceTimersByTimeAsync(2 * MINUTE);
+		await turn;
+		expect(h.faux.state.callCount).toBe(2);
+		expect(h.eventsOfType("auto_retry_start")).toEqual([]);
+	});
+
+	it.each([
+		failed('OpenAI API error (401): {"error":{"code":"invalid_api_key"}}', MINUTE),
+		failed('503 {"type":"authentication_error","message":"invalid x-api-key"}', MINUTE),
+		failed('429 {"code":403,"status":"PERMISSION_DENIED"}', MINUTE),
+		failed("503 AccessDeniedException: denied", MINUTE),
+		failed('429 {"code":"subscription_sharing_usage_limit_exceeded"}', MINUTE),
+		failed("Monthly allowance exhausted: try again in ~1 min", Number.NaN),
+		failed("403 Forbidden", Infinity),
+		failed("401 Unauthorized", -1),
+		{ ...failed("503 invalid_api_key", 1500), gatewayQueued: true },
+		{ ...failed("429 Rate limit exceeded", 1500), terminalError: "insufficient_quota" as const, gatewayQueued: true },
+		{ ...failed("503", 1500), rawStopReason: "refusal", gatewayQueued: true },
+		failed("400 Invalid request", 1500),
+		failed("", 1500),
+	])("rejects contradictory transport metadata: $errorMessage", async (failure) => {
+		const h = await seat(
+			withStatus(() => ({ accepting: false })),
+			mode,
+		);
+		h.setResponses([failure, fauxAssistantMessage("resubmitted")]);
+		const turn = h.session.prompt("one request");
+		await vi.advanceTimersByTimeAsync(LIMIT + MINUTE);
+		await turn;
+		expect(h.eventsOfType("agent_end").map((e) => e.willRetry)).toEqual([false]);
+		expect(h.eventsOfType("lane_wait")).toEqual([]);
+		expect(h.eventsOfType("queue_wait_start")).toEqual([]);
+		expect(h.faux.state.callCount).toBe(1);
+	});
+
+	it.each([0, 0.99])("uses the same queue jitter for forecast and wait: %s", async (draw) => {
+		const h = await seat({ settings: { retry: { baseDelayMs: 1000, maxQueueWaitMs: 1050 } } }, mode);
+		const random = vi.spyOn(Math, "random").mockReturnValue(draw);
+		h.session.subscribe((event) => {
+			if (event.type === "agent_end") random.mockReturnValue(0.99 - draw);
+		});
+		h.setResponses([{ ...failed("503", 1000), gatewayQueued: true }, fauxAssistantMessage("ok")]);
+		const turn = h.session.prompt("one request");
+		await vi.advanceTimersByTimeAsync(2000);
+		await turn;
+		expect(h.eventsOfType("agent_end")[0].willRetry).toBe(draw === 0);
+		expect(h.faux.state.callCount).toBe(draw === 0 ? 2 : 1);
+	});
+
+	it("does not compact and retry a terminal error that quotes an overflow", async () => {
+		const h = await seat(
+			{
+				settings: { compaction: { keepRecentTokens: 1, reserveTokens: 0 } },
+				extensionFactories: [
+					(pi) => {
+						pi.on("session_before_compact", (event) => ({
+							compaction: {
+								summary: "test",
+								firstKeptEntryId: event.preparation.firstKeptEntryId,
+								tokensBefore: 20,
+							},
+						}));
+					},
+				],
+			},
+			mode,
+		);
+		h.setResponses([
+			failed("401 Unauthorized: prompt is too long: 213462 tokens > 200000 maximum"),
+			fauxAssistantMessage("wrong"),
+		]);
+		await h.session.prompt("x".repeat(5000));
+		expect(h.faux.state.callCount).toBe(1);
+		expect(h.eventsOfType("agent_end")[0].willRetry).toBe(false);
+		expect(h.eventsOfType("compaction_start")).toEqual([]);
+	});
+
+	it.each(terminal)("stops on $errorMessage after the lane reopens until a new user turn", async (failure) => {
+		const check = vi.fn().mockReturnValueOnce({ accepting: false }).mockReturnValue({ accepting: true });
+		const h = await seat({ ...withStatus(check), settings: { retry: { maxRetries: 0 } } }, mode);
+		vi.spyOn(Math, "random").mockReturnValue(0.5);
+		h.setResponses([failed("503", 1500), { ...failure, retryAfterMs: 1500 }, fauxAssistantMessage("next")]);
+		const { turn } = await start(h);
+		expect(h.eventsOfType("lane_wait")[0].blocked).toBe(true);
+		await vi.advanceTimersByTimeAsync(LIMIT + MINUTE);
+		await turn;
+		expect(check).toHaveBeenCalledTimes(2); // initial block, then reopening; never for the terminal probe
+		expect(h.eventsOfType("lane_wait")).toHaveLength(1);
+		expect(h.eventsOfType("lane_wait_end")).toHaveLength(1);
+		expect(h.eventsOfType("auto_retry_start")).toEqual([]);
+		expect(h.faux.state.callCount).toBe(2);
+		expect(h.eventsOfType("agent_end").map((e) => e.willRetry)).toEqual([true, false]);
+		expect(h.session.messages.at(-1)).toMatchObject({ stopReason: "error", errorMessage: failure.errorMessage });
+		await h.session.prompt("new request");
+		expect(h.faux.state.callCount).toBe(3);
+		expect(getAssistantTexts(h).at(-1)).toBe("next");
+	});
 });
 
 describe("lane wait", () => {

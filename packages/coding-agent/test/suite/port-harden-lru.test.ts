@@ -6,8 +6,10 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	statSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -187,6 +189,43 @@ describe("shared host idle eviction: close, lazy replay and reload custody", () 
 		expect(existsSync(`${file}.idx`)).toBe(true);
 		expect(lru.liveCount).toBe(0);
 	}, 120_000);
+
+	function replacementSession(name: string) {
+		const root = mkdtempSync(join(tmpdir(), `pi-port-harden-${name}-`));
+		cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+		const manager = SessionManager.create(root, join(root, "s"));
+		manager.appendMessage({ role: "user", content: "question", timestamp: 1 });
+		manager.appendMessage(fauxAssistantMessage("answer"));
+		return { root, manager, file: manager.getSessionFile()! };
+	}
+
+	it("refreshes a cold replay after a same-length replacement with the original mtime", async () => {
+		const { root, manager, file } = replacementSession("replace");
+		utimesSync(file, 1, 1);
+		const { host, credentials, register } = setup({ file, cwd: root });
+		await register;
+		const before = host.attach(credentials).detach();
+		expect(before).toBe(manager.getLeafId());
+		const next = "z".repeat(before!.length);
+		writeFileSync(`${file}.new`, readFileSync(file, "utf8").replaceAll(before!, next));
+		utimesSync(`${file}.new`, 1, 1);
+		renameSync(`${file}.new`, file);
+		const after = host.attach(credentials);
+		expect(after.missed.at(-1)?.id).toBe(next);
+		expect(after.detach()).toBe(next);
+	});
+
+	it("does not replay a replacement transcript with a different session header", async () => {
+		const { root, manager, file } = replacementSession("header");
+		const { host, credentials, register } = setup({ file, cwd: root });
+		await register;
+		const pane = host.attach(credentials);
+		expect(pane.missed.at(-1)?.id).toBe(manager.getLeafId());
+		writeFileSync(`${file}.new`, readFileSync(file, "utf8").replace(manager.getSessionId(), randomUUID()));
+		renameSync(`${file}.new`, file);
+		expect(() => pane.messages(1)).toThrow(/session identity/i);
+		expect(() => pane.missed).toThrow(/session identity/i);
+	});
 
 	it("refuses to reload a session whose file changed while it was evicted (F7)", async () => {
 		const root = mkdtempSync(join(tmpdir(), "pi-port-harden-f7-"));

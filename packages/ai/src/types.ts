@@ -631,6 +631,8 @@ export interface AssistantMessage {
 	stopReason: StopReason;
 	deferred?: DeferredHandle;
 	errorMessage?: string;
+	/** Terminal SDK status/code, independent of the (possibly truncated) displayed error. */
+	terminalError?: "authentication" | "authorization" | "allowance" | "insufficient_quota" | "refusal";
 	/** Set when the gateway queued the request and timed out its wait: a queue bounce, not a failure. */
 	gatewayQueued?: boolean;
 	/** Server-named retry delay (Retry-After) for a failed response, in milliseconds. */

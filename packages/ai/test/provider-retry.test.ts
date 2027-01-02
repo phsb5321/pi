@@ -30,6 +30,22 @@ describe("provider request retries", () => {
 		expect(request).toHaveBeenCalledTimes(2);
 	});
 
+	it.each([
+		[401, "unauthorized"],
+		[403, "permission denied"],
+		[429, "Monthly Google AI Ultra allowance reached"],
+		[429, '{"error":{"code":"insufficient_quota"}}'],
+		[503, '{"error":{"type":"authentication_error"}}'],
+	] as const)("rejects terminal HTTP %i before a second SDK request: %s", async (status, message) => {
+		const error = providerError(status, { "x-should-retry": "true", "retry-after-ms": "0" });
+		error.message = message;
+		const request = vi.fn<() => Promise<string>>().mockRejectedValueOnce(error).mockResolvedValue("wrong");
+		const onErrorResponse = vi.fn();
+		await expect(retryProviderRequest(request, { maxRetries: 2, onErrorResponse })).rejects.toBe(error);
+		expect(onErrorResponse).toHaveBeenCalledTimes(1);
+		expect(request).toHaveBeenCalledTimes(1);
+	});
+
 	it("does not retry errors the provider marks as non-retryable", async () => {
 		const error = providerError(429, { "x-should-retry": "false" });
 		const request = vi.fn<() => Promise<string>>().mockRejectedValue(error);
