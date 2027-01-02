@@ -68,9 +68,15 @@ export function disableExtensionTranspileCache(): void {
 	transpileCacheOff = true;
 }
 
-/** What to hand to jiti: nothing (its default) or `fsCache: false`. */
-export function extensionTranspileCacheOption(): { fsCache: false } | Record<string, never> {
-	return transpileCacheOff ? { fsCache: false } : {};
+/**
+ * What to hand to jiti: nothing (its default), `fsCache: false` on a shared host, or `fsCache: dir` when a
+ * standalone seat opts into a stable user-owned cache dir via `PI_JITI_CACHE_DIR` (independent of a per-seat
+ * `TMPDIR` that changes on `session_start`). jiti verifies the source hash embedded in each cache entry.
+ */
+export function extensionTranspileCacheOption(): { fsCache: string | false } | Record<string, never> {
+	if (transpileCacheOff) return { fsCache: false };
+	const dir = process.env.PI_JITI_CACHE_DIR;
+	return dir ? { fsCache: dir } : {};
 }
 
 type JitiTransform = NonNullable<NonNullable<Parameters<typeof createJiti>[1]>["transform"]>;
