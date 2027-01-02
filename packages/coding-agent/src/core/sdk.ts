@@ -272,11 +272,11 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 
 	let thinkingLevel = options.thinkingLevel;
 
-	// If session has data, restore thinking level from it
-	if (thinkingLevel === undefined && hasExistingSession) {
-		thinkingLevel = hasThinkingEntry
-			? (existingSession.thinkingLevel as ThinkingLevel)
-			: (settingsManager.getDefaultThinkingLevel() ?? DEFAULT_THINKING_LEVEL);
+	// Restore the branch's explicit thinking level even when the branch has no messages yet.
+	// Otherwise ambient settings.defaultThinkingLevel overrides a recorded thinking_level_change
+	// (e.g. resuming a branch rooted at a thinking_level_change entry).
+	if (thinkingLevel === undefined && hasThinkingEntry) {
+		thinkingLevel = existingSession.thinkingLevel as ThinkingLevel;
 	}
 
 	// Fall back to per-model override, then global default
