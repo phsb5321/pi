@@ -31,12 +31,14 @@ describe("ported built-in extensions registration", () => {
 		const activeTools: string[] = [];
 		const registeredTools: string[] = [];
 		const flagsWithDefault: string[] = [];
+		const unloadMissing: string[] = [];
 		const runtime = {
 			flagValues: new Map<string, boolean | string>(),
 		};
 		for (const entry of builtInExtensions) {
 			if (["codemode", "tool-search", "mcp", "llama.cpp"].includes(entry.name)) continue;
 			const flags = new Set<string>();
+			const events = new Set<string>();
 			// Minimal ExtensionAPI surface sufficient to verify factory registration contract:
 			const pi = {
 				registerTool: (def: { name: string; defaultActive?: boolean }) => {
@@ -51,7 +53,9 @@ describe("ported built-in extensions registration", () => {
 				},
 				getFlag: (name: string) => (flags.has(name) ? runtime.flagValues.get(name) : undefined),
 				registerCommand: () => {},
-				on: () => {},
+				on: (eventName: string) => {
+					events.add(eventName);
+				},
 				appendEntry: () => {},
 				getActiveTools: () => [],
 				setActiveTools: () => {},
@@ -61,11 +65,13 @@ describe("ported built-in extensions registration", () => {
 				throw new Error("expected object extension entry");
 			const factory = entry.factory as unknown as (api: unknown) => void;
 			factory(pi);
+			if (!events.has("session_before_unload")) unloadMissing.push(entry.name);
 		}
 		expect(flagsWithDefault).toEqual([]);
 		expect(activeTools).toEqual([]);
 		// Every tool ported (todowrite, bash_start, job_list, job_output, job_cancel, memory_*, lsp_*) is inactive by default
 		expect(registeredTools).toContain("todowrite");
 		expect(registeredTools).toContain("bash_start");
+		expect(unloadMissing).toEqual([]);
 	});
 });

@@ -61,6 +61,8 @@ export function createTodoExtension(options: TodoExtensionOptions = {}): Extensi
 			}
 		});
 
+		// Todo state is persisted in session entries on every write and rebuilt on session_start.
+		pi.on("session_before_unload", () => undefined);
 		pi.registerCommand("todos", {
 			description: "Show current todo list",
 			async handler(_args, ctx) {

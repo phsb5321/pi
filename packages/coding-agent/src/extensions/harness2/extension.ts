@@ -29,6 +29,7 @@ export function createHarness2Extension(options: Harness2ExtensionOptions): Exte
 			description: "Add matching Harness² Experience Library lessons to the system prompt",
 			type: "boolean",
 		});
+		pi.on("session_before_unload", () => undefined);
 		pi.on("before_agent_start", (event) => {
 			if (pi.getFlag(LESSONS_FLAG) !== true) return undefined;
 			// A run started by a custom message has no prompt to match, so it gets the highest-confidence lessons.

@@ -167,6 +167,12 @@ export function createHttpCassetteExtension(options: HttpCassetteExtensionOption
 			return undefined;
 		});
 
+		pi.on("session_before_unload", () => {
+			// Only hold the session when a non-passthrough global fetch wrapper is installed.
+			if (restoreGlobal) return { cancel: true, reason: "HTTP cassette fetch wrapper is installed" };
+			return undefined;
+		});
+
 		pi.on("session_shutdown", () => {
 			restoreGlobal?.();
 			restoreGlobal = undefined;

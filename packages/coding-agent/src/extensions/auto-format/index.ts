@@ -77,6 +77,8 @@ export function createAutoFormatExtension(options: AutoFormatExtensionOptions = 
 			};
 		});
 
+		// Stateless after tool_result; nothing to lose on unload.
+		pi.on("session_before_unload", () => undefined);
 		pi.registerCommand("auto-format", {
 			description: "Format a single file with the configured formatter",
 			handler: async (args, ctx) => {

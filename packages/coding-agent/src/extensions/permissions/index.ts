@@ -379,6 +379,9 @@ export function createPermissionsExtension(options: PermissionsExtensionOptions 
 			gate.resetSession();
 		});
 		pi.on("tool_call", (event, ctx) => gate.handleCall(event, ctx));
+
+		// Session-only "always allow" rules are transient by design and approval prompts block until answered.
+		pi.on("session_before_unload", () => undefined);
 	};
 }
 

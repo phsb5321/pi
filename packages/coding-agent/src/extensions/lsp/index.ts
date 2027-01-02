@@ -35,6 +35,13 @@ export function createLspExtension(options: LspExtensionOptions = {}): Extension
 			return diagnosticsNote(event, paths, runtime, ctx.signal);
 		});
 
+		pi.on("session_before_unload", () => {
+			if (pi.getFlag("lsp") !== true && !runtime.options.autoDiagnosticsAfterEdit) return undefined;
+			if (runtime.touched.size > 0)
+				return { cancel: true, reason: "LSP client holds diagnostics state for edited files" };
+			return undefined;
+		});
+
 		pi.on("session_shutdown", async () => {
 			await runtime.stop();
 		});

@@ -191,6 +191,11 @@ export function createSnapshotExtension(options: SnapshotExtensionOptions = {}):
 			return undefined;
 		});
 
+		pi.on("session_before_unload", () => {
+			if (!isEnabled()) return undefined;
+			return mgr.size() > 0 ? { cancel: true, reason: "per-turn snapshots are tracked in memory" } : undefined;
+		});
+
 		pi.registerCommand("snapshot", {
 			description: "Show captured file snapshots",
 			handler: async (_args, ctx) => {

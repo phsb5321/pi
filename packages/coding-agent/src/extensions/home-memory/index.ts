@@ -82,6 +82,8 @@ export function createHomeMemoryExtension(options: HomeMemoryExtensionOptions = 
 			if (sections) sections["personal-memory"] = buildWorkspaceDescription(getWorkspaceDir());
 		});
 
+		// Memory tools read/write on disk; nothing in memory needs preserving.
+		pi.on("session_before_unload", () => undefined);
 		pi.registerCommand("personal-memory", {
 			description: "Initialize or show the personal cross-project memory workspace directory",
 			handler: async (args, ctx) => {
