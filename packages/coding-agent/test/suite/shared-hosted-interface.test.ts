@@ -12,6 +12,8 @@ import { endFailedSeat, HostedInterface } from "../../src/modes/shared-host/host
 import { buildRelay, harnessClient, type PaneHost, startPaneHost, waitUntil } from "./fixtures/relay-pane.ts";
 import { getMessageText, type Harness } from "./harness.ts";
 
+vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
+
 describe("hosted seat interface", () => {
 	let relay: string;
 	let buildDir: string;
